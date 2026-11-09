@@ -40,8 +40,10 @@ func (repo *Repo) DownloadTagIndex(tag, id string, context map[string]interface{
 	defer lock.Unlock()
 
 	downloadFileCount, downloadChunkCount, downloadBytes, err = repo.downloadIndex(id, context)
-
-	err = repo.AddTag(id, tag)
+	if err != nil {
+		return
+	}
+	err = repo.addTag(id, tag)
 	if nil != err {
 		logging.LogErrorf("add tag failed: %s", err)
 		return

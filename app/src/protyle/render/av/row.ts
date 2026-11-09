@@ -18,7 +18,7 @@ import {clearSelect} from "../../util/clear";
 import {isCustomAttr} from "./blockAttr";
 import {getColIconByType, getColNameByType} from "./col";
 import {unicode2Emoji} from "../../../emoji";
-import {escapeAttr} from "../../../util/escape";
+import {escapeAriaLabel, escapeAttr, escapeHtml} from "../../../util/escape";
 import {getCompressURL} from "../../../util/image";
 import {getAVSelectStat, getAvBodyData, resetAVRowSelect, updateAVRowSelect} from "./virtualScroll";
 import {getCardCoverImageHTML} from "./cover";
@@ -38,7 +38,7 @@ export const getRowHTML = (options: {
     if (options.type === "gallery") {
         const galleryRow = options.row as IAVGalleryItem;
         const kanbanData = options.data as IAVGallery;
-        html += `<div data-id="${galleryRow.id}" data-index="${options.rowIndex}" draggable="true" class="av__gallery-item${colorClass}"${colorStyle}>`;
+        html += `<div data-id="${escapeAttr(escapeHtml(galleryRow.id))}" data-index="${options.rowIndex}" draggable="true" class="av__gallery-item${colorClass}"${colorStyle}>`;
         if (kanbanData.coverFrom !== 0) {
             const coverClass = "av__gallery-cover av__gallery-cover--" + kanbanData.cardAspectRatio;
             if (galleryRow.coverURL) {
@@ -59,9 +59,9 @@ export const getRowHTML = (options: {
                 checkClass = cell.value?.checkbox?.checked ? " av__cell-check" : " av__cell-uncheck";
             }
             const isEmpty = cellValueIsEmpty(cell.value);
-            let ariaLabel = escapeAttr(kanbanData.fields[fieldsIndex].name) || getColNameByType(kanbanData.fields[fieldsIndex].type);
+            let ariaLabel = escapeAriaLabel(kanbanData.fields[fieldsIndex].name) || getColNameByType(kanbanData.fields[fieldsIndex].type);
             if (kanbanData.fields[fieldsIndex].desc) {
-                ariaLabel += escapeAttr(`<div class="ft__on-surface">${kanbanData.fields[fieldsIndex].desc}</div>`);
+                ariaLabel += `<div class='ft__on-surface'>${escapeAriaLabel(kanbanData.fields[fieldsIndex].desc)}</div>`;
             }
 
             if (cell.valueType === "checkbox" && !kanbanData.displayFieldName) {
@@ -71,24 +71,24 @@ export const getRowHTML = (options: {
 data-wrap="${kanbanData.fields[fieldsIndex].wrap}" 
 aria-label="${ariaLabel}" 
 data-position="5west"
-data-id="${cell.id}" 
-data-field-id="${kanbanData.fields[fieldsIndex].id}" 
-data-dtype="${cell.valueType}" 
+data-id="${escapeAttr(escapeHtml(cell.id))}"
+data-field-id="${escapeAttr(escapeHtml(kanbanData.fields[fieldsIndex].id))}"
+data-dtype="${escapeAttr(escapeHtml(cell.valueType))}"
 ${cell.value?.isDetached ? ' data-detached="true"' : ""} 
-style="${cell.bgColor ? `background-color:${cell.bgColor};` : ""}
-${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.rowIndex, kanbanData.showIcon, "gallery")}</div>`;
+style="${cell.bgColor ? `background-color:${escapeAttr(escapeHtml(cell.bgColor))};` : ""}
+${cell.color ? `color:${escapeAttr(escapeHtml(cell.color))};` : ""}">${renderCell(cell.value, options.rowIndex, kanbanData.showIcon, "gallery")}</div>`;
             if (kanbanData.displayFieldName) {
                 html += `<div class="av__gallery-field av__gallery-field--name" data-empty="${isEmpty}">
     <div class="av__gallery-name">
-        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${Lute.EscapeHTMLStr(kanbanData.fields[fieldsIndex].name)}
-        ${kanbanData.fields[fieldsIndex].desc ? `<svg aria-label="${kanbanData.fields[fieldsIndex].desc}" data-position="north" class="ariaLabel"><use xlink:href="#iconInfo"></use></svg>` : ""}
+        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${escapeHtml(kanbanData.fields[fieldsIndex].name)}
+        ${kanbanData.fields[fieldsIndex].desc ? `<svg aria-label="${escapeAriaLabel(kanbanData.fields[fieldsIndex].desc)}" data-position="north" class="ariaLabel"><use xlink:href="#iconInfo"></use></svg>` : ""}
     </div>
     ${cellHTML}
 </div>`;
             } else {
                 html += `<div class="av__gallery-field" data-empty="${isEmpty}">
     <div class="av__gallery-tip">
-        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${window.scribli.languages.edit} ${Lute.EscapeHTMLStr(kanbanData.fields[fieldsIndex].name)}
+        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${window.scribli.languages.edit} ${escapeHtml(kanbanData.fields[fieldsIndex].name)}
     </div>
     ${cellHTML}
 </div>`;
@@ -105,7 +105,7 @@ ${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.ro
     if (options.type === "kanban") {
         const kanbanRow = options.row as IAVGalleryItem;
         const kanbanData = options.data as IAVKanban;
-        html += `<div data-id="${kanbanRow.id}" data-index="${options.rowIndex}" draggable="true" class="av__gallery-item${colorClass}"${colorStyle}>`;
+        html += `<div data-id="${escapeAttr(escapeHtml(kanbanRow.id))}" data-index="${options.rowIndex}" draggable="true" class="av__gallery-item${colorClass}"${colorStyle}>`;
         html += `<span class="av__kanban-drag ariaLabel" data-type="av-kanban-drag" draggable="true" contenteditable="false" data-position="north" aria-label="${window.scribli.languages.kanbanDragCard}"><svg><use xlink:href="#iconDrag"></use></svg></span>`;
         if (kanbanData.coverFrom !== 0) {
             const coverClass = "av__gallery-cover av__gallery-cover--" + kanbanData.cardAspectRatio;
@@ -125,9 +125,9 @@ ${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.ro
                 checkClass = cell.value?.checkbox?.checked ? " av__cell-check" : " av__cell-uncheck";
             }
             const isEmpty = cellValueIsEmpty(cell.value);
-            let ariaLabel = escapeAttr(kanbanData.fields[fieldsIndex].name) || getColNameByType(kanbanData.fields[fieldsIndex].type);
+            let ariaLabel = escapeAriaLabel(kanbanData.fields[fieldsIndex].name) || getColNameByType(kanbanData.fields[fieldsIndex].type);
             if (kanbanData.fields[fieldsIndex].desc) {
-                ariaLabel += escapeAttr(`<div class="ft__on-surface">${kanbanData.fields[fieldsIndex].desc}</div>`);
+                ariaLabel += `<div class='ft__on-surface'>${escapeAriaLabel(kanbanData.fields[fieldsIndex].desc)}</div>`;
             }
 
             if (cell.valueType === "checkbox" && !kanbanData.displayFieldName) {
@@ -137,24 +137,24 @@ ${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.ro
 data-wrap="${kanbanData.fields[fieldsIndex].wrap}" 
 aria-label="${ariaLabel}" 
 data-position="5west"
-data-id="${cell.id}" 
-data-field-id="${kanbanData.fields[fieldsIndex].id}" 
-data-dtype="${cell.valueType}" 
+data-id="${escapeAttr(escapeHtml(cell.id))}"
+data-field-id="${escapeAttr(escapeHtml(kanbanData.fields[fieldsIndex].id))}"
+data-dtype="${escapeAttr(escapeHtml(cell.valueType))}"
 ${cell.value?.isDetached ? ' data-detached="true"' : ""} 
-style="${cell.bgColor ? `background-color:${cell.bgColor};` : ""}
-${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.rowIndex, kanbanData.showIcon, "kanban")}</div>`;
+style="${cell.bgColor ? `background-color:${escapeAttr(escapeHtml(cell.bgColor))};` : ""}
+${cell.color ? `color:${escapeAttr(escapeHtml(cell.color))};` : ""}">${renderCell(cell.value, options.rowIndex, kanbanData.showIcon, "kanban")}</div>`;
             if (kanbanData.displayFieldName) {
                 html += `<div class="av__gallery-field av__gallery-field--name" data-empty="${isEmpty}">
     <div class="av__gallery-name">
-        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${Lute.EscapeHTMLStr(kanbanData.fields[fieldsIndex].name)}
-        ${kanbanData.fields[fieldsIndex].desc ? `<svg aria-label="${kanbanData.fields[fieldsIndex].desc}" data-position="north" class="ariaLabel"><use xlink:href="#iconInfo"></use></svg>` : ""}
+        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${escapeHtml(kanbanData.fields[fieldsIndex].name)}
+        ${kanbanData.fields[fieldsIndex].desc ? `<svg aria-label="${escapeAriaLabel(kanbanData.fields[fieldsIndex].desc)}" data-position="north" class="ariaLabel"><use xlink:href="#iconInfo"></use></svg>` : ""}
     </div>
     ${cellHTML}
 </div>`;
             } else {
                 html += `<div class="av__gallery-field" data-empty="${isEmpty}">
     <div class="av__gallery-tip">
-        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${window.scribli.languages.edit} ${Lute.EscapeHTMLStr(kanbanData.fields[fieldsIndex].name)}
+        ${kanbanData.fields[fieldsIndex].icon ? unicode2Emoji(kanbanData.fields[fieldsIndex].icon, undefined, true) : `<svg><use xlink:href="#${getColIconByType(kanbanData.fields[fieldsIndex].type)}"></use></svg>`}${window.scribli.languages.edit} ${escapeHtml(kanbanData.fields[fieldsIndex].name)}
     </div>
     ${cellHTML}
 </div>`;
@@ -171,7 +171,7 @@ ${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.ro
     const tableRow = options.row as IAVRow;
     const tableData = options.data as IAVTable;
 
-    html = `<div class="av__row${colorClass}"${colorStyle} data-index="${options.rowIndex}" data-id="${tableRow.id}">`;
+    html = `<div class="av__row${colorClass}"${colorStyle} data-index="${options.rowIndex}" data-id="${escapeAttr(escapeHtml(tableRow.id))}">`;
     if (options.pinIndex > -1) {
         html += '<div class="av__colsticky"><div class="av__firstcol"><svg><use xlink:href="#iconUncheck"></use></svg></div>';
     } else {
@@ -188,14 +188,14 @@ ${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.ro
         if (cell.valueType === "checkbox") {
             checkClass = cell.value?.checkbox?.checked ? " av__cell-check" : " av__cell-uncheck";
         }
-        html += `<div class="av__cell${checkClass}" data-id="${cell.id}" data-col-id="${column.id}" 
+        html += `<div class="av__cell${checkClass}" data-id="${escapeAttr(escapeHtml(cell.id))}" data-col-id="${escapeAttr(escapeHtml(column.id))}"
 data-wrap="${column.wrap}" 
-data-dtype="${column.type}" 
-data-align="${column.align || ""}"
+data-dtype="${escapeAttr(escapeHtml(column.type))}"
+data-align="${escapeAttr(escapeHtml(column.align || ""))}"
 ${cell.value?.isDetached ? ' data-detached="true"' : ""} 
-style="width: ${column.width || "200px"};
-${cell.bgColor ? `background-color:${cell.bgColor};` : ""}
-${cell.color ? `color:${cell.color};` : ""}">${renderCell(cell.value, options.rowIndex, tableData.showIcon)}</div>`;
+style="width: ${escapeAttr(escapeHtml(column.width)) || "200px"};
+${cell.bgColor ? `background-color:${escapeAttr(escapeHtml(cell.bgColor))};` : ""}
+${cell.color ? `color:${escapeAttr(escapeHtml(cell.color))};` : ""}">${renderCell(cell.value, options.rowIndex, tableData.showIcon)}</div>`;
 
         if (options.pinIndex === index) {
             html += "</div>";
@@ -367,10 +367,10 @@ export const insertAttrViewBlockAnimation = (options: {
                 lineNumber = parseInt(lineNumberValue);
             }
         }
-        cellsHTML += `<div class="av__cell${colType === "checkbox" ? " av__cell-uncheck" : ""}" data-col-id="${item.dataset.colId}" 
+        cellsHTML += `<div class="av__cell${colType === "checkbox" ? " av__cell-uncheck" : ""}" data-col-id="${escapeAttr(escapeHtml(item.dataset.colId))}"
 data-wrap="${item.dataset.wrap}" 
-data-dtype="${item.dataset.dtype}" 
-data-align="${item.dataset.align || ""}"
+data-dtype="${escapeAttr(escapeHtml(item.dataset.dtype))}"
+data-align="${escapeAttr(escapeHtml(item.dataset.align || ""))}"
 style="width: ${item.style.width};"
 ${colType === "block" ? ' data-detached="true"' : ""}>${renderCell(genCellValue(colType, null), lineNumber)}</div>`;
         if (pinIndex === index) {

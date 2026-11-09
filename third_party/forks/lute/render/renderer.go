@@ -1,6 +1,5 @@
 // Copyright (c) 2019-present, Scribli
 
-
 package render
 
 import (
@@ -124,13 +123,10 @@ func (r *BaseRenderer) renderTableByHTML(node *ast.Node) {
 	delete(ials, "caption")
 	delete(ials, "updated")
 	delete(ials, "colgroup")
-	r.Tag("table", parse.Map2IAL(ials), false)
+	r.Tag("table", safeIALAttrs(parse.Map2IAL(ials)), false)
 	r.Newline()
-	caption := node.IALAttr("caption")
-	if "" != caption {
-		caption = html.UnescapeHTMLStr(caption)
-		caption = strings.ReplaceAll(caption, "contenteditable=\"false\" ", "")
-		r.WriteString(caption)
+	if caption := node.IALAttr("caption"); "" != caption {
+		r.WriteString(renderTableCaption(caption, false))
 	}
 	r.Newline()
 
@@ -142,7 +138,7 @@ func (r *BaseRenderer) renderTableByHTML(node *ast.Node) {
 			for th := head.FirstChild.FirstChild; nil != th; th = th.Next {
 				if ast.NodeTableCell == th.Type {
 					if style := th.IALAttr("style"); "" != style {
-						r.Tag("col", [][]string{{"style", style}}, true)
+						r.Tag("col", [][]string{{"style", escapeHTMLAttrVal(style)}}, true)
 					} else {
 						r.Tag("col", nil, true)
 					}
@@ -153,7 +149,7 @@ func (r *BaseRenderer) renderTableByHTML(node *ast.Node) {
 		cols := strings.Split(colgroup, "|")
 		for _, style := range cols {
 			if "" != style {
-				r.Tag("col", [][]string{{"style", style}}, true)
+				r.Tag("col", [][]string{{"style", escapeHTMLAttrVal(style)}}, true)
 			} else {
 				r.Tag("col", nil, true)
 			}
@@ -202,7 +198,7 @@ func (r *BaseRenderer) renderTableByHTMLRows(thead *ast.Node) {
 }
 
 func (r *BaseRenderer) renderTableByHTMLRow(row *ast.Node) {
-	r.Tag("tr", nil, false)
+	r.Tag("tr", safeIALAttrs(row.KramdownIAL), false)
 	r.Newline()
 	for cell := row.FirstChild; nil != cell; cell = cell.Next {
 		if ast.NodeTableCell != cell.Type && ast.NodeKramdownSpanIAL != cell.Type {
@@ -213,7 +209,7 @@ func (r *BaseRenderer) renderTableByHTMLRow(row *ast.Node) {
 		}
 		fnNone := false
 		for _, kv := range cell.KramdownIAL {
-			if "class" == kv[0] && strings.Contains(kv[1], "fn__none") {
+			if len(kv) >= 2 && "class" == kv[0] && strings.Contains(kv[1], "fn__none") {
 				fnNone = true
 				break
 			}
@@ -236,8 +232,8 @@ func (r *BaseRenderer) renderTableByHTMLRow(row *ast.Node) {
 			attrs = append(attrs, []string{"align", "right"})
 		}
 		for _, kv := range cell.KramdownIAL {
-			if "colspan" == kv[0] || "rowspan" == kv[0] || "style" == kv[0] {
-				attrs = append(attrs, kv)
+			if len(kv) >= 2 && ("colspan" == kv[0] || "rowspan" == kv[0] || "style" == kv[0]) {
+				attrs = append(attrs, []string{kv[0], escapeHTMLAttrVal(kv[1])})
 			}
 		}
 		r.Tag(tag, attrs, false)
@@ -471,6 +467,40 @@ func (r *BaseRenderer) Tag(name string, attrs [][]string, selfclosing bool) {
 		r.WriteString(" /")
 	}
 	r.WriteString(">")
+}
+
+func safeHTMLAttrName(name string) bool {
+	if name == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "on") {
+		return false
+	}
+	for i, c := range lower {
+		if c == ':' || c == '_' || c == '-' || c == '.' ||
+			('a' <= c && c <= 'z') || (i > 0 && '0' <= c && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func escapeHTMLAttrVal(value string) string {
+	value = strings.ReplaceAll(value, "<", "&lt;")
+	value = strings.ReplaceAll(value, ">", "&gt;")
+	return strings.ReplaceAll(value, "\"", "&quot;")
+}
+
+func safeIALAttrs(attrs [][]string) (ret [][]string) {
+	for _, attr := range attrs {
+		if len(attr) < 2 || !safeHTMLAttrName(attr[0]) {
+			continue
+		}
+		ret = append(ret, []string{attr[0], escapeHTMLAttrVal(attr[1])})
+	}
+	return
 }
 
 func (r *BaseRenderer) headings() (ret []*Heading) {

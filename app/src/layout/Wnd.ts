@@ -34,6 +34,7 @@ import {getAllModels} from "./getAll";
 import {clearCounter} from "./status";
 import {saveScroll} from "../protyle/scroll/saveScroll";
 import {Asset} from "../asset";
+import {disposeAnnotationSaves} from "../asset/anno";
 import {newFile} from "../util/newFile";
 import {MenuItem} from "../menus/Menu";
 import {escapeHtml} from "../util/escape";
@@ -734,6 +735,7 @@ export class Wnd {
             return;
         }
         if (model instanceof Asset) {
+            disposeAnnotationSaves(model.pdfObject);
             if (model.pdfObject && model.pdfObject.pdfLoadingTask) {
                 model.pdfObject.pdfLoadingTask.destroy();
             }

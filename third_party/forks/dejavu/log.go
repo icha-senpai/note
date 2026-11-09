@@ -17,13 +17,14 @@
 package dejavu
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/icha-senpai/note/third_party/forks/dejavu/entity"
-	"github.com/icha-senpai/note/third_party/forks/filelock"
 	"github.com/icha-senpai/note/third_party/forks/go-humanize"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 )
@@ -96,7 +97,9 @@ func (repo *Repo) GetCloudRepoTagLogs(context map[string]interface{}) (ret []*Lo
 	return
 }
 
-func (repo *Repo) GetTagLogs() (ret []*Log, err error) {
+func (repo *Repo) GetTagLogs(filters ...IndexFilter) (ret []*Log, err error) {
+	lock.Lock()
+	defer lock.Unlock()
 	tags := filepath.Join(repo.Path, "refs", "tags")
 	if !gulu.File.IsExist(tags) {
 		return
@@ -112,20 +115,27 @@ func (repo *Repo) GetTagLogs() (ret []*Log, err error) {
 		}
 		var data []byte
 		name := entry.Name()
-		data, err = filelock.ReadFile(filepath.Join(tags, name))
+		data, err = os.ReadFile(filepath.Join(tags, name))
 		if nil != err {
 			return
 		}
-		info, _ := os.Stat(filepath.Join(tags, name))
-		updated := info.ModTime().Format("2006-01-02 15:04:05")
-		id := string(data)
-		if 40 != len(id) {
-			continue
+		info, statErr := os.Stat(filepath.Join(tags, name))
+		if statErr != nil {
+			return nil, statErr
 		}
+		updated := info.ModTime().Format("2006-01-02 15:04:05")
+		id := strings.TrimSpace(string(data))
+		if !validObjectID(id) {
+			return nil, errors.New("invalid tag index ID")
+		}
+		id = strings.ToLower(id)
 		var index *entity.Index
 		index, err = repo.store.GetIndex(id)
 		if nil != err {
 			return
+		}
+		if !matchesIndexFilters(index, filters) {
+			continue
 		}
 
 		var log *Log
@@ -141,8 +151,8 @@ func (repo *Repo) GetTagLogs() (ret []*Log, err error) {
 	return
 }
 
-func (repo *Repo) GetIndexLogs(page, pageSize int) (ret []*Log, pageCount, totalCount int, err error) {
-	indexes, totalCount, pageCount, err := repo.GetIndexes(page, pageSize)
+func (repo *Repo) GetIndexLogs(page, pageSize int, filters ...IndexFilter) (ret []*Log, pageCount, totalCount int, err error) {
+	indexes, totalCount, pageCount, err := repo.GetIndexes(page, pageSize, filters...)
 	if nil != err {
 		return
 	}
@@ -161,7 +171,10 @@ func (repo *Repo) GetIndexLogs(page, pageSize int) (ret []*Log, pageCount, total
 func (repo *Repo) getLog(index *entity.Index, fetchFiles bool) (ret *Log, err error) {
 	var files []*entity.File
 	if fetchFiles {
-		files, _ = repo.getFiles(index.Files)
+		files, err = repo.getFiles(index.Files)
+		if err != nil {
+			return
+		}
 	}
 	ret = &Log{
 		ID:         index.ID,

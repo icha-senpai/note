@@ -1,4 +1,4 @@
-import {fetchPost, fetchSyncPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict, fetchSyncPost} from "../../util/fetch";
 import {focusBlock, focusByWbr, focusSideBlock, getEditorRange} from "../util/selection";
 import {
     getContenteditableElement,
@@ -367,7 +367,7 @@ const promiseTransaction = (options: {
             focusByWbr(emptyElement, range);
         }
     }
-    queueTransaction(protyle, () => fetchPost("/api/transactions", {
+    queueTransaction(protyle, () => fetchPostStrict("/api/transactions", {
         session: protyle.id,
         app: Constants.SCRIBLI_APPID,
         transactions: [{

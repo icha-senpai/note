@@ -17,6 +17,7 @@
 package model
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -45,6 +46,10 @@ func GetBoxByName(name string) (ret *Box) {
 }
 
 func CreateBox(name string) (id string, err error) {
+	return createBoxWithChange(name, nil)
+}
+
+func createBoxWithChange(name string, markChanged func()) (id string, err error) {
 	name = normalizeBoxName(name)
 	if 512 < utf8.RuneCountInString(name) {
 
@@ -60,8 +65,22 @@ func CreateBox(name string) (id string, err error) {
 	for i, b := range boxes {
 		c := b.GetConf()
 		c.Sort = i + 1
+		confPath := filepath.Join(util.DataDir, b.ID, ".scribli", "conf.json")
+		var before []byte
+		var beforeErr error
+		if markChanged != nil {
+			before, beforeErr = os.ReadFile(confPath)
+		}
 		if err := b.SaveConf(c); err != nil {
 			logging.LogErrorf("save box conf [%s] failed: %s", b.ID, err)
+		}
+		if markChanged != nil {
+			after, afterErr := os.ReadFile(confPath)
+			if (beforeErr == nil && afterErr == nil && !bytes.Equal(before, after)) ||
+				(os.IsNotExist(beforeErr) && afterErr == nil) ||
+				(beforeErr == nil && os.IsNotExist(afterErr)) {
+				markChanged()
+			}
 		}
 	}
 
@@ -70,6 +89,9 @@ func CreateBox(name string) (id string, err error) {
 	err = os.MkdirAll(boxLocalPath, 0755)
 	if err != nil {
 		return
+	}
+	if markChanged != nil {
+		markChanged()
 	}
 
 	box := &Box{ID: id, Name: name}

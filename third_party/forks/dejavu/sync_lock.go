@@ -98,6 +98,9 @@ func (repo *Repo) lockCloud(currentDeviceID string, context map[string]interface
 		err = repo.lockCloud0(currentDeviceID)
 		return
 	}
+	if err != nil {
+		return err
+	}
 
 	content := map[string]interface{}{}
 	err = gulu.JSON.UnmarshalJSON(data, &content)

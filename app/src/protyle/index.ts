@@ -47,6 +47,7 @@ import {renderAVAttribute} from "./render/av/blockAttr";
 import {setFoldById, zoomOut} from "../menus/protyle";
 import {setEditMode} from "./util/setEditMode";
 import {clearChildDocs, renderChildDocs} from "./util/childDocs";
+import {trackWorkspaceDocument} from "../util/workspaceRestore";
 
 export class Protyle {
 
@@ -56,6 +57,7 @@ export class Protyle {
     /**
      */
     constructor(app: App, id: HTMLElement, options: IProtyleOptions) {
+        trackWorkspaceDocument(id.ownerDocument);
         this.version = Constants.SCRIBLI_VERSION;
         let pluginsOptions: IProtyleOptions = options;
         app.plugins.forEach(item => {

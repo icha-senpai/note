@@ -576,7 +576,7 @@ func GetDataAssetsAbsPath() (ret string) {
 	if IsSymlinkPath(ret) {
 
 		var err error
-		ret, err = filepath.EvalSymlinks(ret)
+		ret, err = ResolveRealPath(ret)
 		if err != nil {
 			logging.LogErrorf("read assets link failed: %s", err)
 		}

@@ -148,6 +148,7 @@ func LoginAuth(c *gin.Context) {
 		Secure:   util.SSL,
 		MaxAge:   maxAge,
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
 	})
 
 	logging.LogInfof("auth success [ip=%s, maxAge=%d]", util.GetRemoteAddr(c.Request), maxAge)
@@ -204,6 +205,10 @@ func CheckReadonly(c *gin.Context) {
 	}
 }
 
+func IsLocalRequest(c *gin.Context) bool {
+	return util.IsLocalRequest(c.Request)
+}
+
 func CheckAuth(c *gin.Context) {
 
 	if role := GetGinContextRole(c); IsValidRole(role, []Role{
@@ -253,7 +258,7 @@ func CheckAuth(c *gin.Context) {
 	}
 
 	//logging.LogInfof("check auth for [%s]", c.Request.RequestURI)
-	localhost := util.IsLocalHost(c.Request.RemoteAddr)
+	localhost := IsLocalRequest(c)
 
 	if "" == Conf.AccessAuthCode {
 		// Skip the empty access authorization code check
@@ -264,15 +269,7 @@ func CheckAuth(c *gin.Context) {
 		}
 
 		// Authenticate requests with the Origin header other than 127.0.0.1
-		clientIP := c.ClientIP()
-		host := c.GetHeader("Host")
-		origin := c.GetHeader("Origin")
-		forwardedHost := c.GetHeader("X-Forwarded-Host")
-		if !localhost ||
-			("" != clientIP && !util.IsLocalHostname(clientIP)) ||
-			("" != host && !util.IsLocalHost(host)) ||
-			("" != origin && !util.IsLocalOrigin(origin)) ||
-			("" != forwardedHost && !util.IsLocalHost(forwardedHost)) {
+		if !localhost {
 			c.JSON(http.StatusUnauthorized, map[string]any{"code": -1, "msg": "Auth failed: for security reasons, please set [Lock screen password] when using non-127.0.0.1 access"})
 			c.Abort()
 			return
@@ -318,6 +315,11 @@ func CheckAuth(c *gin.Context) {
 	session := util.GetSession(c)
 	workspaceSession := util.GetWorkspaceSession(session)
 	if workspaceSession.AccessAuthCode == Conf.AccessAuthCode {
+		if !util.IsSessionOriginAllowed(c.GetHeader("Origin"), c.Request.Host) {
+			c.JSON(http.StatusUnauthorized, map[string]any{"code": -1, "msg": "Auth failed: invalid Origin"})
+			c.Abort()
+			return
+		}
 		c.Set(RoleContextKey, RoleAdministrator)
 		c.Next()
 		return

@@ -17,6 +17,8 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -28,7 +30,6 @@ import (
 	"github.com/icha-senpai/note/kernel/model"
 	"github.com/icha-senpai/note/kernel/sql"
 	"github.com/icha-senpai/note/kernel/util"
-	"github.com/icha-senpai/note/third_party/forks/filelock"
 	"github.com/icha-senpai/note/third_party/forks/go-humanize"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 )
@@ -282,46 +283,93 @@ func setFileAnnotation(c *gin.Context) {
 		return
 	}
 
-	p := arg["path"].(string)
+	p, pathOK := arg["path"].(string)
+	data, dataOK := arg["data"].(string)
+	baseValue, hasBase := arg["baseData"]
+	baseData, baseOK := baseValue.(string)
+	if !pathOK || !dataOK || (hasBase && !baseOK) {
+		ret.Code = -1
+		ret.Msg = "invalid annotation arguments"
+		return
+	}
 	p = strings.ReplaceAll(p, "%23", "#")
-	data := arg["data"].(string)
+	desired, err := parseFileAnnotations(data)
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	var base map[string]json.RawMessage
+	if hasBase {
+		base, err = parseFileAnnotations(baseData)
+		if err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
+	fileAnnotationMu.Lock()
+	defer fileAnnotationMu.Unlock()
 	writePath, err := resolveFileAnnotationAbsPath(p)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
 		return
 	}
-	if "{}" == data {
-		if err = filelock.Remove(writePath); err != nil {
-			ret.Code = -1
-			ret.Msg = err.Error()
+	boxID := model.ExtractBoxIDFromAssetsPath(writePath)
+	if boxID != "" {
+		model.HoldBoxReadLock(boxID)
+		defer model.ReleaseBoxReadLock(boxID)
+	}
+	encrypted := boxID != "" && model.IsEncryptedBox(boxID)
+	var dek []byte
+	if encrypted {
+		dek, err = model.GetDEKIfUnlocked(boxID)
+		if err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
 			return
 		}
+	}
+	if hasBase {
+		current := map[string]json.RawMessage{}
+		stored, readErr := readFileAnnotation(writePath)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			ret.Code, ret.Msg = -1, readErr.Error()
+			return
+		}
+		if readErr == nil {
+			if encrypted {
+				stored, err = model.DecryptAsset(boxID, filepath.Base(writePath), dek, stored)
+				if err != nil {
+					ret.Code, ret.Msg = -1, err.Error()
+					return
+				}
+			}
+			current, err = parseFileAnnotations(string(stored))
+			if err != nil {
+				ret.Code, ret.Msg = -1, err.Error()
+				return
+			}
+		}
+		desired, err = mergeFileAnnotations(base, desired, current)
+		if err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
+	if len(desired) == 0 {
+		err = removeFileAnnotation(writePath)
 	} else {
-
-		writeData := []byte(data)
-		if boxID := model.ExtractBoxIDFromAssetsPath(writePath); boxID != "" && model.IsEncryptedBox(boxID) {
-			model.HoldBoxReadLock(boxID)
-			defer model.ReleaseBoxReadLock(boxID)
-			dek, dekErr := model.GetDEKIfUnlocked(boxID)
-			if dekErr != nil {
-				ret.Code = -1
-				ret.Msg = dekErr.Error()
-				return
-			}
-			enc, encErr := model.EncryptAsset(boxID, filepath.Base(writePath), dek, writeData)
-			if encErr != nil {
-				ret.Code = -1
-				ret.Msg = encErr.Error()
-				return
-			}
-			writeData = enc
+		var writeData []byte
+		writeData, err = json.Marshal(desired)
+		if err == nil && encrypted {
+			writeData, err = model.EncryptAsset(boxID, filepath.Base(writePath), dek, writeData)
 		}
-		if err = filelock.WriteFile(writePath, writeData); err != nil {
-			ret.Code = -1
-			ret.Msg = err.Error()
-			return
+		if err == nil {
+			err = writeFileAnnotation(writePath, writeData)
 		}
+	}
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
 	}
 
 	model.IncSync()
@@ -336,8 +384,14 @@ func getFileAnnotation(c *gin.Context) {
 		return
 	}
 
-	p := arg["path"].(string)
+	p, pathOK := arg["path"].(string)
+	if !pathOK {
+		ret.Code, ret.Msg = -1, "invalid annotation path"
+		return
+	}
 	p = strings.ReplaceAll(p, "%23", "#")
+	fileAnnotationMu.Lock()
+	defer fileAnnotationMu.Unlock()
 	readPath, err := resolveFileAnnotationAbsPath(p)
 	if err != nil {
 		ret.Code = -1
@@ -345,21 +399,23 @@ func getFileAnnotation(c *gin.Context) {
 		ret.Data = map[string]any{"closeTimeout": 5000}
 		return
 	}
-	if !filelock.IsExist(readPath) {
+	boxID := model.ExtractBoxIDFromAssetsPath(readPath)
+	if boxID != "" {
+		model.HoldBoxReadLock(boxID)
+		defer model.ReleaseBoxReadLock(boxID)
+	}
+	data, err := readFileAnnotation(readPath)
+	if errors.Is(err, os.ErrNotExist) {
 		ret.Code = 1
 		return
 	}
-
-	data, err := filelock.ReadFile(readPath)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
 		return
 	}
 
-	if boxID := model.ExtractBoxIDFromAssetsPath(readPath); boxID != "" && model.IsEncryptedBox(boxID) {
-		model.HoldBoxReadLock(boxID)
-		defer model.ReleaseBoxReadLock(boxID)
+	if boxID != "" && model.IsEncryptedBox(boxID) {
 		dek, dekErr := model.GetDEKIfUnlocked(boxID)
 		if dekErr != nil {
 			ret.Code = -1
@@ -381,7 +437,11 @@ func getFileAnnotation(c *gin.Context) {
 
 func resolveFileAnnotationAbsPath(assetRelPath string) (ret string, err error) {
 
-	filePath := strings.TrimSuffix(assetRelPath, ".sya")
+	filePath, query, hasQuery := strings.Cut(assetRelPath, "?")
+	filePath = strings.TrimSuffix(filePath, ".sya")
+	if hasQuery {
+		filePath += "?" + query
+	}
 	absPath, err := model.GetAssetAbsPathInBox(filePath, "")
 	if err != nil {
 		return

@@ -28,11 +28,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/icha-senpai/note/kernel/cache"
 	"github.com/icha-senpai/note/kernel/treenode"
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/dataparser"
+	"github.com/icha-senpai/note/third_party/forks/dejavu"
 	"github.com/icha-senpai/note/third_party/forks/filelock"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 	"github.com/icha-senpai/note/third_party/forks/logging"
@@ -343,8 +345,24 @@ func TreeSize(tree *parse.Tree) (size uint64) {
 	return uint64(len(renderer.Render()))
 }
 
-func WriteTree(tree *parse.Tree) (size uint64, err error) {
-	data, filePath, err := prepareWriteTree(tree)
+type WriteTreeOptions struct {
+	Atomic bool
+}
+
+var treeWriteFailures atomic.Uint64
+
+func TreeWriteFailureSequence() uint64 {
+	return treeWriteFailures.Load()
+}
+
+func WriteTree(tree *parse.Tree, options ...WriteTreeOptions) (size uint64, err error) {
+	defer func() {
+		if err != nil {
+			treeWriteFailures.Add(1)
+		}
+	}()
+	atomic := len(options) > 0 && options[0].Atomic
+	data, filePath, err := prepareWriteTree(tree, atomic)
 	if err != nil {
 		return
 	}
@@ -355,7 +373,13 @@ func WriteTree(tree *parse.Tree) (size uint64, err error) {
 		return
 	}
 
-	if cachedData, ok := cache.GetTreeDataInBox(tree.ID, tree.Box); ok {
+	if atomic {
+		dejavu.MarkFileChanged(filePath)
+		if err = writeTreeAtomically(filePath, encData); err != nil {
+			return
+		}
+		dejavu.MarkFileChanged(filePath)
+	} else if cachedData, ok := cache.GetTreeDataInBox(tree.ID, tree.Box); ok {
 		if len(cachedData) == len(data) && bytes.Equal(cachedData, data) {
 			return
 		}
@@ -370,10 +394,14 @@ func WriteTree(tree *parse.Tree) (size uint64, err error) {
 		}
 	}
 
-	if err = util.WriteFileByMmap(filePath, encData); nil != err {
-		if err = writeTreeByWriteFile(filePath, encData); nil != err {
-			return
+	if !atomic {
+		dejavu.MarkFileChanged(filePath)
+		if err = util.WriteFileByMmap(filePath, encData); nil != err {
+			if err = writeTreeByWriteFile(filePath, encData); nil != err {
+				return
+			}
 		}
+		dejavu.MarkFileChanged(filePath)
 	}
 
 	if util.ExceedLargeFileWarningSize(len(data)) {
@@ -387,6 +415,30 @@ func WriteTree(tree *parse.Tree) (size uint64, err error) {
 	return
 }
 
+func writeTreeAtomically(filePath string, data []byte) error {
+	filelock.Lock(filePath)
+	defer filelock.Unlock(filePath)
+	f, err := os.CreateTemp(filepath.Dir(filePath), ".scribli-restore-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Chmod(0644); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filePath)
+}
+
 func writeTreeByWriteFile(filePath string, data []byte) (err error) {
 	if err = filelock.WriteFile(filePath, data); err != nil {
 		msg := fmt.Sprintf("write data [%s] failed: %s", filePath, err)
@@ -394,17 +446,20 @@ func writeTreeByWriteFile(filePath string, data []byte) (err error) {
 		err = errors.New(msg)
 		return
 	}
+	dejavu.MarkFileChanged(filePath)
 	return
 }
 
-func prepareWriteTree(tree *parse.Tree) (data []byte, filePath string, err error) {
+func prepareWriteTree(tree *parse.Tree, atomic bool) (data []byte, filePath string, err error) {
 	luteEngine := util.NewLute()
 
 	if nil == tree.Root.FirstChild {
 		newP := treenode.NewParagraph("")
 		tree.Root.AppendChild(newP)
 		tree.Root.SetIALAttr("updated", util.TimeFromID(newP.ID))
-		treenode.UpsertBlockTree(tree)
+		if !atomic {
+			treenode.UpsertBlockTree(tree)
+		}
 	}
 
 	treenode.UpgradeSpec(tree)

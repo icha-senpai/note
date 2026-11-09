@@ -1,5 +1,6 @@
 import type {SettingTabBuilder} from "../setting/builder";
 import {fetchPost, fetchSyncPost} from "../../util/fetch";
+import {workspaceRequest} from "../../util/workspaceEpoch";
 import {Dialog} from "../../dialog";
 import {confirmDialog} from "../../dialog/confirmDialog";
 import {Constants} from "../../constants";
@@ -184,7 +185,7 @@ const registerAccessServerGroup = (tab: SettingTabBuilder) => {
                         if (input.files && input.files[0]) {
                             const formData = new FormData();
                             formData.append("file", input.files[0]);
-                            fetch("/api/system/importTLSCABundle", {
+                            workspaceRequest("/api/system/importTLSCABundle", {
                                 method: "POST",
                                 body: formData,
                             }).then(res => res.json()).then((response) => {
@@ -476,7 +477,7 @@ const mountEncryptedNotebook = (root: HTMLElement) => {
                 const formData = new FormData();
                 formData.append("file", file);
                 formData.append("password", password);
-                fetch("/api/notebook/importNotebookCryptoBackup", {
+                workspaceRequest("/api/notebook/importNotebookCryptoBackup", {
                     method: "POST",
                     body: formData,
                 }).then((res) => res.json()).then((response: IWebSocketData) => {

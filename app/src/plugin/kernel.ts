@@ -1,4 +1,5 @@
 import {fetchSyncPost} from "../util/fetch";
+import {workspaceRequest} from "../util/workspaceEpoch";
 
 import type {EventBus} from "./EventBus";
 
@@ -149,7 +150,7 @@ export class Kernel implements IKernelPlugin {
 
     async #fetchRpc(body: string): Promise<any> {
         for (let retry = 0; ; retry++) {
-            const response = await fetch(this.#rpcCallUrl, {
+            const response = await workspaceRequest(this.#rpcCallUrl, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body,

@@ -72,7 +72,7 @@ export const renderCalendar = (blockElement: HTMLElement, protyle: IProtyle, dat
         const item = (row: IAVRow) => {
             const title = row.cells.find(cell => cell.valueType === "block")?.value?.block?.content || window.scribli.languages.untitled;
             const color = view.itemColors?.[row.id];
-            return `<div class="av__calendar-item${color ? " av__rule-colored" : ""}" data-calendar-row="${row.id}"${color && /^#[0-9a-f]{6}$/i.test(color) ? ` style="--av-rule-color:${color}"` : ""}>
+            return `<div class="av__calendar-item${color ? " av__rule-colored" : ""}" data-calendar-row="${escapeAttr(escapeHtml(row.id))}"${color && /^#[0-9a-f]{6}$/i.test(color) ? ` style="--av-rule-color:${color}"` : ""}>
 ${editable && dateField?.type === "date" ? `<button type="button" draggable="true" class="block__icon" data-calendar-action="drag" aria-label="${window.scribli.languages.kanbanDragCard}"><svg><use xlink:href="#iconDrag"></use></svg></button>` : ""}
 <button type="button" class="av__calendar-title" data-calendar-action="open" title="${escapeAttr(escapeHtml(title))}">${escapeHtml(title)}</button>
 ${editable && dateField?.type === "date" ? `<button type="button" class="block__icon" data-calendar-action="schedule" aria-label="${window.scribli.languages.calendarSchedule}"><svg><use xlink:href="#iconCalendar"></use></svg></button>` : ""}</div>`;
@@ -83,7 +83,7 @@ ${editable && dateField?.type === "date" ? `<button type="button" class="block__
 <button type="button" class="b3-button b3-button--text" data-calendar-action="next" aria-label="${window.scribli.languages.next}">›</button>
 <button type="button" class="b3-button b3-button--text" data-calendar-action="today">${window.scribli.languages.today}</button>
 <select class="b3-select" aria-label="${window.scribli.languages.calendarDateField}" ${!editable ? "disabled" : ""}>
-${dateFields.length ? dateFields.map(field => `<option value="${field.id}"${dateField?.id === field.id ? " selected" : ""}>${escapeHtml(field.name || window.scribli.languages.date)}</option>`).join("") : `<option>${window.scribli.languages.calendarChooseDate}</option>`}</select>
+${dateFields.length ? dateFields.map(field => `<option value="${escapeAttr(escapeHtml(field.id))}"${dateField?.id === field.id ? " selected" : ""}>${escapeHtml(field.name || window.scribli.languages.date)}</option>`).join("") : `<option>${window.scribli.languages.calendarChooseDate}</option>`}</select>
 ${editable ? `<button type="button" class="b3-button b3-button--text" data-calendar-action="field">${window.scribli.languages.addCol}</button>` : ""}</div>
 <div class="av__calendar-scroll"><div class="av__calendar-grid">
 ${days.slice(0, 7).map(day => `<div class="av__calendar-weekday">${escapeHtml(new Date(`${day}T12:00:00`).toLocaleDateString(undefined, {weekday: "short"}))}</div>`).join("")}

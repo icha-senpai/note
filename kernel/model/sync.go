@@ -42,6 +42,11 @@ import (
 
 func SyncDataDownload() {
 	defer logging.Recover()
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return
+	}
+	defer release()
 
 	if util.OfflineMode {
 		return
@@ -63,7 +68,7 @@ func SyncDataDownload() {
 	now := util.CurrentTimeMillis()
 	Conf.Sync.Synced = now
 
-	err := syncRepoDownloadWithDNSRetry()
+	err = syncRepoDownloadWithDNSRetry()
 	code := 1
 	if err != nil {
 		code = 2
@@ -76,6 +81,11 @@ func SyncDataDownload() {
 
 func SyncDataUpload() {
 	defer logging.Recover()
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return
+	}
+	defer release()
 
 	if util.OfflineMode {
 		return
@@ -97,7 +107,7 @@ func SyncDataUpload() {
 	now := util.CurrentTimeMillis()
 	Conf.Sync.Synced = now
 
-	err := syncRepoUploadWithDNSRetry()
+	err = syncRepoUploadWithDNSRetry()
 	code := 1
 	if err != nil {
 		code = 2
@@ -135,6 +145,11 @@ func SyncDataJob() {
 
 func BootSyncData() {
 	defer logging.Recover()
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return
+	}
+	defer release()
 
 	if util.OfflineMode {
 		return
@@ -164,7 +179,7 @@ func BootSyncData() {
 	now := util.CurrentTimeMillis()
 	Conf.Sync.Synced = now
 	util.BroadcastByType("main", "syncing", 0, Conf.Language(81), nil)
-	err := bootSyncRepo()
+	err = bootSyncRepo()
 	code := 1
 	if err != nil {
 		code = 2
@@ -193,6 +208,11 @@ func unlockSync() {
 
 func syncData(exit, byHand bool) {
 	defer logging.Recover()
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return
+	}
+	defer release()
 
 	if !checkSync(false, exit, byHand) {
 		return

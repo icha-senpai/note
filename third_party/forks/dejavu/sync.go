@@ -268,14 +268,6 @@ func (repo *Repo) sync0(context map[string]interface{},
 	localUpserts = repo.filterLocalUpserts(localUpserts, cloudUpserts)
 	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves)
 
-	var localUpsertIgnore *entity.File
-	for _, upsert := range localUpserts {
-		if "/.scribli/syncignore" == upsert.Path {
-			localUpsertIgnore = upsert
-			break
-		}
-	}
-
 	var fetchedFileIDs []string
 	for _, fetchedFile := range fetchedFiles {
 		fetchedFileIDs = append(fetchedFileIDs, fetchedFile.ID)
@@ -333,23 +325,11 @@ func (repo *Repo) sync0(context map[string]interface{},
 
 	var ignoreLines []string
 	if nil != cloudUpsertIgnore {
-		coDir := filepath.Join(repo.DataPath)
-		if nil != localUpsertIgnore {
-			coDir = filepath.Join(repo.TempPath, "repo", "sync", "ignore")
-		}
-		if err = repo.checkoutFile(cloudUpsertIgnore, coDir, 1, 1, context); nil != err {
-			logging.LogErrorf("checkout ignore file failed: %s", err)
+		ignoreLines, err = repo.readSyncIgnore(cloudUpsertIgnore)
+		if err != nil {
+			logging.LogErrorf("read snapshot ignore file failed: %s", err)
 			return
 		}
-		data, readErr := filelock.ReadFile(filepath.Join(coDir, cloudUpsertIgnore.Path))
-		if nil != readErr {
-			logging.LogErrorf("read ignore file failed: %s", readErr)
-			err = readErr
-			return
-		}
-		dataStr := string(data)
-		dataStr = strings.ReplaceAll(dataStr, "\r\n", "\n")
-		ignoreLines = strings.Split(dataStr, "\n")
 		//logging.LogInfof("sync merge ignore rules: \n  %s", strings.Join(ignoreLines, "\n  "))
 	}
 
@@ -411,6 +391,17 @@ func (repo *Repo) sync0(context map[string]interface{},
 
 	gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
 	return
+}
+
+func (repo *Repo) readSyncIgnore(file *entity.File) ([]string, error) {
+	if _, err := repo.validateCheckoutFiles(repo.DataPath, []*entity.File{file}); err != nil {
+		return nil, err
+	}
+	data, err := repo.openFile(file)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), nil
 }
 
 func (repo *Repo) ignoreLocalUpsert(localUpsert *entity.File, latestSyncFiles []*entity.File, now string, context map[string]interface{}) bool {
@@ -522,12 +513,7 @@ func (repo *Repo) checkoutTree(file *entity.File, checkoutDir string, luteEngine
 }
 
 func (repo *Repo) restoreFiles(mergeResult *MergeResult, context map[string]interface{}) (err error) {
-	err = repo.checkoutFiles(mergeResult.Upserts, context)
-	if nil != err {
-		logging.LogErrorf("checkout files failed: %s", err)
-		return
-	}
-	err = repo.removeFiles(mergeResult.Removes, context)
+	err = repo.checkoutBatch(repo.DataPath, mergeResult.Upserts, mergeResult.Removes, context)
 	if nil != err {
 		logging.LogErrorf("remove files failed: %s", err)
 		return
@@ -1357,6 +1343,9 @@ func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[st
 }
 
 func (repo *Repo) downloadCloudFile(id string, count, total int, context map[string]interface{}) (length int64, ret *entity.File, err error) {
+	if !validObjectID(id) {
+		return 0, nil, errors.New("invalid cloud file ID")
+	}
 	eventbus.Publish(eventbus.EvtCloudBeforeDownloadFile, context, count, total)
 
 	key := path.Join("objects", id[:2], id[2:])
@@ -1368,6 +1357,10 @@ func (repo *Repo) downloadCloudFile(id string, count, total int, context map[str
 	length = int64(len(data))
 	ret = &entity.File{}
 	err = gulu.JSON.UnmarshalJSON(data, ret)
+	if err == nil && (!strings.EqualFold(ret.ID, id) ||
+		!strings.EqualFold(entity.NewFile(ret.Path, ret.Size, ret.Updated).ID, ret.ID)) {
+		return 0, nil, errors.New("cloud file ID mismatch")
+	}
 	return
 }
 
@@ -1404,6 +1397,9 @@ func (repo *Repo) decodeDownloadedData(key string, data []byte) (ret []byte, err
 }
 
 func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
+	if !validObjectID(id) {
+		return 0, nil, errors.New("invalid cloud index ID")
+	}
 	eventbus.Publish(eventbus.EvtCloudBeforeDownloadIndex, context, id)
 	index = &entity.Index{}
 
@@ -1415,6 +1411,9 @@ func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) 
 	err = gulu.JSON.UnmarshalJSON(data, index)
 	if nil != err {
 		return
+	}
+	if !strings.EqualFold(index.ID, id) {
+		return 0, nil, errors.New("cloud index ID mismatch")
 	}
 	downloadBytes += int64(len(data))
 
@@ -1445,11 +1444,10 @@ func (repo *Repo) downloadCloudLatest(context map[string]interface{}) (downloadB
 	}
 
 	latestID := strings.TrimSpace(string(data))
-	if 40 != len(latestID) {
-		err = cloud.ErrCloudObjectNotFound
-		logging.LogWarnf("got empty cloud latest")
-		return
+	if !validObjectID(latestID) {
+		return 0, nil, fmt.Errorf("%w: invalid cloud latest reference", ErrRepoFatal)
 	}
+	latestID = strings.ToLower(latestID)
 
 	isS3 := repo.isCloudS3()
 	waitGroup := sync.WaitGroup{}
@@ -1470,6 +1468,9 @@ func (repo *Repo) downloadCloudLatest(context map[string]interface{}) (downloadB
 		}
 	}()
 	waitGroup.Wait()
+	if err != nil {
+		return
+	}
 
 	if isS3 && ("" != seqNumLatestID && "" != index.ID && latestID != seqNumLatestID) {
 		logging.LogWarnf("cloud latest [%s] not match seq num latest [%s]", latestID, seqNumLatestID)
@@ -1503,21 +1504,28 @@ func (repo *Repo) getSeqNumLatest() (id string, maxSeqNum int, seqNumLatests []s
 		return
 	}
 	for _, ref := range refs {
+		if ref == nil {
+			continue
+		}
 		if !strings.HasPrefix(ref.Path, "latest-") {
 			continue
 		}
 
 		p := strings.TrimPrefix(ref.Path, "latest-")
 		parts := strings.Split(p, "-")
-		if 2 > len(parts) {
-			repo.cloud.RemoveObject("refs/" + ref.Path)
+		if len(parts) != 2 || !validObjectID(parts[1]) {
+			logging.LogWarnf("invalid cloud sequence reference [%s]", ref.Path)
 			continue
 		}
 
-		seqNum, _ := strconv.Atoi(parts[0])
+		seqNum, parseErr := strconv.Atoi(parts[0])
+		if parseErr != nil || seqNum < 1 {
+			logging.LogWarnf("invalid cloud sequence reference [%s]", ref.Path)
+			continue
+		}
 		if seqNum > maxSeqNum {
 			maxSeqNum = seqNum
-			id = parts[1]
+			id = strings.ToLower(parts[1])
 		}
 
 		seqNumLatests = append(seqNumLatests, "refs/"+ref.Path)

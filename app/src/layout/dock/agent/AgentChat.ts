@@ -17,6 +17,8 @@ import {setPanelFocus} from "../../util";
 import {escapeAriaLabel, escapeHtml} from "../../../util/escape";
 import {setPosition} from "../../../util/setPosition";
 import {fetchPost} from "../../../util/fetch";
+import {workspaceRequest} from "../../../util/workspaceEpoch";
+import {trackFrontendTool, workspaceRestoreFrozen} from "../../../util/workspaceRestore";
 import {confirmDialog} from "../../../dialog/confirmDialog";
 import {showMessage} from "../../../dialog/message";
 import * as dayjs from "dayjs";
@@ -1727,7 +1729,11 @@ export class AgentChat extends Model {
                 }
                     break;
                 case "frontend_tool_call":
-                    this.handleFrontendToolCall(event.callID, event.arguments);
+                    if (workspaceRestoreFrozen()) {
+                        void this.postFrontendResult(event.callID, window.scribli.languages._kernel[344], true);
+                    } else {
+                        void trackFrontendTool(this.handleFrontendToolCall(event.callID, event.arguments));
+                    }
                     break;
             }
         } catch (e) {
@@ -2670,7 +2676,7 @@ export class AgentChat extends Model {
         const requestSessionID = this.sessionId;
         const userEntry = this.entries.find((e): e is { type: "user"; content: string } => e.type === "user");
         const userMsg = userEntry?.content?.slice(0, 500) || "";
-        fetch("/api/ai/agent/title", {
+        workspaceRequest("/api/ai/agent/title", {
             method: "POST",
             headers: {"Content-Type": "application/json"},
             body: JSON.stringify({
@@ -2957,7 +2963,7 @@ export class AgentChat extends Model {
             body.always = true;
         }
         try {
-            const resp = await fetch("/api/ai/agent/confirm", {
+            const resp = await workspaceRequest("/api/ai/agent/confirm", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
                 body: JSON.stringify(body),
@@ -3008,7 +3014,7 @@ export class AgentChat extends Model {
     private async postFrontendResult(callID: string, result: string, isError: boolean) {
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
-                const resp = await fetch("/api/ai/agent/frontendToolResult", {
+                const resp = await workspaceRequest("/api/ai/agent/frontendToolResult", {
                     method: "POST",
                     headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({callID, result, isError}),
@@ -3116,7 +3122,7 @@ export class AgentChat extends Model {
     private async postQuestionAnswer(questionID: string, answers: string[],
                                      sessionID: string, questionEntryID: string): Promise<boolean> {
         try {
-            const resp = await fetch("/api/ai/agent/question", {
+            const resp = await workspaceRequest("/api/ai/agent/question", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
                 body: JSON.stringify({questionID: questionID, answers: answers}),

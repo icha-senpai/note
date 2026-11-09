@@ -1,5 +1,6 @@
 import {focusByRange} from "./selection";
 import {fetchPost, fetchSyncPost} from "../../util/fetch";
+import {workspaceRequest} from "../../util/workspaceEpoch";
 import {Constants} from "../../constants";
 /// #if !BROWSER
 import {ipcRenderer} from "electron";
@@ -95,7 +96,7 @@ export const saveExportFile = async (uri: string, msgId?: string) => {
             }
             return;
         }
-        const copyResponse = await (await fetch("/api/export/copyExportFile", {
+        const copyResponse = await (await workspaceRequest("/api/export/copyExportFile", {
             method: "POST",
             headers: {"Content-Type": "application/json"},
             body: JSON.stringify({

@@ -42,6 +42,7 @@ import (
 	"github.com/icha-senpai/note/kernel/av"
 	"github.com/icha-senpai/note/kernel/cache"
 	"github.com/icha-senpai/note/kernel/conf"
+	"github.com/icha-senpai/note/kernel/filesys"
 	"github.com/icha-senpai/note/kernel/sql"
 	"github.com/icha-senpai/note/kernel/task"
 	"github.com/icha-senpai/note/kernel/treenode"
@@ -78,6 +79,11 @@ var (
 )
 
 func autoPurgeRepo(cron bool) {
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return
+	}
+	defer release()
 	if cron && !autoPurgeRepoAfterFirstSync {
 		return
 	}
@@ -94,7 +100,7 @@ func autoPurgeRepo(cron bool) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -201,7 +207,7 @@ func GetRepoFile(fileID string) (ret []byte, p string, err error) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -216,13 +222,74 @@ func GetRepoFile(fileID string) (ret []byte, p string, err error) {
 	return
 }
 
+func beginWorkspaceRestore(epoch string) (*util.WorkspaceRestore, error) {
+	txSequence := txFailures.Load()
+	writeSequence := filesys.TreeWriteFailureSequence()
+	run, err := util.BeginWorkspaceRestoreAtEpoch(context.Background(), epoch)
+	if err != nil {
+		return nil, localizedRestoreError(err)
+	}
+	if err = run.LockWrites(context.Background()); err != nil {
+		run.Finish(false)
+		return nil, localizedRestoreError(err)
+	}
+	FlushTxQueue()
+	txAsync.Wait()
+	sql.FlushQueue()
+	flushUpdateRefTextRenameDoc()
+	sql.FlushQueue()
+	if txFailures.Load() != txSequence || filesys.TreeWriteFailureSequence() != writeSequence {
+		run.Finish(false)
+		return nil, errors.New(Conf.Language(345))
+	}
+	lockSync()
+	return run, nil
+}
+
+func localizedRestoreError(err error) error {
+	switch {
+	case errors.Is(err, util.ErrWorkspaceRestoreBusy):
+		return fmt.Errorf("%s: %w", Conf.Language(344), err)
+	case errors.Is(err, util.ErrWorkspaceRestoreVeto), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s: %w", Conf.Language(346), err)
+	case errors.Is(err, util.ErrWorkspaceEpochChanged):
+		return err
+	default:
+		return fmt.Errorf("%s: %w", Conf.Language(346), err)
+	}
+}
+
 func RollbackRepoSnapshotFile(fileID string) (err error) {
+	return RollbackRepoSnapshotFileAtEpoch(fileID, "")
+}
+
+func RollbackRepoSnapshotFileAtEpoch(fileID, epoch string) (err error) {
+	run, err := beginWorkspaceRestore(epoch)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		recovered := recover()
+		defer func() {
+			unlockSync()
+			run.Finish(false)
+			if recovered != nil {
+				panic(recovered)
+			}
+		}()
+		if (err != nil || recovered != nil) && run.Changed() {
+			run.MarkFailed()
+			if recovered == nil {
+				FullReindexDirect()
+			}
+		}
+	}()
 	if 1 > len(Conf.Repo.Key) {
 		err = errors.New(Conf.Language(26))
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -231,13 +298,16 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 	if err != nil {
 		return
 	}
+	if err = repo.ValidateCheckoutFile(file); err != nil {
+		return
+	}
 
 	data, err := repo.OpenFile(file)
 	if err != nil {
 		return
 	}
 
-	dir, f := filepath.Split(file.Path)
+	dir, _ := filepath.Split(file.Path)
 	tempRepoDiffDir := filepath.Join(util.TempDir, "repo", "rollback", dir)
 	if err = os.MkdirAll(tempRepoDiffDir, 0755); nil != err {
 		logging.LogErrorf("mkdir [%s] failed: %v", tempRepoDiffDir, err)
@@ -246,16 +316,15 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 
 	// When rolling back a snapshot, a snapshot is created for the current data by default
 	FlushTxQueue()
-	_, err = repo.Index("Backup before checkout", false, map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress})
+	backup, err := repo.IndexWithOptions("Backup before checkout", true, map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress}, dejavu.IndexOptions{FullCheck: true})
 	if err != nil {
 		logging.LogErrorf("index repository failed: %s", err)
 		util.PushClearProgress()
 		util.PushErrMsg(fmt.Sprintf(Conf.Language(140), err), 0)
 		return
 	}
+	run.SetBackupID(backup.ID)
 	util.PushClearProgress()
-
-	from := filepath.Join(tempRepoDiffDir, f)
 
 	if strings.HasSuffix(file.Path, ".sy") {
 		boxID := strings.TrimPrefix(file.Path, "/")
@@ -264,12 +333,19 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 			data = decryptRepoDataIfNeeded(data, file.Path)
 		}
 	}
-	if err = os.WriteFile(from, data, 0644); nil != err {
-		logging.LogErrorf("write file [%s] failed: %v", filepath.Join(tempRepoDiffDir, file.Path), err)
+	temp, err := os.CreateTemp(tempRepoDiffDir, "rollback-*")
+	if err != nil {
 		return
 	}
-
+	from := temp.Name()
 	defer os.Remove(from)
+	if _, err = temp.Write(data); err != nil {
+		temp.Close()
+		return
+	}
+	if err = temp.Close(); err != nil {
+		return
+	}
 
 	if strings.HasSuffix(file.Path, ".sy") {
 		boxID := strings.TrimPrefix(file.Path, "/")
@@ -282,9 +358,18 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 			return
 		}
 
+		tree, loadErr := loadTree(from, util.NewLute())
+		if loadErr != nil {
+			err = loadErr
+			return
+		}
+		if tree == nil {
+			err = errors.New("invalid snapshot document")
+			return
+		}
 		var box *Box
 		var needResetTree bool
-		box, needResetTree, err = getRollbackBox(boxID)
+		box, needResetTree, err = getRollbackBoxWithChange(boxID, run.MarkChanged)
 		if err != nil {
 			logging.LogErrorf("get rollback box [%s] failed: %s", boxID, err)
 			return
@@ -297,16 +382,8 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 		if needResetTree {
 			workingDoc = nil
 		}
-		destPath, parentHPath, err = getRollbackDockPath(boxID, file.Path, workingDoc)
+		destPath, parentHPath, err = getRollbackDockPathWithChange(boxID, file.Path, workingDoc, run.MarkChanged)
 		if err != nil {
-			return
-		}
-
-		tree, _ := loadTree(from, util.NewLute())
-		if nil == tree {
-			msg := fmt.Sprintf("no such file or directory: %s", from)
-			logging.LogError(msg)
-			err = errors.New(msg)
 			return
 		}
 
@@ -317,20 +394,11 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 			resetTree(tree, "", true)
 		}
 
-		if nil != workingDoc && "d" == workingDoc.Type {
-			workingDocPath := filepath.Join(util.DataDir, boxID, workingDoc.Path)
-			if err = filelock.Remove(workingDocPath); err != nil {
-				return
-			}
-			logging.LogInfof("removed working doc file [%s]", workingDocPath)
-		}
-		if nil != workingDoc {
-			treenode.RemoveBlockTreesByRootID(boxID, rootID)
-		}
-
-		sql.RemoveTreeQueue(boxID, rootID)
-		if writeErr := indexWriteTreeIndexQueue(tree); nil != writeErr {
+		if err = applyRestoredTreeWithChange(tree, workingDoc, rootID, run.MarkChanged); err != nil {
 			return
+		}
+		if needResetTree {
+			FullReindexDirect()
 		}
 		ReloadFiletree()
 		ReloadProtyle(rootID)
@@ -339,7 +407,7 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 		util.PushMsg(msg, 7000)
 	} else {
 		to := filepath.Join(util.DataDir, file.Path)
-		if err = filelock.CopyNewtimes(from, to); nil != err {
+		if err = atomicRestoreFile(to, data, run.MarkChanged); nil != err {
 			logging.LogErrorf("copy file [%s] to [%s] failed: %s", from, to, err)
 			return
 		}
@@ -358,13 +426,109 @@ func RollbackRepoSnapshotFile(fileID string) (err error) {
 	return
 }
 
+var writeRestoredTree = func(tree *parse.Tree) (uint64, error) {
+	return filesys.WriteTree(tree, filesys.WriteTreeOptions{Atomic: true})
+}
+
+func applyRestoredTree(tree *parse.Tree, workingDoc *treenode.BlockTree, rootID string) error {
+	return applyRestoredTreeWithChange(tree, workingDoc, rootID, nil)
+}
+
+func applyRestoredTreeWithChange(tree *parse.Tree, workingDoc *treenode.BlockTree, rootID string, markChanged func()) error {
+	flushLock.Lock()
+	defer flushLock.Unlock()
+	if _, err := writeRestoredTree(tree); err != nil {
+		return err
+	}
+	if markChanged != nil {
+		markChanged()
+	}
+	boxID := tree.Box
+	if workingDoc != nil && workingDoc.Type == "d" {
+		oldPath := filepath.Join(util.DataDir, boxID, workingDoc.Path)
+		newPath := filepath.Join(util.DataDir, boxID, tree.Path)
+		if !strings.EqualFold(filepath.Clean(oldPath), filepath.Clean(newPath)) {
+			if err := filelock.RemoveWithoutFatal(oldPath); err != nil {
+				return err
+			}
+			logging.LogInfof("removed working doc file [%s]", oldPath)
+		}
+	}
+	GlobalUndoLog.Clear(rootID)
+	cache.RemoveTreeDataInBox(rootID, boxID)
+	cache.RemoveDocIALInBox(tree.Path, boxID)
+	if workingDoc != nil {
+		cache.RemoveDocIALInBox(workingDoc.Path, boxID)
+		for _, block := range treenode.GetBlockTreesByRootIDInBox(rootID, boxID) {
+			cache.RemoveBlockIAL(block.ID)
+		}
+		treenode.RemoveBlockTreesByRootID(boxID, rootID)
+	}
+	sql.RemoveTreeQueue(boxID, rootID)
+	treenode.IndexBlockTree(tree)
+	sql.IndexTreeQueue(tree)
+	return nil
+}
+
+func atomicRestoreFile(dest string, data []byte, markChanged func()) error {
+	if err := mkdirRestore(filepath.Dir(dest), markChanged); err != nil {
+		return err
+	}
+	filelock.Lock(dest)
+	defer filelock.Unlock(dest)
+	f, err := os.CreateTemp(filepath.Dir(dest), ".scribli-restore-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Chmod(0644); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), dest); err != nil {
+		return err
+	}
+	markChanged()
+	dejavu.MarkFileChanged(dest)
+	return nil
+}
+
+func mkdirRestore(dir string, markChanged func()) error {
+	var missing string
+	for current := filepath.Clean(dir); ; current = filepath.Dir(current) {
+		if _, err := os.Stat(current); !os.IsNotExist(err) {
+			break
+		}
+		missing = current
+		if parent := filepath.Dir(current); parent == current {
+			break
+		}
+	}
+	err := os.MkdirAll(dir, 0755)
+	if missing != "" && markChanged != nil {
+		if _, statErr := os.Stat(missing); statErr == nil {
+			markChanged()
+		}
+	}
+	return err
+}
+
 func OpenRepoSnapshotFile(fileID string) (title, content string, displayInText bool, updated int64, err error) {
 	if 1 > len(Conf.Repo.Key) {
 		err = errors.New(Conf.Language(26))
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -539,7 +703,7 @@ func DiffRepoSnapshots(left, right string) (ret *LeftRightDiff, err error) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -634,10 +798,13 @@ func DiffRepoSnapshots(left, right string) (ret *LeftRightDiff, err error) {
 	return
 }
 
+var errSnapshotRead = errors.New("snapshot read failed")
+
 func parseTitleInSnapshot(fileID string, repo *dejavu.Repo, luteEngine *lute.Lute) (title, rootID string, err error) {
 	file, err := repo.GetFile(fileID)
 	if err != nil {
 		logging.LogErrorf("get file [%s] failed: %s", fileID, err)
+		err = fmt.Errorf("%w: %w", errSnapshotRead, err)
 		return
 	}
 
@@ -647,6 +814,7 @@ func parseTitleInSnapshot(fileID string, repo *dejavu.Repo, luteEngine *lute.Lut
 		data, err = repo.OpenFile(file)
 		if err != nil {
 			logging.LogErrorf("open file [%s] failed: %s", fileID, err)
+			err = fmt.Errorf("%w: %w", errSnapshotRead, err)
 			return
 		}
 
@@ -724,18 +892,26 @@ func parseTreeInSnapshot(data []byte, luteEngine *lute.Lute) (isLargeDoc bool, t
 }
 
 func SearchRepoFile(keyword string, page int) (ret []*DiffFile, pageCount, totalCount int, err error) {
+	return SearchRepoFileByDate(keyword, page, "", "")
+}
+
+func SearchRepoFileByDate(keyword string, page int, startDate, endDate string) (ret []*DiffFile, pageCount, totalCount int, err error) {
 	ret = []*DiffFile{}
+	filter, err := repoDateFilter(startDate, endDate, time.Local)
+	if err != nil {
+		return
+	}
 	if 1 > len(Conf.Repo.Key) {
 		err = errors.New(Conf.Language(26))
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
 
-	files, fileIndexIDs, totalCount, pageCount, err := repo.SearchFile(keyword, page, 32)
+	files, fileIndexIDs, totalCount, pageCount, err := repo.SearchFile(keyword, page, 32, filter)
 	if err != nil {
 		logging.LogErrorf("search repo file failed: %s", err)
 		return
@@ -748,6 +924,9 @@ func SearchRepoFile(keyword string, page int) (ret []*DiffFile, pageCount, total
 	luteEngine := NewLute()
 	for _, file := range files {
 		title, rootID, parseErr := parseTitleInSnapshot(file.ID, repo, luteEngine)
+		if errors.Is(parseErr, errSnapshotRead) {
+			return nil, 0, 0, parseErr
+		}
 		if "" == title || nil != parseErr {
 			title = path.Base(file.Path)
 		}
@@ -777,7 +956,7 @@ func ExportRepoFile(id string) (exportPath string, err error) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -911,18 +1090,48 @@ type TypeCount struct {
 }
 
 func GetRepoSnapshots(page int) (ret []*Snapshot, pageCount, totalCount int, err error) {
+	return GetRepoSnapshotsByDate(page, "", "")
+}
+
+func repoDateFilter(startDate, endDate string, loc *time.Location) (dejavu.IndexFilter, error) {
+	for _, date := range []string{startDate, endDate} {
+		if date == "" {
+			continue
+		}
+		parsed, err := time.Parse("2006-01-02", date)
+		if err != nil || parsed.Format("2006-01-02") != date {
+			return nil, errors.New(Conf.Language(349))
+		}
+	}
+	if startDate != "" && endDate != "" && startDate > endDate {
+		return nil, errors.New(Conf.Language(349))
+	}
+	if startDate == "" && endDate == "" {
+		return nil, nil
+	}
+	return func(index *entity.Index) bool {
+		day := time.UnixMilli(index.Created).In(loc).Format("2006-01-02")
+		return (startDate == "" || day >= startDate) && (endDate == "" || day <= endDate)
+	}, nil
+}
+
+func GetRepoSnapshotsByDate(page int, startDate, endDate string) (ret []*Snapshot, pageCount, totalCount int, err error) {
 	ret = []*Snapshot{}
+	filter, err := repoDateFilter(startDate, endDate, time.Local)
+	if err != nil {
+		return
+	}
 	if 1 > len(Conf.Repo.Key) {
 		err = errors.New(Conf.Language(26))
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
 
-	logs, pageCount, totalCount, err := repo.GetIndexLogs(page, 32)
+	logs, pageCount, totalCount, err := repo.GetIndexLogs(page, 32, filter)
 	if err != nil {
 		if errors.Is(err, dejavu.ErrNotFoundIndex) {
 			logs = []*dejavu.Log{}
@@ -974,11 +1183,16 @@ func statTypesByPath(files []*entity.File) (ret []*TypeCount) {
 		}
 	}
 
-	sort.Slice(ret, func(i, j int) bool { return ret[i].Count > ret[j].Count })
+	sort.Slice(ret, func(i, j int) bool {
+		if ret[i].Count == ret[j].Count {
+			return ret[i].Type < ret[j].Type
+		}
+		return ret[i].Count > ret[j].Count
+	})
 	if 10 < len(ret) {
 		otherCount := 0
 		for _, tc := range ret[10:] {
-			tc.Count += otherCount
+			otherCount += tc.Count
 		}
 		other := &TypeCount{
 			Type:  "Other",
@@ -1027,7 +1241,7 @@ func ResetRepo() (err error) {
 	logging.LogInfof("resetting data repo...")
 	msgId := util.PushMsg(Conf.Language(144), 1000*60)
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -1075,7 +1289,7 @@ func PurgeRepo() (err error) {
 	util.PushEndlessProgress(msg)
 	defer util.PushClearProgress()
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -1178,21 +1392,50 @@ func initDataRepo() {
 }
 
 func CheckoutRepo(id string) {
-	task.AppendTask(task.RepoCheckout, checkoutRepo, id)
+	task.AppendAsyncTaskWithDelay(task.RepoCheckout, 0, func(id string) {
+		if err := checkoutRepo(id); err != nil {
+			util.PushErrMsg(err.Error(), 7000)
+		}
+	}, id)
 }
 
-func CheckoutRepoDirect(id string) {
-	checkoutRepo(id)
+func CheckoutRepoDirect(id string) error {
+	return checkoutRepo(id)
 }
 
-func checkoutRepo(id string) {
-	var err error
+func checkoutRepo(id string) (err error) {
+	return checkoutRepoAtEpoch(id, "", "")
+}
+
+func CheckoutRepoDirectAtEpoch(id, epoch string) error {
+	return checkoutRepoAtEpoch(id, epoch, "")
+}
+
+func CheckoutRepoDirectForSessionAtEpoch(id, epoch, sessionID string) error {
+	return checkoutRepoAtEpoch(id, epoch, sessionID)
+}
+
+func checkoutRepoAtEpoch(id, epoch, sessionID string) (err error) {
+	run, err := beginWorkspaceRestore(epoch)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		recovered := recover()
+		if (err != nil || recovered != nil) && run.Changed() {
+			run.MarkFailed()
+		}
+		unlockSync()
+		run.Finish(false)
+		if recovered != nil {
+			panic(recovered)
+		}
+	}()
 	if 1 > len(Conf.Repo.Key) {
-		util.PushErrMsg(Conf.Language(26), 7000)
-		return
+		return errors.New(Conf.Language(26))
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		logging.LogErrorf("new repository failed: %s", err)
 		util.PushErrMsg(Conf.Language(141), 7000)
@@ -1202,49 +1445,69 @@ func checkoutRepo(id string) {
 	util.PushEndlessProgress(Conf.Language(63))
 	FlushTxQueue()
 
-	CloseWatchAssets()
-	defer WatchAssets()
+	if assetsWatcher != nil {
+		CloseWatchAssets()
+		defer WatchAssets()
+	}
 
-	CloseWatchEmojis()
-	defer WatchEmojis()
+	if emojisWatcher != nil {
+		CloseWatchEmojis()
+		defer WatchEmojis()
+	}
 
 	// CloseWatchThemes()
 	// defer WatchThemes()
 
-	syncEnabled := Conf.Sync.Enabled
-	Conf.Sync.Enabled = false
-	Conf.Save()
-	if syncEnabled {
-		util.PushMsg(Conf.Language(134), 0)
-	}
-
 	// When rolling back a snapshot, a snapshot is created for the current data by default
 	FlushTxQueue()
-	_, err = repo.Index("Backup before checkout", false, map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress})
+	backup, err := repo.IndexWithOptions("Backup before checkout", true, map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress}, dejavu.IndexOptions{FullCheck: true})
 	if err != nil {
 		logging.LogErrorf("index repository failed: %s", err)
 		util.PushClearProgress()
 		util.PushErrMsg(fmt.Sprintf(Conf.Language(140), err), 0)
 		return
 	}
+	run.SetBackupID(backup.ID)
 
-	_, _, err = repo.Checkout(id, map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress})
-	if err != nil {
-		logging.LogErrorf("checkout repository failed: %s", err)
-		util.PushClearProgress()
-		util.PushErrMsg(Conf.Language(141), 7000)
-		return
+	_, _, changed, checkoutErr := repo.CheckoutWithChanges(id, map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress}, run.MarkChanged)
+	if changed {
+		if Conf.Sync.Enabled {
+			Conf.Sync.Enabled = false
+			Conf.Save()
+			util.PushMsg(Conf.Language(134), 0)
+		}
+		FullReindexDirect()
+		FlushTxQueue()
 	}
-
-	FullReindexDirect()
-	appendAgentRollbackEntries()
-	time.Sleep(time.Second)
-	FlushTxQueue()
-	task.AppendAsyncTaskWithDelay(task.ReloadUI, 1*time.Second, util.ReloadUI)
+	if checkoutErr != nil {
+		logging.LogErrorf("checkout repository failed: %s", checkoutErr)
+		util.PushClearProgress()
+		return checkoutErr
+	}
+	if sessionID != "" {
+		markerDir := filepath.Join(util.TempDir, "ai", "agent")
+		if os.MkdirAll(markerDir, 0755) == nil {
+			marker := map[string]string{"sessionID": sessionID, "snapshotID": id}
+			if data, marshalErr := gulu.JSON.MarshalJSON(marker); marshalErr == nil {
+				_ = os.WriteFile(filepath.Join(markerDir, "agentRollback_"+sessionID+".json"), data, 0644)
+			}
+		}
+	}
+	appendAgentRollbackEntries(run.MarkChanged)
+	if run.Changed() && Conf.Sync.Enabled {
+		Conf.Sync.Enabled = false
+		Conf.Save()
+		util.PushMsg(Conf.Language(134), 0)
+	}
+	util.PushClearProgress()
 	return
 }
 
-func appendAgentRollbackEntries() {
+func appendAgentRollbackEntries(markChanged func()) {
+	appendAgentRollbackEntriesWithWriter(markChanged, filelock.WriteFile)
+}
+
+func appendAgentRollbackEntriesWithWriter(markChanged func(), writeSession func(string, []byte) error) {
 	pattern := filepath.Join(util.TempDir, "ai", "agent", "agentRollback_*.json")
 	markers, err := filepath.Glob(pattern)
 	if err != nil {
@@ -1295,24 +1558,37 @@ func appendAgentRollbackEntries() {
 			os.Remove(markerPath)
 			continue
 		}
-		filelock.WriteFile(sessionPath, newData)
+		if err = writeSession(sessionPath, newData); err != nil {
+			continue
+		}
+		if markChanged != nil {
+			markChanged()
+		}
 		os.Remove(markerPath)
 	}
 }
 
 func GetTagSnapshots() (ret []*Snapshot, err error) {
+	return GetTagSnapshotsByDate("", "")
+}
+
+func GetTagSnapshotsByDate(startDate, endDate string) (ret []*Snapshot, err error) {
 	ret = []*Snapshot{}
+	filter, err := repoDateFilter(startDate, endDate, time.Local)
+	if err != nil {
+		return
+	}
 	if 1 > len(Conf.Repo.Key) {
 		err = errors.New(Conf.Language(26))
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
 
-	logs, err := repo.GetTagLogs()
+	logs, err := repo.GetTagLogs(filter)
 	if err != nil {
 		return
 	}
@@ -1329,7 +1605,7 @@ func RemoveTagSnapshot(tag string) (err error) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -1356,7 +1632,7 @@ func TagSnapshot(id, name string) (err error) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -1375,6 +1651,11 @@ func TagSnapshot(id, name string) (err error) {
 }
 
 func IndexRepo(memo string) (id string, err error) {
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if 1 > len(Conf.Repo.Key) {
 		err = errors.New(Conf.Language(26))
 		return
@@ -1387,7 +1668,7 @@ func IndexRepo(memo string) (id string, err error) {
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}
@@ -1397,9 +1678,9 @@ func IndexRepo(memo string) (id string, err error) {
 	start := time.Now()
 	latest, _ := repo.Latest()
 	FlushTxQueue()
-	index, err := repo.Index(memo, true, map[string]any{
+	index, err := repo.IndexWithOptions(memo, true, map[string]any{
 		eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress,
-	})
+	}, dejavu.IndexOptions{FullCheck: true})
 	if err != nil {
 		util.PushStatusBar("Index data repo failed: " + html.EscapeString(err.Error()))
 		return
@@ -1866,7 +2147,10 @@ func processSyncMergeResult(exit, byHand bool, mergeResult *dejavu.MergeResult, 
 
 				previousPath := tree.Path
 				resetTree(tree, "Conflicted", true)
-				createTreeTx(tree)
+				if err := createTreeTx(tree); err != nil {
+					logging.LogErrorf("create sync conflict tree failed: %s", err)
+					continue
+				}
 				box := Conf.Box(boxID)
 				if nil != box {
 					box.addSort(previousPath, tree.ID)
@@ -2255,6 +2539,14 @@ func newRepository() (ret *dejavu.Repo, err error) {
 		return
 	}
 
+	return newRepositoryWithCloud(cloudRepo)
+}
+
+func newLocalRepository() (*dejavu.Repo, error) {
+	return newRepositoryWithCloud(nil)
+}
+
+func newRepositoryWithCloud(cloudRepo cloud.Cloud) (ret *dejavu.Repo, err error) {
 	ignoreLines := getSyncIgnoreLines()
 	ignoreLines = append(ignoreLines, "/.scribli/conf.json")
 	ret, err = dejavu.NewRepo(util.DataDir, util.RepoDir, util.HistoryDir, util.TempDir, Conf.System.ID, Conf.System.Name, Conf.System.OS, Conf.Repo.Key, ignoreLines, cloudRepo)

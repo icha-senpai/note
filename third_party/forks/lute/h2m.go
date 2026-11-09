@@ -1361,6 +1361,12 @@ func (lute *Lute) genASTByDOM(n *html.Node, tree *parse.Tree) {
 		}
 		table := n.Parent.Parent
 		node.Type = ast.NodeTableRow
+		for _, declaration := range strings.Split(util.DomAttrValue(n, "style"), ";") {
+			property, value, found := strings.Cut(declaration, ":")
+			if found && strings.EqualFold(strings.TrimSpace(property), "height") && strings.TrimSpace(value) != "" {
+				node.SetIALAttr("style", parse.StyleValue("height: "+strings.TrimSpace(value)+";"))
+			}
+		}
 
 		if nil == tree.Context.Tip.ChildByType(ast.NodeTableHead) && 1 > len(util.DomChildrenByType(table, atom.Thead)) {
 			thead := &ast.Node{Type: ast.NodeTableHead}

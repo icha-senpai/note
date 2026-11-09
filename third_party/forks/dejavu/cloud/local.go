@@ -17,6 +17,8 @@
 package cloud
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path"
@@ -139,63 +141,97 @@ func (local *Local) RemoveObject(filePath string) (err error) {
 	return
 }
 
+var readLocalDirectory = os.ReadDir
+
 func (local *Local) ListObjects(pathPrefix string) (objects map[string]*entity.ObjectInfo, err error) {
-	objects = map[string]*entity.ObjectInfo{}
-	isObjectsDir := strings.HasPrefix(pathPrefix, "objects")
-	absPathPrefix := path.Join(local.getCurrentRepoDirPath(), pathPrefix)
-	entries, err := os.ReadDir(absPathPrefix)
+	prefix, err := listingPrefix(pathPrefix)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
-		logging.LogErrorf("list objects [%s] failed: %s", absPathPrefix, err)
-		return
+		return nil, err
 	}
-
-	for _, entry := range entries {
-		if isObjectsDir && entry.IsDir() {
-			subDir := path.Join(absPathPrefix, entry.Name())
-			subEntries, subErr := os.ReadDir(subDir)
-			if subErr != nil {
-				err = subErr
-				logging.LogErrorf("list objects [%s] failed: %s", subDir, err)
-				return
+	root, err := filepath.Abs(local.getCurrentRepoDirPath())
+	if err != nil {
+		return nil, err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]*entity.ObjectInfo{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	base := root
+	if prefix != "" {
+		for _, component := range strings.Split(prefix, "/") {
+			base = filepath.Join(base, component)
+			if err = validateLocalListingEntry(base); errors.Is(err, os.ErrNotExist) {
+				return map[string]*entity.ObjectInfo{}, nil
+			} else if err != nil {
+				return nil, err
 			}
-			for _, subEntry := range subEntries {
-				if subEntry.IsDir() {
-					continue
-				}
-				subInfo, subInfoErr := subEntry.Info()
-				if subInfoErr != nil {
-					err = subInfoErr
-					logging.LogErrorf("get object [%s] info failed: %s", path.Join(subDir, subEntry.Name()), err)
-					return
-				}
-				relPath := path.Join(entry.Name(), subEntry.Name())
-				objects[relPath] = &entity.ObjectInfo{
-					Path: relPath,
-					Size: subInfo.Size(),
-				}
-			}
-			continue
-		}
-
-		entryInfo, infoErr := entry.Info()
-		if infoErr != nil {
-			err = infoErr
-			logging.LogErrorf("get object [%s] info failed: %s", path.Join(absPathPrefix, entry.Name()), err)
-			return
-		}
-
-		filePath := entry.Name()
-		objects[filePath] = &entity.ObjectInfo{
-			Path: filePath,
-			Size: entryInfo.Size(),
 		}
 	}
-
+	objects = map[string]*entity.ObjectInfo{}
+	seen := map[string]bool{}
+	var walk func(string, string) error
+	walk = func(dir, relative string) error {
+		entries, readErr := readLocalDirectory(dir)
+		if readErr != nil {
+			return readErr
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !validListComponent(name) {
+				return fmt.Errorf("invalid local listing entry %q", name)
+			}
+			child := filepath.Join(dir, name)
+			if checkErr := validateLocalListingEntry(child); checkErr != nil {
+				return checkErr
+			}
+			info, infoErr := os.Lstat(child)
+			if infoErr != nil {
+				return infoErr
+			}
+			key := path.Join(relative, name)
+			canonical := strings.ToLower(key)
+			if seen[canonical] {
+				return errors.New("ambiguous local listing entry")
+			}
+			seen[canonical] = true
+			if info.IsDir() {
+				if walkErr := walk(child, key); walkErr != nil {
+					return walkErr
+				}
+			} else if info.Mode().IsRegular() {
+				objects[key] = &entity.ObjectInfo{Path: key, Size: info.Size()}
+			} else {
+				return errors.New("unsupported local listing entry")
+			}
+		}
+		return nil
+	}
+	if err = walk(base, ""); err != nil {
+		return nil, err
+	}
 	//logging.LogInfof("list objects [%s]", pathPrefix)
 	return
+}
+
+func validateLocalListingEntry(name string) error {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return errors.New("local listing contains a link")
+	}
+	resolved, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(name)) {
+		return errors.New("local listing contains a link")
+	}
+	return nil
 }
 
 func (local *Local) GetTags() (tags []*Ref, err error) {

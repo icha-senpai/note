@@ -145,9 +145,34 @@ func (box *Box) docIAL(p string) (ret map[string]string) {
 }
 
 func (box *Box) moveCorruptedData(filePath string) {
+	box.moveCorruptedDataWithCopy(filePath, filelock.Copy, time.Now)
+}
+
+func (box *Box) moveCorruptedDataWithCopy(filePath string, copyFile func(string, string) error, now func() time.Time) {
+	if _, err := os.Stat(filePath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logging.LogErrorf("stat corrupted data file [%s] failed: %s", filePath, err)
+		}
+		return
+	}
+	root := filepath.Join(util.WorkspaceDir, "corrupted")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		logging.LogErrorf("create corrupted data directory [%s] failed: %s", root, err)
+		return
+	}
+	dir, err := os.MkdirTemp(root, now().Format("2006-01-02-150405")+"-doc-")
+	if err != nil {
+		logging.LogErrorf("reserve corrupted data directory [%s] failed: %s", root, err)
+		return
+	}
 	base := filepath.Base(filePath)
-	to := filepath.Join(util.WorkspaceDir, "corrupted", time.Now().Format("2006-01-02-150405"), box.ID, base)
-	if copyErr := filelock.Copy(filePath, to); nil != copyErr {
+	to := filepath.Join(dir, box.ID, base)
+	if copyErr := copyFile(filePath, to); nil != copyErr {
+		if errors.Is(copyErr, os.ErrNotExist) {
+			if _, statErr := os.Stat(filePath); errors.Is(statErr, os.ErrNotExist) {
+				return
+			}
+		}
 		logging.LogErrorf("copy corrupted data file [%s] failed: %s", filePath, copyErr)
 		return
 	}
@@ -1179,7 +1204,7 @@ func renameWriteJSONQueue(tree *parse.Tree) (err error) {
 	return
 }
 
-func DuplicateDoc(tree *parse.Tree) {
+func DuplicateDoc(tree *parse.Tree) error {
 	msgId := util.PushMsg(Conf.Language(116), 30000)
 	defer util.PushClearMsg(msgId)
 
@@ -1204,7 +1229,9 @@ func DuplicateDoc(tree *parse.Tree) {
 		return ast.WalkContinue
 	})
 
-	createTreeTx(tree)
+	if err := createTreeTx(tree); err != nil {
+		return err
+	}
 	box := Conf.Box(tree.Box)
 	if nil != box {
 		box.addSort(previousPath, tree.ID)
@@ -1214,11 +1241,12 @@ func DuplicateDoc(tree *parse.Tree) {
 	arg := map[string]any{}
 	arg["listDocTree"] = true
 	PushCreate(box, tree.Path, arg)
+	return nil
 }
 
-func createTreeTx(tree *parse.Tree) {
+func createTreeTx(tree *parse.Tree) error {
 	transaction := &Transaction{DoOperations: []*Operation{{Action: "create", Data: tree}}}
-	PerformTransactions(&[]*Transaction{transaction})
+	return PerformTransactions(&[]*Transaction{transaction})
 }
 
 var createDocLock = sync.Mutex{}
@@ -2157,7 +2185,9 @@ func createDoc(boxID, p, title, dom string, titleEmpty bool) (tree *parse.Tree, 
 	}
 
 	transaction := &Transaction{DoOperations: []*Operation{{Action: "create", Data: tree}}}
-	PerformTransactions(&[]*Transaction{transaction})
+	if err = PerformTransactions(&[]*Transaction{transaction}); err != nil {
+		return
+	}
 	FlushTxQueue()
 	return
 }

@@ -40,6 +40,7 @@ type Task struct {
 	Async   bool
 	Delay   time.Duration
 	Timeout time.Duration
+	release func()
 }
 
 func AppendTask(action string, handler any, args ...any) {
@@ -77,9 +78,29 @@ func appendTaskWithDelayTimeout(action string, async bool, delay, timeout time.D
 		}
 	}
 
+	if workspaceTask(action) {
+		release, err := util.TryWorkspaceWrite()
+		if err != nil {
+			return
+		}
+		task.release = release
+	}
+
 	queueLock.Lock()
 	defer queueLock.Unlock()
 	taskQueue = append(taskQueue, task)
+}
+
+func workspaceTask(action string) bool {
+	switch action {
+	case DatabaseIndexFull, DatabaseIndexFTS, DatabaseIndex, DatabaseIndexCommit, DatabaseIndexRef,
+		DatabaseIndexEmbedBlock, DatabaseIndexEmbeddingFull, DatabaseIndexEmbeddingRetryFailed,
+		HistoryGenerateFile, HistoryDatabaseIndexFull, HistoryDatabaseIndexCommit,
+		AssetContentDatabaseIndexFull, AssetContentDatabaseIndexCommit,
+		OCRImage, CacheVirtualBlockRef, SetRefDynamicText, SetDefRefCount:
+		return true
+	}
+	return false
 }
 
 func containTask(task *Task, tasks []*Task) bool {
@@ -327,6 +348,9 @@ func ExecTaskJob() {
 	}
 
 	if util.IsExiting.Load() {
+		if task.release != nil {
+			task.release()
+		}
 		return
 	}
 
@@ -362,6 +386,11 @@ func ExecAsyncTaskJob() {
 	}
 
 	if util.IsExiting.Load() {
+		for _, task := range tasks {
+			if task.release != nil {
+				task.release()
+			}
+		}
 		return
 	}
 
@@ -435,6 +464,9 @@ func execTask(task *Task) {
 	defer cancel()
 	ch := make(chan bool, 1)
 	go func() {
+		if task.release != nil {
+			defer task.release()
+		}
 		task.Handler.Call(args)
 		ch <- true
 	}()

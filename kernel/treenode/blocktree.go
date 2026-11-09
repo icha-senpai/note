@@ -128,6 +128,8 @@ func initDBConnection() {
 }
 
 func CloseDatabase() {
+	initDatabaseLock.Lock()
+	defer initDatabaseLock.Unlock()
 	closeDatabase()
 }
 
@@ -670,11 +672,6 @@ func IndexBlockTree(tree *parse.Tree) {
 	indexBlockTreeLock.Lock()
 	defer indexBlockTreeLock.Unlock()
 
-	if nil == db && getEncryptedBlockTreeDB(tree.Box) == nil {
-		logging.LogErrorf("database is nil")
-		return
-	}
-
 	tx, err := beginTxForBox(tree.Box)
 	if err != nil {
 		logging.LogErrorf("begin transaction failed: %s", err)
@@ -730,11 +727,6 @@ func UpsertBlockTree(tree *parse.Tree) {
 	indexBlockTreeLock.Lock()
 	defer indexBlockTreeLock.Unlock()
 
-	if nil == db && getEncryptedBlockTreeDB(tree.Box) == nil {
-		logging.LogErrorf("database is nil")
-		return
-	}
-
 	tx, err := beginTxForBox(tree.Box)
 	if err != nil {
 		logging.LogErrorf("begin transaction failed: %s", err)
@@ -764,7 +756,7 @@ func execInsertBlocktrees(tx *sql.Tx, tree *parse.Tree, changedNodes []*ast.Node
 		logging.LogErrorf("exec database stmt [%s] failed: %s\n  %s", sqlStmt, err, logging.ShortStack())
 
 		if strings.Contains(err.Error(), "database disk image is malformed") {
-			closeDatabase()
+			CloseDatabase()
 			util.RemoveDatabaseFile(util.BlockTreeDBPath)
 			initDatabase(true)
 			logging.LogFatalf(logging.ExitCodeUnavailableDatabase, "database disk image [%s] is malformed, please restart Scribli kernel to rebuild it\n\t%s", util.BlockTreeDBPath, err)
@@ -783,7 +775,7 @@ func execInsertBlocktrees(tx *sql.Tx, tree *parse.Tree, changedNodes []*ast.Node
 			logging.LogErrorf("exec database stmt [%s] failed: %s\n  %s", sqlStmt, err, logging.ShortStack())
 
 			if strings.Contains(err.Error(), "database disk image is malformed") {
-				closeDatabase()
+				CloseDatabase()
 				util.RemoveDatabaseFile(util.BlockTreeDBPath)
 				initDatabase(true)
 				logging.LogFatalf(logging.ExitCodeUnavailableDatabase, "database disk image [%s] is malformed, please restart Scribli kernel to rebuild it\n\t%s", util.BlockTreeDBPath, err)
@@ -823,15 +815,29 @@ func CeilBlockCount(count int) int {
 	return 10000*100 + 1
 }
 
-func queryRow(query string, args ...any) *sql.Row {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+type errorRow struct {
+	err error
+}
+
+func (row errorRow) Scan(_ ...any) error {
+	return row.err
+}
+
+func queryRow(query string, args ...any) rowScanner {
 	query = strings.TrimSpace(query)
 	if "" == query {
 		logging.LogErrorf("statement is empty")
-		return nil
+		return errorRow{err: errors.New("statement is empty")}
 	}
 
+	initDatabaseLock.RLock()
+	defer initDatabaseLock.RUnlock()
 	if nil == db {
-		return nil
+		return errorRow{err: errors.New("database is nil")}
 	}
 	return db.QueryRow(query, args...)
 }
@@ -842,6 +848,8 @@ func query(query string, args ...any) (*sql.Rows, error) {
 		return nil, errors.New("statement is empty")
 	}
 
+	initDatabaseLock.RLock()
+	defer initDatabaseLock.RUnlock()
 	if nil == db {
 		return nil, errors.New("database is nil")
 	}
@@ -854,6 +862,8 @@ func exec(stmt string, args ...any) (sql.Result, error) {
 		return nil, errors.New("statement is empty")
 	}
 
+	initDatabaseLock.RLock()
+	defer initDatabaseLock.RUnlock()
 	if nil == db {
 		return nil, errors.New("database is nil")
 	}
@@ -963,7 +973,7 @@ func queryForBox(box, stmt string, args ...any) (*sql.Rows, error) {
 	return query(stmt, args...)
 }
 
-func queryRowForBox(box, stmt string, args ...any) *sql.Row {
+func queryRowForBox(box, stmt string, args ...any) rowScanner {
 	if boxDB := getEncryptedBlockTreeDB(box); boxDB != nil {
 		return boxDB.QueryRow(stmt, args...)
 	}
@@ -989,6 +999,11 @@ func beginTxForBox(box string) (tx *sql.Tx, err error) {
 	}
 	if IsEncryptedBoxFn != nil && IsEncryptedBoxFn(box) {
 		return nil, errors.New("encrypted blocktree db not opened for box " + box)
+	}
+	initDatabaseLock.RLock()
+	defer initDatabaseLock.RUnlock()
+	if nil == db {
+		return nil, errors.New("database is nil")
 	}
 	return db.Begin()
 }

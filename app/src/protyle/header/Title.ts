@@ -6,7 +6,7 @@ import {
     getEditorRange,
     getSelectionOffset,
 } from "../util/selection";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict} from "../../util/fetch";
 import {replaceFileName, validateName} from "../../editor/rename";
 import {MenuItem} from "../../menus/Menu";
 import {openFileAttr,} from "../../menus/commonMenuItem";
@@ -26,11 +26,16 @@ import {commonClick} from "../wysiwyg/commonClick";
 import {openTitleMenu} from "./openTitleMenu";
 import {electronUndo} from "../undo";
 import {enableLuteMarkdownSyntax, restoreLuteMarkdownSyntax} from "../util/paste";
+import {queueTransaction} from "../util/transactionQueue";
 
 export class Title {
     public element: HTMLElement;
     public editElement: HTMLElement;
     private timeout: number;
+    private pendingRename: () => Promise<void>;
+    private invalidRename = false;
+    private pasteTimeout: number;
+    private pendingPaste: () => void;
 
     constructor(protyle: IProtyle) {
         this.element = document.createElement("div");
@@ -59,10 +64,12 @@ export class Title {
                 } else {
                     text = event.clipboardData.getData("text/plain");
                 }
-                setTimeout(function () {
+                this.pendingPaste = () => {
+                    this.pendingPaste = undefined;
                     document.execCommand("insertText", false, replaceFileName(text));
-                }, 0);
-                this.rename(protyle);
+                    this.rename(protyle);
+                };
+                this.pasteTimeout = window.setTimeout(() => this.pendingPaste?.(), 0);
             });
             this.editElement.addEventListener("click", () => {
                 protyle.toolbar?.element.classList.add("fn__none");
@@ -228,9 +235,7 @@ export class Title {
                         click: () => {
                             focusByRange(getEditorRange(this.editElement));
                             document.execCommand("cut");
-                            setTimeout(() => {
-                                this.rename(protyle);
-                            }, Constants.TIMEOUT_INPUT);
+                            this.rename(protyle);
                         }
                     }).element);
                     window.scribli.menus.menu.append(new MenuItem({
@@ -242,9 +247,7 @@ export class Title {
                             const range = getEditorRange(this.editElement);
                             range.extractContents();
                             focusByRange(range);
-                            setTimeout(() => {
-                                this.rename(protyle);
-                            }, Constants.TIMEOUT_INPUT);
+                            this.rename(protyle);
                         }
                     }).element);
                 }
@@ -315,26 +318,45 @@ export class Title {
 
     private rename(protyle: IProtyle) {
         clearTimeout(this.timeout);
+        this.pendingRename = undefined;
         if (!validateName(this.editElement.textContent, this.editElement)) {
+            this.invalidRename = true;
             const offset = getSelectionOffset(this.editElement);
             this.setTitle(this.editElement.textContent.substring(0, Constants.SIZE_TITLE));
             focusByOffset(this.editElement, offset.start, offset.end);
             return false;
         }
+        this.invalidRename = false;
         hideTooltip();
-        this.timeout = window.setTimeout(() => {
+        this.pendingRename = () => {
             const fileName = replaceFileName(this.editElement.textContent);
-            fetchPost("/api/filetree/renameDoc", {
-                notebook: protyle.notebookId,
-                path: protyle.path,
-                title: fileName,
-            });
             if (fileName !== this.editElement.textContent) {
                 const offset = getSelectionOffset(this.editElement);
                 this.setTitle(fileName);
                 focusByOffset(this.editElement, offset.start, offset.end);
             }
+            return queueTransaction(protyle, () => fetchPostStrict("/api/filetree/renameDoc", {
+                notebook: protyle.notebookId,
+                path: protyle.path,
+                title: fileName,
+            }));
+        };
+        this.timeout = window.setTimeout(() => {
+            void this.flushPendingRename().catch(() => undefined);
         }, Constants.TIMEOUT_INPUT);
+    }
+
+    public flushPendingRename(): Promise<void> {
+        clearTimeout(this.pasteTimeout);
+        this.pendingPaste?.();
+        clearTimeout(this.timeout);
+        this.timeout = undefined;
+        if (this.invalidRename) {
+            return Promise.reject(new Error("invalid title"));
+        }
+        const task = this.pendingRename;
+        this.pendingRename = undefined;
+        return task ? task() : Promise.resolve();
     }
 
     public setTitle(title: string, empty = false) {

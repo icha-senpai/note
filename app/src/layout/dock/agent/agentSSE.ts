@@ -67,6 +67,7 @@ export type ISSEResult = {
 };
 
 import {Constants} from "../../../constants";
+import {workspaceRequest} from "../../../util/workspaceEpoch";
 
 export type IEditorContext = {
     activeDocID?: string;
@@ -125,7 +126,7 @@ export async function fetchAgentSSE(
         if (userEntryID) { body.userEntryID = userEntryID; }
         if (typeof contentRevision === "number") { body.contentRevision = contentRevision; }
 
-        const response = await fetch("/api/ai/agent/chat", {
+        const response = await workspaceRequest("/api/ai/agent/chat", {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",

@@ -6,6 +6,8 @@ export const destroy = (protyle: IProtyle) => {
         return;
     }
     hideElements(["util"], protyle);
+    protyle.wysiwyg?.flushPendingInput();
+    void protyle.title?.flushPendingRename().catch(() => undefined);
     if (isSupportCSSHL()) {
         protyle.highlight.markHL.clear();
         protyle.highlight.mark.clear();

@@ -65,6 +65,11 @@ func FlushTxQueue() {
 
 func PerformTxSync(tx *Transaction) (err error) {
 	defer logging.Recover()
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	if nil == tx.m {
 		tx.m = &sync.Mutex{}
@@ -86,6 +91,8 @@ var (
 	txQueueLock sync.Mutex
 	flushLock   sync.Mutex
 	isFlushing  atomic.Bool
+	txFailures  atomic.Uint64
+	txAsync     sync.WaitGroup
 )
 
 func init() {
@@ -112,6 +119,9 @@ func flushTx(tx *Transaction) {
 
 	start := time.Now()
 	if txErr := performTx(tx); nil != txErr {
+		if txErr.code != TxErrCodeSkipTx {
+			txFailures.Add(1)
+		}
 		switch txErr.code {
 		case TxErrCodeSkipTx:
 
@@ -148,7 +158,12 @@ func flushTx(tx *Transaction) {
 	}
 }
 
-func PerformTransactions(transactions *[]*Transaction) {
+func PerformTransactions(transactions *[]*Transaction) error {
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 	txQueueLock.Lock()
 	defer txQueueLock.Unlock()
 	for _, tx := range *transactions {
@@ -158,6 +173,7 @@ func PerformTransactions(transactions *[]*Transaction) {
 	sort.SliceStable(txQueue, func(i, j int) bool {
 		return txQueue[i].Timestamp < txQueue[j].Timestamp
 	})
+	return nil
 }
 
 func takeQueuedTransactions() (ret []*Transaction) {
@@ -1864,7 +1880,9 @@ func upsertAvBlockRel(node *ast.Node) {
 		})
 	}
 
+	txAsync.Add(1)
 	go func() {
+		defer txAsync.Done()
 		time.Sleep(100 * time.Millisecond)
 
 		affectedAvIDs = gulu.Str.RemoveDuplicatedElem(affectedAvIDs)
@@ -1878,7 +1896,9 @@ func upsertAvBlockRel(node *ast.Node) {
 			attrView, _ := av.ParseAttributeView(avID)
 			if nil != attrView {
 				regenAttrViewGroups(attrView)
-				av.SaveAttributeView(attrView)
+				if err := av.SaveAttributeView(attrView); err != nil {
+					txFailures.Add(1)
+				}
 			}
 
 			ReloadAttrView(avID)
@@ -2293,6 +2313,11 @@ func updateRefTextRenameDoc(renamedTree *parse.Tree) {
 }
 
 func FlushUpdateRefTextRenameDocJob() {
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return
+	}
+	defer release()
 	sql.WaitFlushTx()
 	flushUpdateRefTextRenameDoc()
 }

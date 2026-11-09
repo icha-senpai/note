@@ -112,7 +112,7 @@ func IsSymlinkPath(absPath string) bool {
 	if err != nil {
 		return false
 	}
-	return 0 != fi.Mode()&os.ModeSymlink
+	return isLinkFileInfo(fi)
 }
 
 func IsEmptyDir(p string) bool {
@@ -128,7 +128,14 @@ func IsEmptyDir(p string) bool {
 }
 
 func IsSymlink(dir fs.DirEntry) bool {
-	return dir.Type() == fs.ModeSymlink
+	if dir.Type()&fs.ModeSymlink != 0 {
+		return true
+	}
+	if dir.Type()&fs.ModeIrregular == 0 {
+		return false
+	}
+	info, err := dir.Info()
+	return err == nil && isLinkFileInfo(info)
 }
 
 func IsDirRegularOrSymlink(dir fs.DirEntry) bool {
@@ -402,7 +409,7 @@ func IsReservedFilename(baseName string) bool {
 
 func WalkWithSymlinks(root string, fn fs.WalkDirFunc) error {
 
-	rr, err := filepath.EvalSymlinks(root) // Find real base if there is any symlinks in the path
+	rr, err := ResolveRealPath(root) // Find real base if there is any symlinks in the path
 	if err != nil {
 		return err
 	}
@@ -437,7 +444,7 @@ func getWalkFn(visitedDirs map[string]struct{}, fn fs.WalkDirFunc) fs.WalkDirFun
 		}
 
 		// path is a symlink
-		rp, err := filepath.EvalSymlinks(path)
+		rp, err := ResolveRealPath(path)
 		if err != nil {
 			return err
 		}

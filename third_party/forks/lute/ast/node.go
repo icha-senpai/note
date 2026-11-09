@@ -1,6 +1,5 @@
 // Copyright (c) 2019-present, Scribli
 
-
 package ast
 
 import (
@@ -460,7 +459,7 @@ func (n *Node) SetIALAttr(name, value string) {
 
 func (n *Node) IALAttr(name string) string {
 	for _, kv := range n.KramdownIAL {
-		if name == kv[0] {
+		if len(kv) >= 2 && name == kv[0] {
 			return html.UnescapeAttrVal(kv[1])
 		}
 	}

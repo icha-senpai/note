@@ -165,10 +165,10 @@ const getTableHTMLs = (data: IAVTable, e: HTMLElement, virtualData: IAVVirtualDa
         if (column.hidden) {
             return;
         }
-        contentHTML += `<div class="av__cell av__cell--header" data-col-id="${column.id}"  draggable="true" 
-data-icon="${column.icon}" data-dtype="${column.type}" data-wrap="${column.wrap}" data-pin="${column.pin}" 
-data-desc="${escapeAttr(column.desc)}" data-align="${column.align || ""}" data-position="north"
-style="width: ${column.width || "200px"};">
+        contentHTML += `<div class="av__cell av__cell--header" data-col-id="${escapeAttr(escapeHtml(column.id))}"  draggable="true"
+data-icon="${escapeAttr(escapeHtml(column.icon))}" data-dtype="${escapeAttr(escapeHtml(column.type))}" data-wrap="${column.wrap}" data-pin="${column.pin}"
+data-desc="${escapeAttr(escapeHtml(column.desc))}" data-align="${escapeAttr(escapeHtml(column.align || ""))}" data-position="north"
+style="width: ${escapeAttr(escapeHtml(column.width)) || "200px"};">
     ${column.icon ? unicode2Emoji(column.icon, "av__cellheadericon", true) : `<svg class="av__cellheadericon"><use xlink:href="#${getColIconByType(column.type)}"></use></svg>`}
     <span class="av__celltext fn__flex-1">${escapeHtml(column.name)}</span>
     ${column.pin ? '<svg class="av__cellheadericon av__cellheadericon--pin"><use xlink:href="#iconPin"></use></svg>' : ""}
@@ -178,10 +178,10 @@ style="width: ${column.width || "200px"};">
             contentHTML += "</div>";
         }
         if (column.type === "lineNumber") {
-            calcHTML += `<div data-col-id="${column.id}" data-dtype="${column.type}" class="av__calc" style="width: ${column.width || "200px"}">&nbsp;</div>`;
+            calcHTML += `<div data-col-id="${escapeAttr(escapeHtml(column.id))}" data-dtype="${escapeAttr(escapeHtml(column.type))}" class="av__calc" style="width: ${escapeAttr(escapeHtml(column.width)) || "200px"}">&nbsp;</div>`;
         } else {
-            calcHTML += `<div class="av__calc${column.calc && column.calc.operator !== "" ? " av__calc--ashow" : ""}" data-col-id="${column.id}" data-dtype="${column.type}" data-operator="${column.calc?.operator || ""}" 
-style="width: ${column.width || "200px"}">${getCalcValue(column) || `<svg><use xlink:href="#iconDown"></use></svg><small>${window.scribli.languages.calc}</small>`}</div>`;
+            calcHTML += `<div class="av__calc${column.calc && column.calc.operator !== "" ? " av__calc--ashow" : ""}" data-col-id="${escapeAttr(escapeHtml(column.id))}" data-dtype="${escapeAttr(escapeHtml(column.type))}" data-operator="${escapeAttr(escapeHtml(column.calc?.operator || ""))}"
+style="width: ${escapeAttr(escapeHtml(column.width)) || "200px"}">${getCalcValue(column) || `<svg><use xlink:href="#iconDown"></use></svg><small>${window.scribli.languages.calc}</small>`}</div>`;
         }
         if (column.calc && column.calc.operator !== "") {
             hasCalc = true;
@@ -266,7 +266,7 @@ const renderGroupTable = (options: ITableOptions) => {
     options.data.view.groups.forEach((group: IAVTable) => {
         if (group.groupHidden === 0) {
             avBodyHTML += `${getGroupTitleHTML(group, group.rowCount)}
-<div data-group-id="${group.id}" data-page-size="${group.pageSize}" data-dtype="${group.groupKey.type}" data-content="${Lute.EscapeHTMLStr(group.groupValue.text?.content || "")}"${options.resetData.virtualData[group.id]?.locate ? ' data-av-locate-window="true"' : ""} style="float: left" class="av__body${group.groupFolded ? " fn__none" : ""}">${getTableHTMLs(group, options.blockElement, options.resetData.virtualData[group.id])}</div>`;
+<div data-group-id="${escapeAttr(escapeHtml(group.id))}" data-page-size="${group.pageSize}" data-dtype="${escapeAttr(escapeHtml(group.groupKey.type))}" data-content="${escapeAttr(escapeHtml(group.groupValue.text?.content || ""))}"${options.resetData.virtualData[group.id]?.locate ? ' data-av-locate-window="true"' : ""} style="float: left" class="av__body${group.groupFolded ? " fn__none" : ""}">${getTableHTMLs(group, options.blockElement, options.resetData.virtualData[group.id])}</div>`;
         }
     });
     if (options.renderAll) {

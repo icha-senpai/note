@@ -1,6 +1,5 @@
 // Copyright (c) 2019-present, Scribli
 
-
 package render
 
 import (
@@ -1184,7 +1183,7 @@ func (r *ProtyleRenderer) renderTableCell(node *ast.Node, entering bool) ast.Wal
 
 func (r *ProtyleRenderer) renderTableRow(node *ast.Node, entering bool) ast.WalkStatus {
 	if entering {
-		r.Tag("tr", nil, false)
+		r.Tag("tr", safeIALAttrs(node.KramdownIAL), false)
 	} else {
 		r.Tag("/tr", nil, false)
 	}
@@ -1199,7 +1198,7 @@ func (r *ProtyleRenderer) renderTableHead(node *ast.Node, entering bool) ast.Wal
 				for th := node.FirstChild.FirstChild; nil != th; th = th.Next {
 					if ast.NodeTableCell == th.Type {
 						if style := th.IALAttr("style"); "" != style {
-							r.Tag("col", [][]string{{"style", style}}, true)
+							r.Tag("col", [][]string{{"style", escapeHTMLAttrVal(style)}}, true)
 						} else {
 							r.Tag("col", nil, true)
 						}
@@ -1210,7 +1209,7 @@ func (r *ProtyleRenderer) renderTableHead(node *ast.Node, entering bool) ast.Wal
 			cols := strings.Split(colgroup, "|")
 			for _, style := range cols {
 				if "" != style {
-					r.Tag("col", [][]string{{"style", style}}, true)
+					r.Tag("col", [][]string{{"style", escapeHTMLAttrVal(style)}}, true)
 				} else {
 					r.Tag("col", nil, true)
 				}
@@ -1241,12 +1240,8 @@ func (r *ProtyleRenderer) renderTable(node *ast.Node, entering bool) ast.WalkSta
 		r.contenteditable(node, &attrs)
 		r.spellcheck(&attrs)
 		r.Tag("table", attrs, false)
-		caption := node.IALAttr("caption")
-		if "" != caption {
-			if r.Options.Sanitize {
-				caption = Sanitize(caption)
-			}
-			r.WriteString(html.UnescapeHTMLStr(caption))
+		if caption := node.IALAttr("caption"); "" != caption {
+			r.WriteString(renderTableCaption(caption, true))
 		}
 	} else {
 		r.Tag("/tbody", nil, false)
@@ -1902,7 +1897,7 @@ func (r *ProtyleRenderer) renderSoftBreak(node *ast.Node, entering bool) ast.Wal
 }
 
 func (r *ProtyleRenderer) spanNodeAttrs(node *ast.Node, attrs *[][]string) {
-	*attrs = append(*attrs, node.KramdownIAL...)
+	*attrs = append(*attrs, safeIALAttrs(node.KramdownIAL)...)
 }
 
 func (r *ProtyleRenderer) blockNodeAttrs(node *ast.Node, attrs *[][]string, class string) {
@@ -1912,10 +1907,10 @@ func (r *ProtyleRenderer) blockNodeAttrs(node *ast.Node, attrs *[][]string, clas
 	r.nodeClass(node, attrs, class)
 
 	for _, ial := range node.KramdownIAL {
-		if "id" == ial[0] {
+		if len(ial) < 2 || "id" == ial[0] || !safeHTMLAttrName(ial[0]) {
 			continue
 		}
-		*attrs = append(*attrs, []string{ial[0], strings.ReplaceAll(ial[1], editor.IALValEscNewLine, "\n")})
+		*attrs = append(*attrs, []string{ial[0], escapeHTMLAttrVal(strings.ReplaceAll(ial[1], editor.IALValEscNewLine, "\n"))})
 	}
 }
 
@@ -1948,7 +1943,7 @@ func (r *ProtyleRenderer) spellcheck(attrs *[][]string) {
 
 func (r *ProtyleRenderer) contenteditable(node *ast.Node, attrs *[][]string) {
 	if contenteditable := node.IALAttr("contenteditable"); "" != contenteditable {
-		*attrs = append(*attrs, []string{"contenteditable", contenteditable})
+		*attrs = append(*attrs, []string{"contenteditable", escapeHTMLAttrVal(contenteditable)})
 	} else {
 		*attrs = append(*attrs, []string{"contenteditable", strconv.FormatBool(r.Options.ProtyleContenteditable)})
 	}

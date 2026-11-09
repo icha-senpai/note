@@ -548,7 +548,9 @@ func insertCanvasEmbedBlock(canvasID string, embed canvasEmbed) (blockID, markdo
 	transactions := []*model.Transaction{{
 		DoOperations: []*model.Operation{op},
 	}}
-	model.PerformTransactions(&transactions)
+	if err = model.PerformTransactions(&transactions); err != nil {
+		return "", "", err
+	}
 	model.FlushTxQueue()
 
 	reloadID := embed.ParentID

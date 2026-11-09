@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -57,9 +58,11 @@ type Repo struct {
 	DeviceOS    string
 	IgnoreLines []string
 
-	store    *Store
-	chunkPol chunker.Pol
-	cloud    cloud.Cloud
+	store       *Store
+	chunkPol    chunker.Pol
+	cloud       cloud.Cloud
+	fileStateMu sync.Mutex
+	fileState   *localFileState
 }
 
 func NewRepo(dataPath, repoPath, historyPath, tempPath, deviceID, deviceName, deviceOS string, aesKey []byte, ignoreLines []string, cloud cloud.Cloud) (ret *Repo, err error) {
@@ -139,6 +142,19 @@ func (repo *Repo) Reset() (err error) {
 func (repo *Repo) Purge(ctx context.Context, retentionIndexIDs ...string) (ret *entity.PurgeStat, err error) {
 	lock.Lock()
 	defer lock.Unlock()
+	_, latestErr := os.Stat(filepath.Join(repo.Path, "refs", "latest"))
+	if _, err = repo.Latest(); err != nil {
+		if errors.Is(err, ErrNotFoundIndex) {
+			return &entity.PurgeStat{}, nil
+		}
+		return nil, err
+	}
+	if errors.Is(latestErr, os.ErrNotExist) {
+		return nil, errors.New("latest snapshot reference was recovered; retry purge after review")
+	}
+	if latestErr != nil {
+		return nil, latestErr
+	}
 	return repo.store.Purge(ctx, retentionIndexIDs...)
 }
 
@@ -164,14 +180,14 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		return
 	}
 
-	objIDs := map[string]bool{}
-	for objPath, _ := range objInfos {
+	objIDs := map[string]string{}
+	for objPath := range objInfos {
 		objID := strings.ReplaceAll(objPath, "/", "")
-		if "" == objID {
-			logging.LogWarnf("got empty object ID [path=%s]", objPath)
+		if !validObjectID(objID) || objPath != objID[:2]+"/"+objID[2:] || objInfos[objPath] == nil {
+			logging.LogWarnf("invalid object path [%s]", objPath)
 			continue
 		}
-		objIDs[objID] = true
+		objIDs[strings.ToLower(objID)] = objPath
 	}
 
 	eventbus.Publish(eventbus.EvtCloudPurgeListIndexes, context)
@@ -182,6 +198,9 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		return
 	}
 
+	if len(objInfos) > 0 && len(objIDs) == 0 {
+		return nil, errors.New("cloud object listing is not recursive or contains no valid objects")
+	}
 	if 1 > len(indexIDs) || 1 > len(objIDs) {
 		logging.LogInfof("skip purge cloud")
 		return
@@ -197,6 +216,13 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 
 	refIndexIDs := map[string]bool{}
 	for r := range refs {
+		if r == "tags" {
+			return nil, errors.New("cloud reference listing is not recursive")
+		}
+		if r == "" || r == "." || r == ".." || strings.Contains(r, `\`) ||
+			path.IsAbs(r) || path.Clean(r) != r || strings.HasPrefix(r, "../") {
+			return nil, errors.New("invalid cloud ref path")
+		}
 		ref, getErr := repo.cloud.DownloadObject(path.Join("refs", r))
 		if nil != getErr {
 			err = getErr
@@ -205,12 +231,18 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		}
 
 		refID := strings.TrimSpace(string(ref))
-		refIndexIDs[refID] = true
+		if !validObjectID(refID) {
+			return nil, errors.New("invalid cloud ref index ID")
+		}
+		refIndexIDs[strings.ToLower(refID)] = true
+	}
+	if len(refIndexIDs) == 0 {
+		return nil, errors.New("cloud repository has no snapshot references")
 	}
 
 	unreferencedIndexIDs := map[string]bool{}
 	for indexID := range indexIDs {
-		if !refIndexIDs[indexID] {
+		if validObjectID(indexID) && !refIndexIDs[strings.ToLower(indexID)] {
 			unreferencedIndexIDs[indexID] = true
 		}
 	}
@@ -221,11 +253,17 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	for refID := range refIndexIDs {
 		index, getErr := repo.cloud.GetIndex(refID)
 		if nil != getErr {
-			logging.LogWarnf("get index [%s] failed: %s", refID, getErr)
-			continue
+			return nil, getErr
+		}
+		if index == nil || !strings.EqualFold(index.ID, refID) {
+			return nil, errors.New("cloud index ID mismatch")
 		}
 
 		for _, fileID := range index.Files {
+			if !validObjectID(fileID) {
+				return nil, errors.New("invalid cloud file ID")
+			}
+			fileID = strings.ToLower(fileID)
 			referencedObjIDs[fileID] = true
 			referencedFileIDs[fileID] = true
 		}
@@ -234,10 +272,13 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	var files []*entity.File
 	var filesIDs []string
 	for fileID := range referencedFileIDs {
-		f, _ := repo.GetFile(fileID)
-		if nil != f {
+		f, getErr := repo.store.readFileFromDisk(fileID)
+		if getErr == nil {
 			files = append(files, f)
 			continue
+		}
+		if !errors.Is(getErr, os.ErrNotExist) {
+			return nil, getErr
 		}
 
 		filesIDs = append(filesIDs, fileID)
@@ -252,9 +293,26 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 	files = append(files, dFiles...)
 
+	seenFiles := map[string]bool{}
 	for _, f := range files {
+		if f == nil || f.Size < 0 || len(f.Chunks) == 0 || !validObjectID(f.ID) || !referencedFileIDs[strings.ToLower(f.ID)] ||
+			!strings.EqualFold(entity.NewFile(f.Path, f.Size, f.Updated).ID, f.ID) {
+			return nil, errors.New("invalid cloud file metadata")
+		}
+		seenFiles[strings.ToLower(f.ID)] = true
 		for _, chunkID := range f.Chunks {
-			referencedObjIDs[chunkID] = true
+			if !validObjectID(chunkID) {
+				return nil, errors.New("invalid cloud chunk ID")
+			}
+			referencedObjIDs[strings.ToLower(chunkID)] = true
+		}
+	}
+	if len(seenFiles) != len(referencedFileIDs) {
+		return nil, errors.New("missing cloud file metadata")
+	}
+	for id := range referencedObjIDs {
+		if _, ok := objIDs[id]; !ok {
+			return nil, errors.New("referenced cloud object is missing from listing")
 		}
 	}
 
@@ -270,7 +328,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 
 	unreferencedPaths := []string{}
 	for unreferencedID := range unreferencedIDs {
-		unreferencedPath := path.Join(unreferencedID[:2], unreferencedID[2:])
+		unreferencedPath := objIDs[unreferencedID]
 		objInfo := objInfos[unreferencedPath]
 		if nil == objInfo {
 			logging.LogWarnf("unreferenced object [%s] not found", unreferencedPath)
@@ -284,9 +342,15 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 	unreferencedPaths = gulu.Str.RemoveDuplicatedElem(unreferencedPaths)
 
-	checkIndexIDs, _ := repo.cloud.ListObjects("check/indexes/")
+	checkIndexIDs, listErr := repo.cloud.ListObjects("check/indexes/")
+	if listErr != nil {
+		return nil, listErr
+	}
 	var unreferencedCheckIndexPaths []string
 	for checkIndexID := range checkIndexIDs {
+		if !validObjectID(checkIndexID) {
+			continue
+		}
 		checkIndexPath := path.Join("check", "indexes", checkIndexID)
 		unreferencedCheckIndexPaths = append(unreferencedCheckIndexPaths, checkIndexPath)
 	}
@@ -393,16 +457,33 @@ var workspaceDataDirs = []string{"assets", "emojis", "snippets", "storage", "tem
 var removeEmptyDirExcludes = append(workspaceDataDirs, ".git")
 
 func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, removes []*entity.File, err error) {
+	upserts, removes, _, err = repo.CheckoutWithChanges(id, context)
+	return
+}
+
+func (repo *Repo) CheckoutWithChanges(id string, context map[string]interface{}, onChange ...func()) (upserts, removes []*entity.File, changed bool, err error) {
 	lock.Lock()
 	defer lock.Unlock()
+	markChanged := func() {
+		changed = true
+		for _, observer := range onChange {
+			if observer != nil {
+				observer()
+			}
+		}
+	}
 
 	index, err := repo.store.GetIndex(id)
 	if nil != err {
 		return
 	}
 
+	_, statErr := os.Stat(repo.DataPath)
 	if err = os.MkdirAll(repo.DataPath, 0755); nil != err {
 		return
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		markChanged()
 	}
 	var files []*entity.File
 	ignoreMatcher := repo.ignoreMatcher()
@@ -435,40 +516,68 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 		return
 	}
 
-	defer gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
-
 	latestFiles, err := repo.getFiles(index.Files)
 	if nil != err {
 		return
 	}
 
-	upserts, removes = repo.diffUpsertRemove(latestFiles, files, false)
+	if _, err = repo.validateCheckoutFiles(repo.DataPath, latestFiles); err != nil {
+		return
+	}
+	rootReal, err := resolveRealPath(repo.DataPath)
+	if err != nil {
+		return nil, nil, changed, err
+	}
+	targets := make(map[string]bool, len(latestFiles))
+	for _, file := range latestFiles {
+		_, key, pathErr := checkoutDestination(repo.DataPath, rootReal, file.Path)
+		if pathErr != nil {
+			return nil, nil, changed, pathErr
+		}
+		targets[key] = true
+		var same bool
+		same, err = repo.checkoutMatches(file)
+		if err != nil {
+			return nil, nil, changed, err
+		}
+		if !same {
+			upserts = append(upserts, file)
+		}
+	}
+	for _, file := range files {
+		_, key, pathErr := checkoutDestination(repo.DataPath, rootReal, file.Path)
+		if pathErr != nil {
+			return nil, nil, changed, pathErr
+		}
+		if !targets[key] {
+			removes = append(removes, file)
+		}
+	}
 	if 1 > len(upserts) && 1 > len(removes) {
 		return
 	}
 
-	err = repo.checkoutFiles(upserts, context)
+	err = repo.checkoutBatchApply(repo.DataPath, upserts, removes, context, markChanged)
 	if nil != err {
 		return
 	}
-
-	total := len(removes)
-	eventbus.Publish(eventbus.EvtCheckoutRemoveFiles, context, total)
-	for i, f := range removes {
-		absPath := repo.absPath(f.Path)
-		if err = filelock.Remove(absPath); nil != err {
-			return
-		}
-		eventbus.Publish(eventbus.EvtCheckoutRemoveFile, context, i+1, total)
-	}
+	gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
 	return
 }
 
-func (repo *Repo) Index(memo string, checkChunks bool, context map[string]interface{}) (ret *entity.Index, err error) {
+type IndexOptions struct {
+	FullCheck bool
+}
+
+func (repo *Repo) Index(memo string, checkChunks bool, context map[string]interface{}) (*entity.Index, error) {
+	return repo.IndexWithOptions(memo, checkChunks, context, IndexOptions{})
+}
+
+func (repo *Repo) IndexWithOptions(memo string, checkChunks bool, context map[string]interface{}, options IndexOptions) (ret *entity.Index, err error) {
 	lock.Lock()
 	defer lock.Unlock()
 
-	ret, err = repo.index(memo, checkChunks, context)
+	ret, err = repo.indexWithOptions(memo, checkChunks, context, options)
 	return
 }
 
@@ -497,12 +606,47 @@ func (repo *Repo) GetFile(fileID string) (ret *entity.File, err error) {
 	return
 }
 
+func (repo *Repo) ValidateCheckoutFile(file *entity.File) error {
+	_, err := repo.validateCheckoutFiles(repo.DataPath, []*entity.File{file})
+	return err
+}
+
 func (repo *Repo) OpenFile(file *entity.File) (ret []byte, err error) {
 	ret, err = repo.openFile(file)
 	return
 }
 
-func (repo *Repo) SearchFile(keyword string, page int, pageSize int) (ret []*entity.File, fileIndexIDs map[string]string, totalCount, pageCount int, err error) {
+type IndexFilter func(*entity.Index) bool
+
+func matchesIndexFilters(index *entity.Index, filters []IndexFilter) bool {
+	for _, filter := range filters {
+		if filter != nil && !filter(index) {
+			return false
+		}
+	}
+	return true
+}
+
+func pageBounds(total, page, pageSize int) (start, end, pageCount int) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 32
+	}
+	pageCount = total / pageSize
+	if total%pageSize != 0 {
+		pageCount++
+	}
+	if total == 0 || page > pageCount {
+		return 0, 0, pageCount
+	}
+	start = (page - 1) * pageSize
+	end = start + min(pageSize, total-start)
+	return
+}
+
+func (repo *Repo) SearchFile(keyword string, page int, pageSize int, filters ...IndexFilter) (ret []*entity.File, fileIndexIDs map[string]string, totalCount, pageCount int, err error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -527,7 +671,7 @@ func (repo *Repo) SearchFile(keyword string, page int, pageSize int) (ret []*ent
 				}
 			}
 			return nil
-		})
+		}, filters...)
 	}
 	lock.Unlock()
 	if nil != collectErr {
@@ -552,13 +696,16 @@ func (repo *Repo) SearchFile(keyword string, page int, pageSize int) (ret []*ent
 		poolSize = len(allFileIDs)
 	}
 
-	p, _ := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
+	p, poolErr := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
 		defer wg.Done()
 
 		fileID := arg.(string)
 		file, getErr := repo.store.GetFile(fileID)
 		if nil != getErr {
 			logging.LogErrorf("get file [%s] failed: %s", fileID, getErr)
+			errMu.Lock()
+			workerErrs = append(workerErrs, getErr)
+			errMu.Unlock()
 			return
 		}
 
@@ -612,10 +759,19 @@ func (repo *Repo) SearchFile(keyword string, page int, pageSize int) (ret []*ent
 			mu.Unlock()
 		}
 	})
+	if poolErr != nil {
+		err = poolErr
+		return
+	}
 
 	for _, fileID := range allFileIDs {
 		wg.Add(1)
-		p.Invoke(fileID)
+		if invokeErr := p.Invoke(fileID); invokeErr != nil {
+			wg.Done()
+			errMu.Lock()
+			workerErrs = append(workerErrs, invokeErr)
+			errMu.Unlock()
+		}
 	}
 	wg.Wait()
 	p.Release()
@@ -625,22 +781,16 @@ func (repo *Repo) SearchFile(keyword string, page int, pageSize int) (ret []*ent
 		return
 	}
 
-	sort.Slice(matches, func(i, j int) bool { return matches[i].Updated > matches[j].Updated })
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Updated == matches[j].Updated {
+			return matches[i].ID < matches[j].ID
+		}
+		return matches[i].Updated > matches[j].Updated
+	})
 
 	totalCount = len(matches)
-	if totalCount == 0 {
-		pageCount = 0
-		return
-	}
-	pageCount = int(math.Ceil(float64(totalCount) / float64(pageSize)))
-	start := (page - 1) * pageSize
-	end := page * pageSize
-	if start > totalCount {
-		start = totalCount
-	}
-	if end > totalCount {
-		end = totalCount
-	}
+	start, end, count := pageBounds(totalCount, page, pageSize)
+	pageCount = count
 	ret = matches[start:end]
 	fileIndexIDs = make(map[string]string, len(ret))
 	for _, f := range ret {
@@ -649,19 +799,13 @@ func (repo *Repo) SearchFile(keyword string, page int, pageSize int) (ret []*ent
 	return
 }
 
-func (repo *Repo) GetIndexesIter(page, pageSize int, handler func(index *entity.Index) error) (totalCount, pageCount int, err error) {
+func (repo *Repo) GetIndexesIter(page, pageSize int, handler func(index *entity.Index) error, filters ...IndexFilter) (totalCount, pageCount int, err error) {
 	lock.Lock()
 	defer lock.Unlock()
-	return repo.getIndexesIter(page, pageSize, handler)
+	return repo.getIndexesIter(page, pageSize, handler, filters...)
 }
 
-func (repo *Repo) getIndexesIter(page, pageSize int, handler func(index *entity.Index) error) (totalCount, pageCount int, err error) {
-	if page <= 0 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 32
-	}
+func (repo *Repo) getIndexesIter(page, pageSize int, handler func(index *entity.Index) error, filters ...IndexFilter) (totalCount, pageCount int, err error) {
 	if handler == nil {
 		return 0, 0, fmt.Errorf("handler is nil")
 	}
@@ -684,37 +828,58 @@ func (repo *Repo) getIndexesIter(page, pageSize int, handler func(index *entity.
 			continue
 		}
 		name := e.Name()
-		if len(name) != 40 {
+		if !validObjectID(name) {
 			continue
 		}
 		info, infoErr := e.Info()
 		if infoErr != nil {
-			logging.LogWarnf("get info for index file [%s] failed: %s", name, infoErr)
+			return 0, 0, infoErr
+		}
+		if info.IsDir() {
 			continue
 		}
 		list = append(list, idxEntry{id: name, mod: info.ModTime()})
 	}
 
 	sort.Slice(list, func(i, j int) bool {
+		if list[i].mod.Equal(list[j].mod) {
+			return list[i].id < list[j].id
+		}
 		return list[i].mod.After(list[j].mod)
 	})
 
-	totalCount = len(list)
-	if totalCount == 0 {
-		pageCount = 0
+	var filtered bool
+	for _, filter := range filters {
+		if filter != nil {
+			filtered = true
+			break
+		}
+	}
+	if filtered {
+		indexes := make([]*entity.Index, 0, len(list))
+		for _, item := range list {
+			index, getErr := repo.store.GetIndex(item.id)
+			if getErr != nil {
+				return 0, 0, getErr
+			}
+			if matchesIndexFilters(index, filters) {
+				indexes = append(indexes, index)
+			}
+		}
+		totalCount = len(indexes)
+		start, end, count := pageBounds(totalCount, page, pageSize)
+		pageCount = count
+		for _, index := range indexes[start:end] {
+			if err = handler(index); err != nil {
+				return
+			}
+		}
 		return
 	}
-	pageCount = int(math.Ceil(float64(totalCount) / float64(pageSize)))
 
-	start := (page - 1) * pageSize
-	end := page * pageSize
-	if start > totalCount {
-		start = totalCount
-	}
-	if end > totalCount {
-		end = totalCount
-	}
-
+	totalCount = len(list)
+	start, end, count := pageBounds(totalCount, page, pageSize)
+	pageCount = count
 	for _, it := range list[start:end] {
 		index, getErr := repo.store.GetIndex(it.id)
 		if getErr != nil {
@@ -729,64 +894,20 @@ func (repo *Repo) getIndexesIter(page, pageSize int, handler func(index *entity.
 	return
 }
 
-func (repo *Repo) GetIndexes(page, pageSize int) (ret []*entity.Index, totalCount, pageCount int, err error) {
+func (repo *Repo) GetIndexes(page, pageSize int, filters ...IndexFilter) (ret []*entity.Index, totalCount, pageCount int, err error) {
 	lock.Lock()
 	defer lock.Unlock()
-
-	dir := filepath.Join(repo.Path, "indexes")
-	entries, err := os.ReadDir(dir)
-	if nil != err {
-		logging.LogErrorf("read dir [%s] failed: %s", dir, err)
-		return
-	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		infoI, _ := entries[i].Info()
-		infoJ, _ := entries[j].Info()
-		if nil == infoI || nil == infoJ {
-			return false
-		}
-		return infoI.ModTime().After(infoJ.ModTime())
-	})
-
-	i := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		if 40 == len(name) {
-			entries[i] = entry
-			i++
-		}
-	}
-	for j := i; j < len(entries); j++ {
-		entries[j] = nil
-	}
-	entries = entries[:i]
-	totalCount = i
-	pageCount = int(math.Ceil(float64(totalCount) / float64(pageSize)))
-
-	start := (page - 1) * pageSize
-	end := page * pageSize
-
-	if start > totalCount {
-		start = totalCount
-	}
-	if end > totalCount {
-		end = totalCount
-	}
-
-	for _, entry := range entries[start:end] {
-		index, getErr := repo.store.GetIndex(entry.Name())
-		if nil != getErr {
-			err = getErr
-			return
-		}
-
+	totalCount, pageCount, err = repo.getIndexesIter(page, pageSize, func(index *entity.Index) error {
 		ret = append(ret, index)
-	}
+		return nil
+	}, filters...)
 	return
 }
 
 func (repo *Repo) removeCloudObjects(objects []string) (err error) {
+	if len(objects) == 0 {
+		return nil
+	}
 	waitGroup := &sync.WaitGroup{}
 	var removeErr error
 	poolSize := repo.cloud.GetConcurrentReqs()
@@ -832,8 +953,12 @@ func (repo *Repo) removeCloudObjects(objects []string) (err error) {
 }
 
 func (repo *Repo) index(memo string, checkChunks bool, context map[string]interface{}) (ret *entity.Index, err error) {
+	return repo.indexWithOptions(memo, checkChunks, context, IndexOptions{})
+}
+
+func (repo *Repo) indexWithOptions(memo string, checkChunks bool, context map[string]interface{}, options IndexOptions) (ret *entity.Index, err error) {
 	for i := 0; i < 7; i++ {
-		ret, err = repo.index0(memo, checkChunks, context)
+		ret, err = repo.index0(memo, checkChunks, context, options)
 		if nil == err {
 			return
 		}
@@ -849,8 +974,9 @@ func (repo *Repo) index(memo string, checkChunks bool, context map[string]interf
 	return
 }
 
-func (repo *Repo) index0(memo string, checkChunks bool, context map[string]interface{}) (ret *entity.Index, err error) {
+func (repo *Repo) index0(memo string, checkChunks bool, context map[string]interface{}, options IndexOptions) (ret *entity.Index, err error) {
 	var files []*entity.File
+	stamps := map[string]fileStamp{}
 	ignoreMatcher := repo.ignoreMatcher()
 	eventbus.Publish(eventbus.EvtIndexBeforeWalkData, context, repo.DataPath)
 	start := time.Now()
@@ -880,6 +1006,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		}
 
 		files = append(files, entity.NewFile(p, info.Size(), info.ModTime().UnixMilli()))
+		stamps[p] = stampFile(path, info)
 		eventbus.Publish(eventbus.EvtIndexWalkData, context, p)
 		return nil
 	})
@@ -939,7 +1066,13 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 				eventbus.Publish(eventbus.EvtIndexGetLatestFile, context, int(count.Load()), total)
 
 				fileID := arg.(string)
-				file, getErr := repo.store.GetFile(fileID)
+				var file *entity.File
+				var getErr error
+				if options.FullCheck {
+					file, getErr = repo.store.readFileFromDisk(fileID)
+				} else {
+					file, getErr = repo.store.GetFile(fileID)
+				}
 				if nil != getErr {
 					logging.LogErrorf("get file [%s] failed: %s", fileID, getErr)
 					workerErrLock.Lock()
@@ -952,40 +1085,6 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 				latestFiles = append(latestFiles, file)
 				lock.Unlock()
 
-				if checkChunks {
-					// Check local data chunk integrity before data synchronization
-					for _, chunk := range file.Chunks {
-						info, statErr := repo.store.Stat(chunk)
-						if nil == statErr {
-							continue
-						}
-
-						if nil != info {
-							logging.LogWarnf("stat file [%s, %s, %s, %d] chunk [%s, perm=%04o] failed: %s",
-								file.ID, file.Path, time.UnixMilli(file.Updated).Format("2006-01-02 15:04:05"), file.Size, chunk, info.Mode().Perm(), statErr)
-						} else {
-							logging.LogWarnf("stat file [%s, %s, %s, %d] chunk [%s] failed: %s",
-								file.ID, file.Path, time.UnixMilli(file.Updated).Format("2006-01-02 15:04:05"), file.Size, chunk, statErr)
-						}
-
-						if errors.Is(statErr, os.ErrPermission) {
-							// Improve checking local data chunk integrity before data sync
-							if chmodErr := os.Chmod(chunk, 0644); nil != chmodErr {
-								logging.LogWarnf("chmod file [%s] failed: %s", chunk, chmodErr)
-							} else {
-								logging.LogInfof("chmod file [%s] to [0644]", chunk)
-							}
-							continue
-						}
-
-						if errors.Is(statErr, os.ErrNotExist) {
-							workerErrLock.Lock()
-							workerErrs = append(workerErrs, ErrRepoFatal)
-							workerErrLock.Unlock()
-							return
-						}
-					}
-				}
 			})
 
 			for _, f := range latest.Files {
@@ -1007,9 +1106,59 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		}
 	}
 
-	upserts, removes = repo.diffUpsertRemove(files, latestFiles, false)
+	if options.FullCheck || checkChunks {
+		// Check local data chunk integrity before data synchronization
+		for _, file := range latestFiles {
+			var stored *entity.File
+			var getErr error
+			if options.FullCheck {
+				stored, getErr = repo.store.readFileFromDisk(file.ID)
+			} else {
+				stored, getErr = repo.store.GetFile(file.ID)
+			}
+			if getErr != nil {
+				return nil, getErr
+			}
+			if !reflect.DeepEqual(stored, file) {
+				return nil, errors.New("snapshot file metadata mismatch")
+			}
+			if options.FullCheck {
+				if err = repo.verifyStoredFile(stored); err != nil {
+					return nil, err
+				}
+			} else {
+				// Improve checking local data chunk integrity before data sync
+				for _, chunkID := range stored.Chunks {
+					info, statErr := repo.store.Stat(chunkID)
+					if statErr != nil {
+						return nil, statErr
+					}
+					if !info.Mode().IsRegular() || info.Mode().Perm()&0444 == 0 {
+						return nil, os.ErrPermission
+					}
+					_, chunkPath := repo.store.AbsPath(chunkID)
+					handle, openErr := os.Open(chunkPath)
+					if openErr != nil {
+						return nil, openErr
+					}
+					if closeErr := handle.Close(); closeErr != nil {
+						return nil, closeErr
+					}
+				}
+			}
+		}
+	}
+	repo.loadFileState(latest.ID)
+	upserts, removes, err = repo.diffLocalFiles(files, latestFiles, stamps, options.FullCheck)
+	if err != nil {
+		return nil, err
+	}
 	if 1 > len(upserts) && 1 > len(removes) {
+		if err = repo.validateObservations(files); err != nil {
+			return nil, err
+		}
 		ret = latest
+		repo.saveFileState(ret, files)
 		return
 	}
 
@@ -1038,7 +1187,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 
 		count.Add(1)
 		file := arg.(*entity.File)
-		putErr := repo.putFileChunks(file, context, int(count.Load()), total)
+		putErr := repo.putFileChunks(file, stamps[file.Path], context, int(count.Load()), total)
 		if nil != putErr {
 			workerErrLock.Lock()
 			workerErrs = append(workerErrs, putErr)
@@ -1079,23 +1228,21 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		return
 	}
 
+	if err = repo.validateObservations(files); err != nil {
+		return nil, err
+	}
 	for _, file := range files {
 		ret.Files = append(ret.Files, file.ID)
 		ret.Size += file.Size
 	}
 	ret.Count = len(ret.Files)
 
-	err = repo.store.PutIndex(ret)
-	if nil != err {
-		logging.LogErrorf("put index failed: %s", err)
-		return
-	}
-
 	err = repo.UpdateLatest(ret)
 	if nil != err {
 		logging.LogErrorf("update latest failed: %s", err)
 		return
 	}
+	repo.saveFileState(ret, files)
 	return
 }
 
@@ -1152,105 +1299,81 @@ func (repo *Repo) relPath(absPath string) string {
 	return "/" + filepath.ToSlash(strings.TrimPrefix(absPath, repo.DataPath))
 }
 
-func (repo *Repo) putFileChunks(file *entity.File, context map[string]interface{}, count, total int) (err error) {
+var indexAfterChunk = func(string) {}
+
+func (repo *Repo) putFileChunks(file *entity.File, stamp fileStamp, context map[string]interface{}, count, total int) (err error) {
 	absPath := repo.absPath(file.Path)
-
-	if chunker.MinSize > file.Size {
-		var data []byte
-		data, err = filelock.ReadFile(absPath)
-		if nil != err {
-			logging.LogErrorf("read file [%s] failed: %s", absPath, err)
-			return
-		}
-
-		chunkHash := util.Hash(data)
-		file.Chunks = append(file.Chunks, chunkHash)
-		chunk := &entity.Chunk{ID: chunkHash, Data: data}
-		if err = repo.store.PutChunk(chunk); nil != err {
-			logging.LogErrorf("put chunk [%s] failed: %s", chunkHash, err)
-			return
-		}
-
-		newInfo, statErr := os.Stat(absPath)
-		if nil != statErr {
-			logging.LogErrorf("stat file [%s] failed: %s", absPath, statErr)
-			err = statErr
-			return
-		}
-
-		newSize := newInfo.Size()
-		newUpdated := newInfo.ModTime().Unix()
-		if file.Size != newSize || file.SecUpdated() != newUpdated {
-			logging.LogErrorf("file changed [%s], size [%d -> %d], updated [%d -> %d]", absPath, file.Size, newSize, file.SecUpdated(), newUpdated)
-			err = ErrIndexFileChanged
-			return
-		}
-
-		eventbus.Publish(eventbus.EvtIndexUpsertFile, context, count, total)
-		err = repo.store.PutFile(file)
-		if nil != err {
-			return
-		}
-		return
+	filelock.Lock(absPath)
+	defer filelock.Unlock(absPath)
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return err
 	}
-
-	reader, err := filelock.OpenFile(absPath, os.O_RDONLY, 0644)
-	if nil != err {
-		logging.LogErrorf("open file [%s] failed: %s", absPath, err)
-		return
+	if stampFile(absPath, info) != stamp {
+		return ErrIndexFileChanged
 	}
-
-	chnkr := chunker.NewWithBoundaries(reader, repo.chunkPol, chunker.MinSize, chunker.MaxSize)
-	for {
-		buf := make([]byte, chunker.MaxSize)
-		chnk, chnkErr := chnkr.Next(buf)
-		if io.EOF == chnkErr {
-			break
+	reader, err := os.Open(absPath)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	putChunk := func(data []byte) error {
+		hash := util.Hash(data)
+		if err := repo.store.PutChunk(&entity.Chunk{ID: hash, Data: data}); err != nil {
+			return err
 		}
-		if nil != chnkErr {
-			err = chnkErr
-			logging.LogErrorf("chunk file [%s] failed: %s", absPath, chnkErr)
-			if closeErr := filelock.CloseFile(reader); nil != closeErr {
-				logging.LogErrorf("close file [%s] failed: %s", absPath, closeErr)
+		file.Chunks = append(file.Chunks, hash)
+		indexAfterChunk(absPath)
+		return nil
+	}
+	if file.Size < chunker.MinSize {
+		data, readErr := io.ReadAll(reader)
+		if readErr != nil {
+			return readErr
+		}
+		if err = putChunk(data); err != nil {
+			return err
+		}
+	} else {
+		chnkr := chunker.NewWithBoundaries(reader, repo.chunkPol, chunker.MinSize, chunker.MaxSize)
+		for {
+			buf := make([]byte, chunker.MaxSize)
+			chunk, chunkErr := chnkr.Next(buf)
+			if errors.Is(chunkErr, io.EOF) {
+				break
 			}
-			return
-		}
-
-		chunkHash := util.Hash(chnk.Data)
-		file.Chunks = append(file.Chunks, chunkHash)
-		chunk := &entity.Chunk{ID: chunkHash, Data: chnk.Data}
-		if err = repo.store.PutChunk(chunk); nil != err {
-			logging.LogErrorf("put chunk [%s] failed: %s", chunkHash, err)
-			if closeErr := filelock.CloseFile(reader); nil != closeErr {
-				logging.LogErrorf("close file [%s] failed: %s", absPath, closeErr)
+			if chunkErr != nil {
+				return chunkErr
 			}
-			return
+			if err = putChunk(chunk.Data); err != nil {
+				return err
+			}
 		}
 	}
-
-	if err = filelock.CloseFile(reader); nil != err {
-		logging.LogErrorf("close file [%s] failed: %s", absPath, err)
-		return
+	if err = reader.Close(); err != nil {
+		return err
 	}
-
-	newInfo, statErr := os.Stat(absPath)
-	if nil != statErr {
-		logging.LogErrorf("stat file [%s] failed: %s", absPath, statErr)
-		err = statErr
-		return
+	info, err = os.Stat(absPath)
+	if err != nil {
+		return err
 	}
-
-	newSize := newInfo.Size()
-	newUpdated := newInfo.ModTime().Unix()
-	if file.Size != newSize || file.SecUpdated() != newUpdated {
-		logging.LogErrorf("file changed [%s], size [%d -> %d], updated [%d -> %d]", absPath, file.Size, newSize, file.Updated, newUpdated)
-		err = ErrIndexFileChanged
-		return
+	if stampFile(absPath, info) != stamp {
+		return ErrIndexFileChanged
 	}
-
 	eventbus.Publish(eventbus.EvtIndexUpsertFile, context, count, total)
-	err = repo.store.PutFile(file)
-	return
+	info, err = os.Stat(absPath)
+	if err != nil {
+		return err
+	}
+	if stampFile(absPath, info) != stamp {
+		return ErrIndexFileChanged
+	}
+	stamp, err = repo.putIndexedFile(file, absPath, stamp)
+	if err != nil {
+		return err
+	}
+	repo.rememberFile(file, stamp)
+	return nil
 }
 
 func (repo *Repo) getFiles(fileIDs []string) (ret []*entity.File, err error) {
@@ -1366,82 +1489,13 @@ func (repo *Repo) checkoutFiles(files []*entity.File, context map[string]interfa
 	others = nil
 
 	files = all
-	count, total := 0, len(files)
-	eventbus.Publish(eventbus.EvtCheckoutUpsertFiles, context, total)
-	for _, file := range files {
-		count++
-		err = repo.checkoutFile(file, repo.DataPath, count, total, context)
-		if nil != err {
-			return
-		}
-	}
-
+	err = repo.checkoutBatch(repo.DataPath, files, nil, context)
 	//logging.LogInfof("checkout files done, total: %d, cost: %s", total, time.Since(now))
-	return
+	return err
 }
 
 func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, total int, context map[string]interface{}) (err error) {
-	absPath := filepath.Join(checkoutDir, file.Path)
-	dir, name := filepath.Split(absPath)
-	if err = os.MkdirAll(dir, 0755); nil != err {
-		return
-	}
-
-	tmp := filepath.Join(dir, name+gulu.Rand.String(7)+".tmp")
-	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0600)
-	if nil != err {
-		return
-	}
-
-	for _, c := range file.Chunks {
-		var chunk *entity.Chunk
-		chunk, err = repo.store.GetChunk(c)
-		if nil != err {
-			return
-		}
-
-		if _, err = f.Write(chunk.Data); nil != err {
-			logging.LogErrorf("write file [%s] failed: %s", absPath, err)
-			return
-		}
-	}
-
-	if err = f.Sync(); nil != err {
-		logging.LogErrorf("write file [%s] failed: %s", absPath, err)
-		return
-	}
-	if err = f.Close(); nil != err {
-		logging.LogErrorf("write file [%s] failed: %s", absPath, err)
-		return
-	}
-
-	filelock.Lock(absPath)
-	defer filelock.Unlock(absPath)
-
-	for i := 0; i < 3; i++ {
-		err = os.Rename(f.Name(), absPath)
-		if nil == err {
-			os.Remove(f.Name())
-			break
-		}
-
-		if errMsg := strings.ToLower(err.Error()); strings.Contains(errMsg, "access is denied") || strings.Contains(errMsg, "used by another process") {
-			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-		break
-	}
-	if nil != err {
-		logging.LogFatalf(logging.ExitCodeFileSysErr, "write file [%s] failed: %s", absPath, err)
-	}
-
-	updated := time.UnixMilli(file.Updated)
-	if err = os.Chtimes(absPath, updated, updated); nil != err {
-		logging.LogErrorf("change [%s] time [file.Updated=%d, updated=%v] failed: %s", absPath, file.Updated, updated, err)
-		return
-	}
-	eventbus.Publish(eventbus.EvtCheckoutUpsertFile, context, count, total)
-	return
+	return repo.checkoutBatch(checkoutDir, []*entity.File{file}, nil, context)
 }
 
 func isNoSuchFileOrDirErr(err error) bool {

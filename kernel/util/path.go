@@ -348,20 +348,32 @@ func IsDisplayableAsset(p string) bool {
 }
 
 func GetAbsPathInWorkspace(relPath string) (string, error) {
-	absPath := filepath.Join(WorkspaceDir, relPath)
+	workspace := resolveNamespaceAlias(WorkspaceDir)
+	if workspace == deviceNamespacePath {
+		return "", os.ErrPermission
+	}
+	absPath := resolveNamespaceAlias(filepath.Join(workspace, relPath))
+	if absPath == deviceNamespacePath {
+		return "", os.ErrPermission
+	}
 	absPath = filepath.Clean(absPath)
-	if WorkspaceDir == absPath {
+	if workspace == absPath {
 		return absPath, nil
 	}
 
-	if gulu.File.IsSubPath(WorkspaceDir, absPath) {
+	if gulu.File.IsSubPath(workspace, absPath) {
 		return absPath, nil
 	}
 	return "", os.ErrPermission
 }
 
 func IsAbsPathInWorkspace(absPath string) bool {
-	return gulu.File.IsSubPath(WorkspaceDir, absPath)
+	absPath = resolveNamespaceAlias(absPath)
+	root := resolveNamespaceAlias(WorkspaceDir)
+	if absPath == deviceNamespacePath || root == deviceNamespacePath || !filepath.IsAbs(absPath) || !filepath.IsAbs(root) {
+		return false
+	}
+	return pathWithin(ResolveLongestExistingParent(root), ResolveLongestExistingParent(absPath))
 }
 
 func IsWorkspaceDir(dir string) bool {
@@ -398,15 +410,16 @@ func IsSensitivePath(p string) bool {
 	if p == "" {
 		return false
 	}
+	p = resolveNamespaceAlias(p)
+	if p == deviceNamespacePath {
+		return true
+	}
 	if isSensitivePath(p) {
 		return true
 	}
 
-	if gulu.File.IsSubPath(WorkspaceDir, p) {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(p)
-	if err == nil && resolved != p {
+	resolved := ResolveLongestExistingParent(p)
+	if resolved != p {
 		if isSensitivePath(resolved) {
 			return true
 		}
@@ -417,8 +430,12 @@ func IsSensitivePath(p string) bool {
 func isSensitivePath(p string) bool {
 	toCheckPathLower := filepath.Clean(strings.ToLower(p))
 	toCheckNameLower := filepath.Base(toCheckPathLower)
+	workspace := resolveNamespaceAlias(WorkspaceDir)
+	if filepath.IsAbs(workspace) && !pathWithin(workspace, p) {
+		workspace = ResolveLongestExistingParent(workspace)
+	}
 
-	if !gulu.File.IsSubPath(WorkspaceDir, p) {
+	if !pathWithin(workspace, p) {
 
 		prefixes := []string{
 			"/.",
@@ -465,33 +482,37 @@ func isSensitivePath(p string) bool {
 		}
 	}
 
-	workspaceConfPrefix := strings.ToLower(filepath.Join(WorkspaceDir, "conf"))
-	if strings.HasPrefix(toCheckPathLower, workspaceConfPrefix) {
+	workspaceConfPrefix := strings.ToLower(filepath.Join(workspace, "conf"))
+	if pathWithin(workspaceConfPrefix, toCheckPathLower) {
 		return true
 	}
 
-	workspaceTempExportPrefix := strings.ToLower(filepath.Join(WorkspaceDir, "temp", "export"))
-	workspaceTempPrefix := strings.ToLower(filepath.Join(WorkspaceDir, "temp"))
-	if strings.HasPrefix(toCheckPathLower, workspaceTempPrefix) && !strings.HasPrefix(toCheckPathLower, workspaceTempExportPrefix) {
+	workspaceTempExportPrefix := strings.ToLower(filepath.Join(workspace, "temp", "export"))
+	workspaceTempPrefix := strings.ToLower(filepath.Join(workspace, "temp"))
+	if pathWithin(workspaceTempPrefix, toCheckPathLower) && !pathWithin(workspaceTempExportPrefix, toCheckPathLower) {
 		return true
 	}
 
+	home := resolveNamespaceAlias(HomeDir)
+	if filepath.IsAbs(home) && !pathWithin(home, p) {
+		home = ResolveLongestExistingParent(home)
+	}
 	homePrefixes := []string{
-		strings.ToLower(filepath.Join(HomeDir, ".ssh")),
-		strings.ToLower(filepath.Join(HomeDir, ".config")),
-		strings.ToLower(filepath.Join(HomeDir, ".bashrc")),
-		strings.ToLower(filepath.Join(HomeDir, ".zshrc")),
-		strings.ToLower(filepath.Join(HomeDir, ".profile")),
-		strings.ToLower(filepath.Join(HomeDir, ".git-credentials")),
-		strings.ToLower(filepath.Join(HomeDir, ".netrc")),
-		strings.ToLower(filepath.Join(HomeDir, ".pgpass")),
-		strings.ToLower(filepath.Join(HomeDir, ".kube")),
-		strings.ToLower(filepath.Join(HomeDir, ".docker")),
-		strings.ToLower(filepath.Join(HomeDir, ".gnupg")),
-		strings.ToLower(filepath.Join(HomeDir, ".aws")),
-		strings.ToLower(filepath.Join(HomeDir, ".azure")),
-		strings.ToLower(filepath.Join(HomeDir, ".npmrc")),
-		strings.ToLower(filepath.Join(HomeDir, ".pypirc")),
+		strings.ToLower(filepath.Join(home, ".ssh")),
+		strings.ToLower(filepath.Join(home, ".config")),
+		strings.ToLower(filepath.Join(home, ".bashrc")),
+		strings.ToLower(filepath.Join(home, ".zshrc")),
+		strings.ToLower(filepath.Join(home, ".profile")),
+		strings.ToLower(filepath.Join(home, ".git-credentials")),
+		strings.ToLower(filepath.Join(home, ".netrc")),
+		strings.ToLower(filepath.Join(home, ".pgpass")),
+		strings.ToLower(filepath.Join(home, ".kube")),
+		strings.ToLower(filepath.Join(home, ".docker")),
+		strings.ToLower(filepath.Join(home, ".gnupg")),
+		strings.ToLower(filepath.Join(home, ".aws")),
+		strings.ToLower(filepath.Join(home, ".azure")),
+		strings.ToLower(filepath.Join(home, ".npmrc")),
+		strings.ToLower(filepath.Join(home, ".pypirc")),
 	}
 	for _, hp := range homePrefixes {
 		if strings.HasPrefix(toCheckPathLower, hp) {
@@ -525,7 +546,7 @@ func ResolveLongestExistingParent(absPath string) string {
 		dir = parent
 	}
 	if dir == cleaned {
-		if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		if resolved, err := ResolveRealPath(cleaned); err == nil {
 			return resolved
 		}
 		return cleaned
@@ -533,10 +554,96 @@ func ResolveLongestExistingParent(absPath string) string {
 	if dir == "/" || dir == "." {
 		return cleaned
 	}
-	resolvedDir, err := filepath.EvalSymlinks(dir)
+	resolvedDir, err := ResolveRealPath(dir)
 	if err != nil {
 		return cleaned
 	}
 	remaining := strings.TrimPrefix(cleaned, dir)
 	return resolvedDir + remaining
+}
+
+const deviceNamespacePath = "\x00"
+
+func resolveNamespaceAlias(p string) string {
+	if runtime.GOOS != "windows" || p == "" {
+		return p
+	}
+	p = strings.ReplaceAll(p, "/", `\`)
+	for _, prefix := range []string{`\\?`, `\\.`, `\??`} {
+		if p != prefix && !strings.HasPrefix(p, prefix+`\`) {
+			continue
+		}
+		if len(p) <= len(prefix)+1 {
+			return deviceNamespacePath
+		}
+		rest := p[len(prefix)+1:]
+		switch {
+		case len(rest) >= 3 && isASCIILetter(rest[0]) && rest[1] == ':' && rest[2] == '\\':
+			p = rest
+		case len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`):
+			parts := strings.SplitN(rest[4:], `\`, 3)
+			if len(parts) < 2 {
+				return deviceNamespacePath
+			}
+			for _, part := range parts[:2] {
+				if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `<>:"|?*`) {
+					return deviceNamespacePath
+				}
+			}
+			p = `\\` + rest[4:]
+		default:
+			return deviceNamespacePath
+		}
+		break
+	}
+	cleaned := filepath.Clean(p)
+	if strings.HasPrefix(cleaned, `\\`) {
+		if drive, prefixLen := localAdminShareDrive(cleaned); drive != "" {
+			rest := cleaned[2+prefixLen:]
+			if !strings.HasPrefix(rest, `\`) {
+				rest = `\` + rest
+			}
+			return drive + rest
+		}
+	}
+	return cleaned
+}
+
+func localAdminShareDrive(p string) (string, int) {
+	rest := p[2:]
+	sep := strings.Index(rest, `\`)
+	if sep < 0 {
+		return "", 0
+	}
+	host := rest[:sep]
+	rest = rest[sep+1:]
+	share := rest
+	if i := strings.Index(rest, `\`); i >= 0 {
+		share = rest[:i]
+	}
+	if len(share) != 2 || share[1] != '$' || !isASCIILetter(share[0]) {
+		return "", 0
+	}
+	if !strings.EqualFold(host, "localhost") {
+		hostname, err := os.Hostname()
+		if err != nil || hostname == "" || !strings.EqualFold(host, hostname) {
+			return "", 0
+		}
+	}
+	return strings.ToUpper(share[:1]) + ":", sep + 1 + len(share)
+}
+
+func isASCIILetter(b byte) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+func pathWithin(root, p string) bool {
+	if root == "" || p == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		root, p = strings.ToLower(root), strings.ToLower(p)
+	}
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

@@ -567,9 +567,7 @@ func normalizeAndResolve(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
 	}
-	if eval, err := filepath.EvalSymlinks(p); err == nil {
-		p = eval
-	}
+	p = util.ResolveLongestExistingParent(p)
 	p = filepath.Clean(p)
 
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {

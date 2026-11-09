@@ -117,7 +117,9 @@ func dailynoteAppend(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 	util.PushReloadProtyle(parentID)
 	return CallToolResult{Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("block appended to daily note: %s", parentID)}}}, nil
@@ -155,7 +157,9 @@ func dailynotePrepend(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 	util.PushReloadProtyle(parentID)
 	return CallToolResult{Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("block prepended to daily note: %s", parentID)}}}, nil

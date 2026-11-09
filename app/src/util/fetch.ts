@@ -4,6 +4,31 @@ import {ipcRenderer} from "electron";
 /// #endif
 import {processMessage} from "./processMessage";
 import {kernelError} from "./kernelFault";
+import {initializeWorkspaceEpoch, workspaceRequest} from "./workspaceEpoch";
+
+const pendingRequests = new Set<Promise<unknown>>();
+let requestFailures = 0;
+
+const trackRequest = <T>(promise: Promise<T>, url: string): Promise<T> => {
+    if (["/api/repo/checkoutRepo", "/api/repo/rollbackRepoSnapshotFile",
+        "/api/repo/getWorkspaceRestoreState"].includes(url)) {
+        return promise;
+    }
+    pendingRequests.add(promise);
+    void promise.then(() => pendingRequests.delete(promise), () => pendingRequests.delete(promise));
+    return promise;
+};
+
+export const requestFailureSequence = () => requestFailures;
+
+export const drainPendingRequests = async (sequence: number) => {
+    while (pendingRequests.size > 0) {
+        await Promise.allSettled(Array.from(pendingRequests));
+    }
+    if (requestFailures !== sequence) {
+        throw new Error("request failed during restore preparation");
+    }
+};
 
 const getFetchErrorResponse = (response: Response): IWebSocketData => ({
     data: null,
@@ -17,7 +42,8 @@ export const fetchPost = (
     cb?: (response: IWebSocketData) => void,
     headers?: Record<string, string>,
     failCallback?: (response: IWebSocketData) => void,
-    signal?: AbortSignal) => {
+    signal?: AbortSignal,
+    strict = false) => {
     const init: RequestInit = {
         method: "POST",
     };
@@ -47,7 +73,7 @@ export const fetchPost = (
         init.signal = signal;
     }
     let isGetFile202 = false;
-    return fetch(url, init).then((response) => {
+    const request = workspaceRequest(url, init).then((response) => {
         switch (response.status) {
             case 403:
             case 404:
@@ -73,6 +99,9 @@ export const fetchPost = (
             return;
         }
         if (typeof response === "string") {
+            if (strict) {
+                throw new Error("invalid persistence response");
+            }
             if (cb) {
                 cb(response);
             }
@@ -85,13 +114,38 @@ export const fetchPost = (
             }
         }
         if (typeof response === "object" && typeof response.msg === "string" && typeof response.code === "number") {
+            if (url === "/api/system/getConf" && response.code === 0) {
+                initializeWorkspaceEpoch(response.data?.workspaceEpoch);
+            }
+            if (response.code !== 0) {
+                if (strict) {
+                    processMessage(response);
+                    throw new Error(response.msg || "persistence request failed");
+                }
+                requestFailures++;
+            }
             if (processMessage(response) && cb) {
                 cb(response);
             }
-        } else if (cb) {
-            cb(response);
+        } else {
+            if (strict) {
+                throw new Error("invalid persistence response");
+            }
+            if (cb) {
+                cb(response);
+            }
         }
     }).catch((e) => {
+        requestFailures++;
+        if (strict) {
+            if (e?.name !== "AbortError") {
+                console.warn("fetch post failed [" + e + "], url [" + url + "]");
+                if (url === "/api/transactions" && (e.message === "Failed to fetch" || e.message === "Unexpected end of JSON input")) {
+                    kernelError();
+                }
+            }
+            throw e;
+        }
         if (e?.name === "AbortError") {
             return;
         }
@@ -116,9 +170,16 @@ export const fetchPost = (
         }
         /// #endif
     });
+    return trackRequest(request, url);
 };
 
-export const fetchSyncPost = async (url: string, data?: any, headers?: Record<string, string>) => {
+export const fetchPostStrict = (
+    url: string, data?: any, cb?: (response: IWebSocketData) => void,
+    headers?: Record<string, string>, signal?: AbortSignal) =>
+    fetchPost(url, data, cb, headers, undefined, signal, true);
+
+export const fetchSyncPost = (url: string, data?: any, headers?: Record<string, string>) => {
+    const request = (async () => {
     const init: RequestInit = {
         method: "POST",
     };
@@ -132,10 +193,18 @@ export const fetchSyncPost = async (url: string, data?: any, headers?: Record<st
             init.body = JSON.stringify(data);
         }
     }
-    const res = await fetch(url, init);
+    const res = await workspaceRequest(url, init);
     const res2 = await res.json() as IWebSocketData;
     processMessage(res2);
+    if (res2?.code !== 0) {
+        requestFailures++;
+    }
     return res2;
+    })().catch(error => {
+        requestFailures++;
+        throw error;
+    });
+    return trackRequest(request, url);
 };
 
 export const fetchGet = <T extends IWebSocketData | IObject | string = IWebSocketData | IObject | string>(url: string, cb: (response: T) => void) => {

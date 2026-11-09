@@ -595,16 +595,30 @@ export const setInsertWbrHTML = (nodeElement: HTMLElement, range: Range, protyle
         return;
     }
     if (nodeElement.classList.contains("table")) {
-        const cellElement = hasClosestByTag(range.startContainer, "TH") || hasClosestByTag(range.startContainer, "TD");
+        const tableElement = nodeElement.querySelector("table");
+        const startCell = hasClosestByTag(range.startContainer, "TH") || hasClosestByTag(range.startContainer, "TD");
+        const endElement = range.endContainer.nodeType === 1 ? range.endContainer as Element : range.endContainer.parentElement;
+        const endCell = endElement?.closest("th, td") as HTMLTableCellElement;
+        const useEndCell = endCell && endCell.closest("table") === tableElement;
+        const cellElement = useEndCell ? endCell : startCell as HTMLTableCellElement;
         if (cellElement) {
-            const offset = getSelectionOffset(cellElement, nodeElement, range);
+            const markerRange = useEndCell ? range.cloneRange() : range;
+            if (useEndCell) {
+                markerRange.collapse(false);
+            }
+            const offset = getSelectionOffset(cellElement, nodeElement, markerRange);
             const cloneNode = nodeElement.cloneNode(true) as HTMLElement;
-            const cellIndex = Array.from(cellElement.parentElement.children).indexOf(cellElement);
-            const rowIndex = Array.from(nodeElement.querySelector("table").rows).indexOf(cellElement.parentElement as HTMLTableRowElement);
-            const cloneCellElement = cloneNode.querySelector("table").rows[rowIndex].cells[cellIndex];
-            const cloneRange = focusByOffset(cloneCellElement, offset.end, offset.end, false);
-            if (cloneRange) {
-                cloneRange.insertNode(document.createElement("wbr"));
+            const rowElement = cellElement.parentElement as HTMLTableRowElement;
+            const cellIndex = rowElement?.cells ? Array.from(rowElement.cells).indexOf(cellElement) : -1;
+            const rowIndex = tableElement ? Array.from(tableElement.rows).indexOf(rowElement) : -1;
+            const cloneCellElement = rowIndex >= 0 && cellIndex >= 0 ?
+                cloneNode.querySelector("table")?.rows[rowIndex]?.cells[cellIndex] : undefined;
+            if (cloneCellElement) {
+                const cloneRange = focusByOffset(cloneCellElement, offset.end, offset.end, false);
+                if (cloneRange && cloneCellElement.contains(cloneRange.startContainer) &&
+                    cloneCellElement.contains(cloneRange.endContainer)) {
+                    cloneRange.insertNode(document.createElement("wbr"));
+                }
             }
             protyle.wysiwyg.lastHTMLs[nodeElement.getAttribute("data-node-id")] = cloneNode.outerHTML;
         }

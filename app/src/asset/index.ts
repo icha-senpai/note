@@ -14,6 +14,7 @@ import {setStorageVal, updateHotkeyTip} from "../protyle/util/compatibility";
 import {App} from "../index";
 import {clearOBG} from "../layout/dock/util";
 import {getDisplayName} from "../util/pathName";
+import {annotationPath, disposeAnnotationSaves} from "./anno";
 
 export class Asset extends Model {
     public path: string;
@@ -49,6 +50,9 @@ export class Asset extends Model {
     }
 
     public update(path: string) {
+        if (this.path !== path) {
+            disposeAnnotationSaves(this.pdfObject);
+        }
         this.path = path;
         this.parent.updateTitle(getDisplayName(path));
         this.render(false);
@@ -56,7 +60,7 @@ export class Asset extends Model {
 
     private getPdfId(cb: () => void) {
         fetchPost("/api/asset/getFileAnnotation", {
-            path: this.path + ".sya",
+            path: annotationPath(this.path.startsWith("/") ? this.path : "/" + this.path),
         }, (response) => {
             if (response.code !== 1) {
                 const config = JSON.parse(response.data.data);
@@ -99,6 +103,7 @@ export class Asset extends Model {
             this.element.innerHTML = `<div class="asset"><video controls="controls" src="${src}"></video></div>`;
         } else if (type === ".pdf") {
             if (!isInit) {
+                disposeAnnotationSaves(this.pdfObject);
                 this.pdfObject.close();
             }
             this.element.innerHTML = `<div class="pdf__outer" id="outerContainer">

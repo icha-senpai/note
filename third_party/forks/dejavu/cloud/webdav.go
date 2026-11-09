@@ -17,7 +17,10 @@
 package cloud
 
 import (
+	"bytes"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -26,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/icha-senpai/note/third_party/forks/dejavu/entity"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
@@ -38,13 +42,17 @@ type WebDAV struct {
 	Client *gowebdav.Client
 
 	lock sync.Mutex
+	dirs map[string]time.Time
 }
+
+var ErrWebDAVInvalidResponse = errors.New("WebDAV endpoint did not return a collection or repository data")
 
 func NewWebDAV(baseCloud *BaseCloud, client *gowebdav.Client) (ret *WebDAV) {
 	ret = &WebDAV{
 		BaseCloud: baseCloud,
 		Client:    client,
 		lock:      sync.Mutex{},
+		dirs:      map[string]time.Time{},
 	}
 	return
 }
@@ -62,6 +70,11 @@ func (webdav *WebDAV) GetRepos() (repos []*Repo, size int64, err error) {
 }
 
 func (webdav *WebDAV) UploadObject(filePath string, overwrite bool) (length int64, err error) {
+	defer func() {
+		if err != nil {
+			webdav.clearDirs()
+		}
+	}()
 	absFilePath := filepath.Join(webdav.Conf.RepoPath, filePath)
 	data, err := os.ReadFile(absFilePath)
 	if nil != err {
@@ -73,6 +86,11 @@ func (webdav *WebDAV) UploadObject(filePath string, overwrite bool) (length int6
 }
 
 func (webdav *WebDAV) UploadBytes(filePath string, data []byte, overwrite bool) (length int64, err error) {
+	defer func() {
+		if err != nil {
+			webdav.clearDirs()
+		}
+	}()
 	length = int64(len(data))
 	key := path.Join(webdav.Dir, "scribli", "repo", filePath)
 	folder := path.Dir(key)
@@ -87,6 +105,18 @@ func (webdav *WebDAV) UploadBytes(filePath string, data []byte, overwrite bool) 
 		logging.LogErrorf("upload object [%s] failed: %s", key, err)
 		return
 	}
+	if path.Clean(filePath) == "refs/latest" {
+		var readBack []byte
+		readBack, err = webdav.readMetadata(key)
+		if err != nil {
+			err = webdav.parseErr(err)
+			return
+		}
+		if len(readBack) == 0 || !bytes.Equal(readBack, data) {
+			err = ErrWebDAVInvalidResponse
+			return
+		}
+	}
 	//logging.LogInfof("uploaded object [%s]", key)
 	return
 }
@@ -94,6 +124,9 @@ func (webdav *WebDAV) UploadBytes(filePath string, data []byte, overwrite bool) 
 func (webdav *WebDAV) DownloadObject(filePath string) (data []byte, err error) {
 	key := path.Join(webdav.Dir, "scribli", "repo", filePath)
 	data, err = webdav.Client.Read(key)
+	if err == nil && (strings.HasPrefix(path.Clean(filePath), "refs/") || path.Clean(filePath) == "lock-sync") && webDAVHTML(data) {
+		return nil, ErrWebDAVInvalidResponse
+	}
 	err = webdav.parseErr(err)
 	if nil != err {
 		return
@@ -104,6 +137,7 @@ func (webdav *WebDAV) DownloadObject(filePath string) (data []byte, err error) {
 }
 
 func (webdav *WebDAV) RemoveObject(filePath string) (err error) {
+	defer webdav.clearDirs()
 	key := path.Join(webdav.Dir, "scribli", "repo", filePath)
 	err = webdav.Client.Remove(key)
 	err = webdav.parseErr(err)
@@ -203,6 +237,12 @@ func (webdav *WebDAV) GetChunks(checkChunkIDs []string) (chunkIDs []string, err 
 	repoObjects := path.Join(webdav.Dir, "scribli", "repo", "objects")
 	var keys []string
 	for _, chunk := range checkChunkIDs {
+		if len(chunk) != 40 {
+			return nil, ErrWebDAVInvalidResponse
+		}
+		if _, decodeErr := hex.DecodeString(chunk); decodeErr != nil {
+			return nil, ErrWebDAVInvalidResponse
+		}
 		key := path.Join(repoObjects, chunk[:2], chunk[2:])
 		keys = append(keys, key)
 	}
@@ -253,31 +293,59 @@ func (webdav *WebDAV) GetConcurrentReqs() (ret int) {
 }
 
 func (webdav *WebDAV) ListObjects(pathPrefix string) (ret map[string]*entity.ObjectInfo, err error) {
+	prefix, err := listingPrefix(pathPrefix)
+	if err != nil {
+		return nil, err
+	}
+	base := path.Join(webdav.Dir, "scribli", "repo", prefix)
 	ret = map[string]*entity.ObjectInfo{}
-
-	endWithSlash := strings.HasSuffix(pathPrefix, "/")
-	pathPrefix = path.Join(webdav.Dir, "scribli", "repo", pathPrefix)
-	if endWithSlash {
-		pathPrefix += "/"
-	}
-
-	infos, err := webdav.Client.ReadDir(pathPrefix)
-	if nil != err {
-		logging.LogErrorf("list objects [%s] failed: %s", pathPrefix, err)
-		return
-	}
-
-	for _, entry := range infos {
-		filePath := entry.Name()
-		ret[filePath] = &entity.ObjectInfo{
-			Path: filePath,
-			Size: entry.Size(),
+	seen := map[string]bool{}
+	count := 0
+	var walk func(string, int) error
+	walk = func(relative string, depth int) error {
+		folder := strings.TrimRight(path.Join(base, relative), "/") + "/"
+		infos, readErr := webdav.Client.ReadDir(folder)
+		if readErr != nil {
+			readErr = webdav.parseErr(readErr)
+			if depth == 0 && errors.Is(readErr, ErrCloudObjectNotFound) {
+				return nil
+			}
+			return readErr
 		}
+		for _, entry := range infos {
+			count++
+			if count > 1000000 {
+				return errors.New("WebDAV listing exceeds entry limit")
+			}
+			file, infoErr := webDAVFileInfo(entry)
+			if infoErr != nil {
+				return infoErr
+			}
+			name := file.Name()
+			if !validListComponent(name) {
+				return errors.New("invalid WebDAV listing entry")
+			}
+			key := path.Join(relative, name)
+			canonical := strings.ToLower(key)
+			if seen[canonical] {
+				return errors.New("ambiguous WebDAV listing entry")
+			}
+			seen[canonical] = true
+			if file.IsDir() {
+				if depth >= 64 {
+					return errors.New("WebDAV listing exceeds depth limit")
+				}
+				if walkErr := walk(key, depth+1); walkErr != nil {
+					return walkErr
+				}
+			} else {
+				ret[key] = &entity.ObjectInfo{Path: key, Size: file.Size()}
+			}
+		}
+		return nil
 	}
-
-	if nil != err {
-		logging.LogErrorf("list objects failed: %s", err)
-		return
+	if err = walk("", 0); err != nil {
+		return nil, err
 	}
 	return
 }
@@ -291,20 +359,30 @@ func (webdav *WebDAV) listRepoRefs(refPrefix string) (ret []*Ref, err error) {
 	}
 
 	for _, info := range infos {
-		if info.IsDir() {
+		file, infoErr := webDAVFileInfo(info)
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		if file.IsDir() {
 			continue
 		}
 
-		data, ReadErr := webdav.Client.Read(path.Join(keyPath, info.Name()))
+		data, ReadErr := webdav.readMetadata(path.Join(keyPath, file.Name()))
 		if nil != ReadErr {
 			err = webdav.parseErr(ReadErr)
 			return
 		}
-		id := string(data)
+		id := strings.TrimSpace(string(data))
+		if len(id) != 40 {
+			return nil, ErrWebDAVInvalidResponse
+		}
+		if _, decodeErr := hex.DecodeString(id); decodeErr != nil {
+			return nil, ErrWebDAVInvalidResponse
+		}
 		ref := &Ref{
-			Name:    info.Name(),
-			ID:      id,
-			Updated: info.ModTime().Local().Format("2006-01-02 15:04:05"),
+			Name:    file.Name(),
+			ID:      strings.ToLower(id),
+			Updated: file.ModTime().Local().Format("2006-01-02 15:04:05"),
 		}
 		ret = append(ret, ref)
 	}
@@ -322,14 +400,18 @@ func (webdav *WebDAV) listRepos() (ret []*Repo, err error) {
 	}
 
 	for _, repoInfo := range infos {
-		if !repoInfo.IsDir() {
+		file, infoErr := webDAVFileInfo(repoInfo)
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		if !file.IsDir() {
 			continue
 		}
 
 		ret = append(ret, &Repo{
-			Name:    repoInfo.Name(),
+			Name:    file.Name(),
 			Size:    0,
-			Updated: repoInfo.ModTime().Local().Format("2006-01-02 15:04:05"),
+			Updated: file.ModTime().Local().Format("2006-01-02 15:04:05"),
 		})
 	}
 	sort.Slice(ret, func(i, j int) bool { return ret[i].Name < ret[j].Name })
@@ -338,13 +420,17 @@ func (webdav *WebDAV) listRepos() (ret []*Repo, err error) {
 
 func (webdav *WebDAV) repoLatest(repoDir string) (id string, err error) {
 	latestPath := path.Join(repoDir, "refs", "latest")
-	_, err = webdav.Client.Stat(latestPath)
+	info, err := webdav.Client.Stat(latestPath)
 	if nil != err {
 		err = webdav.parseErr(err)
 		return
 	}
+	file, err := webDAVFileInfo(info)
+	if err != nil || file.IsDir() {
+		return "", ErrWebDAVInvalidResponse
+	}
 
-	data, err := webdav.Client.Read(latestPath)
+	data, err := webdav.readMetadata(latestPath)
 	if nil != err {
 		return
 	}
@@ -357,10 +443,18 @@ func (webdav *WebDAV) getNotFound(keys []string) (ret []string, err error) {
 		return
 	}
 	for _, key := range keys {
-		_, statErr := webdav.Client.Stat(key)
+		info, statErr := webdav.Client.Stat(key)
 		statErr = webdav.parseErr(statErr)
-		if ErrCloudObjectNotFound == statErr {
+		if errors.Is(statErr, ErrCloudObjectNotFound) {
 			ret = append(ret, key)
+			continue
+		}
+		if statErr != nil {
+			return nil, statErr
+		}
+		file, infoErr := webDAVFileInfo(info)
+		if infoErr != nil || file.IsDir() {
+			return nil, ErrWebDAVInvalidResponse
 		}
 	}
 	return
@@ -373,8 +467,12 @@ func (webdav *WebDAV) repoIndex(repoDir, id string) (ret *entity.Index, err erro
 		err = webdav.parseErr(err)
 		return
 	}
-	if 1 > info.Size() {
-		return
+	file, err := webDAVFileInfo(info)
+	if err != nil {
+		return nil, err
+	}
+	if file.IsDir() || file.Size() < 1 {
+		return nil, ErrWebDAVInvalidResponse
 	}
 
 	data, err := webdav.Client.Read(indexPath)
@@ -406,7 +504,7 @@ func (webdav *WebDAV) parseErr(err error) error {
 				} else if 503 == statusErr.Status || 502 == statusErr.Status || 500 == statusErr.Status {
 					return ErrCloudServiceUnavailable
 				} else if 200 == statusErr.Status {
-					return nil
+					return ErrWebDAVInvalidResponse
 				}
 			}
 		}
@@ -419,33 +517,28 @@ func (webdav *WebDAV) parseErr(err error) error {
 }
 
 func (webdav *WebDAV) mkdirAll(folder string) (err error) {
-	cacheKey := "webdav.dir." + folder
-	_, ok := cache.Get(cacheKey)
-	if ok {
-		return
-	}
-
 	webdav.lock.Lock()
 	defer webdav.lock.Unlock()
-
-	info, err := webdav.Client.Stat(folder)
-	if nil != err {
-		err = webdav.parseErr(err)
-		if nil == err {
-			cache.Set(cacheKey, true, 1)
-			return
+	defer func() {
+		if err != nil {
+			clear(webdav.dirs)
 		}
-
-		if ErrCloudObjectNotFound != err {
-			return
+	}()
+	if time.Now().Before(webdav.dirs[path.Clean(folder)]) {
+		return nil
+	}
+	info, err := webdav.Client.Stat(strings.TrimRight(folder, "/") + "/")
+	if err == nil {
+		if err = webDAVDirectoryError(info, folder); err != nil {
+			return err
 		}
+		webdav.dirs[path.Clean(folder)] = time.Now().Add(time.Minute)
+		return nil
 	}
-	i := info.(*gowebdav.File)
-	if nil != i && i.IsDir() {
-		cache.Set(cacheKey, true, 1)
-		return
+	err = webdav.parseErr(err)
+	if !errors.Is(err, ErrCloudObjectNotFound) {
+		return err
 	}
-
 	paths := strings.Split(folder, "/")
 	sub := "/"
 	for _, e := range paths {
@@ -454,17 +547,69 @@ func (webdav *WebDAV) mkdirAll(folder string) (err error) {
 		}
 		sub += e + "/"
 
-		if _, ok := cache.Get("webdav.dir." + sub); ok {
+		if time.Now().Before(webdav.dirs[path.Clean(sub)]) {
 			continue
 		}
-
 		err = webdav.Client.Mkdir(sub, 0755)
 		err = webdav.parseErr(err)
 		if nil != err {
-			logging.LogErrorf("mkdir [%s] failed: %s", folder, err)
-		} else {
-			cache.Set("webdav.dir."+sub, true, 1)
+			return err
 		}
+		info, err = webdav.Client.Stat(sub)
+		if err != nil {
+			err = webdav.parseErr(err)
+			if errors.Is(err, ErrCloudObjectNotFound) {
+				return fmt.Errorf("WebDAV collection not created: %w", ErrWebDAVInvalidResponse)
+			}
+			return err
+		}
+		if err = webDAVDirectoryError(info, sub); err != nil {
+			return err
+		}
+		webdav.dirs[path.Clean(sub)] = time.Now().Add(time.Minute)
 	}
-	return
+	return nil
+}
+
+func webDAVDirectoryError(info os.FileInfo, folder string) error {
+	file, err := webDAVFileInfo(info)
+	if err != nil {
+		return err
+	}
+	if !file.IsDir() {
+		return &fs.PathError{Op: "Mkdir", Path: folder, Err: fs.ErrExist}
+	}
+	return nil
+}
+
+func webDAVFileInfo(info os.FileInfo) (*gowebdav.File, error) {
+	switch file := info.(type) {
+	case *gowebdav.File:
+		if file != nil {
+			return file, nil
+		}
+	case gowebdav.File:
+		return &file, nil
+	}
+	return nil, ErrWebDAVInvalidResponse
+}
+
+func (webdav *WebDAV) clearDirs() {
+	webdav.lock.Lock()
+	defer webdav.lock.Unlock()
+	clear(webdav.dirs)
+}
+
+func (webdav *WebDAV) readMetadata(key string) ([]byte, error) {
+	data, err := webdav.Client.Read(key)
+	if err == nil && webDAVHTML(data) {
+		return nil, ErrWebDAVInvalidResponse
+	}
+	return data, err
+}
+
+func webDAVHTML(data []byte) bool {
+	data = bytes.TrimSpace(data)
+	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}))
+	return len(data) > 0 && data[0] == '<'
 }

@@ -92,7 +92,7 @@ export const getEditHTML = (options: {
             return true;
         }
     });
-    let html = `<button class="b3-menu__item" data-type="nobg" data-col-id="${options.colId}">
+    let html = `<button class="b3-menu__item" data-type="nobg" data-col-id="${escapeAttr(escapeHtml(options.colId))}">
     <span class="block__icon${options.isCustomAttr ? " fn__none" : ""}" style="padding: 8px;margin-left: -4px;" data-type="go-properties">
         <svg><use xlink:href="#iconLeft"></use></svg>
     </span>
@@ -102,7 +102,7 @@ export const getEditHTML = (options: {
 <button class="b3-menu__item" data-type="nobg">
     <div class="fn__block">
         <div class="fn__flex">
-            <span class="b3-menu__avemoji" data-col-type="${colData.type}" data-icon="${colData.icon}" data-type="update-icon">${colData.icon ? unicode2Emoji(colData.icon) : `<svg style="width: 14px;height: 14px"><use xlink:href="#${getColIconByType(colData.type)}"></use></svg>`}</span>
+            <span class="b3-menu__avemoji" data-col-type="${escapeAttr(escapeHtml(colData.type))}" data-icon="${escapeAttr(escapeHtml(colData.icon))}" data-type="update-icon">${colData.icon ? unicode2Emoji(colData.icon) : `<svg style="width: 14px;height: 14px"><use xlink:href="#${getColIconByType(colData.type)}"></use></svg>`}</span>
             <div class="b3-form__icona fn__block">
                 <input data-type="name" class="b3-text-field b3-form__icona-input" type="text">
                 <svg data-position="north" class="b3-form__icona-icon ariaLabel" aria-label="${colData.desc ? escapeAriaLabel(colData.desc) : window.scribli.languages.addDesc}"><use xlink:href="#iconInfo"></use></svg>
@@ -110,7 +110,7 @@ export const getEditHTML = (options: {
         </div>
         <div class="fn__none">
             <div class="fn__hr"></div>
-            <textarea placeholder="${window.scribli.languages.addDesc}" rows="1" data-type="desc" class="b3-text-field fn__block" type="text" data-value="${escapeAttr(colData.desc)}">${colData.desc}</textarea>
+            <textarea placeholder="${window.scribli.languages.addDesc}" rows="1" data-type="desc" class="b3-text-field fn__block" type="text" data-value="${escapeAttr(escapeHtml(colData.desc))}">${escapeHtml(colData.desc)}</textarea>
         </div>
         <div class="fn__hr--small"></div>
     </div>
@@ -153,12 +153,12 @@ export const getEditHTML = (options: {
     } else if (colData.type === "template") {
         html += `<button class="b3-menu__separator" data-id="separator_2"></button>
 <button class="b3-menu__item" data-type="nobg">
-    <textarea spellcheck="false" rows="${Math.min(colData.template.split("\n").length, 8)}" placeholder="${window.scribli.languages.template}" data-type="updateTemplate" style="margin: 4px 0" rows="1" class="fn__block b3-text-field">${colData.template}</textarea>
+    <textarea spellcheck="false" rows="${Math.min(colData.template.split("\n").length, 8)}" placeholder="${window.scribli.languages.template}" data-type="updateTemplate" style="margin: 4px 0" rows="1" class="fn__block b3-text-field">${escapeHtml(colData.template)}</textarea>
 </button>`;
     } else if (colData.type === "relation") {
         const isSelf = colData.relation?.avID === options.data.id;
         html += `<button class="b3-menu__separator" data-id="separator_2"></button>
-<button class="b3-menu__item" data-type="goSearchAV" data-av-id="${colData.relation?.avID || ""}" data-old-value='${JSON.stringify(colData.relation || {})}'>
+<button class="b3-menu__item" data-type="goSearchAV" data-av-id="${escapeAttr(escapeHtml(colData.relation?.avID || ""))}" data-old-value='${escapeAttr(escapeHtml(JSON.stringify(colData.relation || {})))}'>
     <span class="b3-menu__label">${window.scribli.languages.relatedTo}</span>
     <span class="b3-menu__accelerator">${isSelf ? window.scribli.languages.thisDatabase : ""}</span>
     <svg class="b3-menu__icon b3-menu__icon--small"><use xlink:href="#iconRight"></use></svg>
@@ -170,7 +170,7 @@ export const getEditHTML = (options: {
     <input data-type="backRelation" type="checkbox" class="b3-switch b3-switch--menu" ${colData.relation?.isTwoWay ? "checked" : ""}>
 </label>
 <div class="b3-menu__item fn__flex-column fn__none" data-type="nobg">
-    <input data-old-value="" data-type="colName" style="margin: 8px 0 4px" class="b3-text-field fn__block" placeholder="${options.data.name} ${colData.name}">
+    <input data-old-value="" data-type="colName" style="margin: 8px 0 4px" class="b3-text-field fn__block" placeholder="${escapeAttr(escapeHtml(options.data.name))} ${escapeAttr(escapeHtml(colData.name))}">
 </div>
 <div class="b3-menu__item fn__flex-column fn__none" data-type="nobg">
     <button style="margin: 4px 0 8px;" class="b3-button fn__block" data-type="updateRelation">${window.scribli.languages.confirm}</button>
@@ -218,7 +218,7 @@ export const getEditHTML = (options: {
     ${html}
 </div>
 <div class="b3-menu__items fn__none">
-    <button class="b3-menu__item" data-type="nobg" data-col-id="${colData.id}">
+    <button class="b3-menu__item" data-type="nobg" data-col-id="${escapeAttr(escapeHtml(colData.id))}">
         <span class="block__icon" style="padding: 8px;margin-left: -4px;" data-type="goEditCol">
             <svg><use xlink:href="#iconLeft"></use></svg>
         </span>
@@ -637,9 +637,9 @@ const addAttrViewColAnimation = (options: {
             }
             let html = "";
             if (item.classList.contains("av__row--header")) {
-                html = `<div class="av__cell av__cell--header" draggable="true" data-icon="${options.icon || ""}" data-col-id="${options.id}" data-dtype="${options.type}" data-wrap="false" data-align="" style="width: 200px;">
+                html = `<div class="av__cell av__cell--header" draggable="true" data-icon="${escapeAttr(escapeHtml(options.icon || ""))}" data-col-id="${escapeAttr(escapeHtml(options.id))}" data-dtype="${escapeAttr(escapeHtml(options.type))}" data-wrap="false" data-align="" style="width: 200px;">
     ${options.icon ? unicode2Emoji(options.icon, "av__cellheadericon", true) : `<svg class="av__cellheadericon"><use xlink:href="#${getColIconByType(options.type)}"></use></svg>`}
-    <span class="av__celltext fn__flex-1">${options.name}</span>
+    <span class="av__celltext fn__flex-1">${escapeHtml(options.name)}</span>
     <div class="av__widthdrag"></div>
 </div>`;
             } else {
@@ -648,13 +648,13 @@ const addAttrViewColAnimation = (options: {
             previousElement.insertAdjacentHTML("afterend", html);
         });
     } else {
-        options.blockElement.querySelector(".fn__hr").insertAdjacentHTML("beforebegin", `<div class="block__icons av__row" data-id="${nodeId}" data-col-id="${options.id}">
+        options.blockElement.querySelector(".fn__hr").insertAdjacentHTML("beforebegin", `<div class="block__icons av__row" data-id="${escapeAttr(escapeHtml(nodeId))}" data-col-id="${escapeAttr(escapeHtml(options.id))}">
     <div class="block__icon" draggable="true"><svg><use xlink:href="#iconDrag"></use></svg></div>
     <div class="block__logo block__logo--icon ariaLabel fn__pointer" data-type="editCol" data-position="parentW" aria-label="${getColNameByType(options.type)}">
         <svg class="block__logoicon"><use xlink:href="#${getColIconByType(options.type)}"></use></svg>
         <span>${getColNameByType(options.type)}</span>
     </div>
-    <div data-col-id="${options.id}" data-block-id="${nodeId}" data-type="${options.type}" data-options="[]" class="fn__flex-1 fn__flex">
+    <div data-col-id="${escapeAttr(escapeHtml(options.id))}" data-block-id="${escapeAttr(escapeHtml(nodeId))}" data-type="${escapeAttr(escapeHtml(options.type))}" data-options="[]" class="fn__flex-1 fn__flex">
         <div class="fn__flex-1"></div>
     </div>
 </div>`);

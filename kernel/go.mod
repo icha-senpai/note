@@ -1,6 +1,6 @@
 module github.com/icha-senpai/note/kernel
 
-go 1.26.5
+go 1.26.10
 
 require (
 	github.com/ClarkThan/ahocorasick v0.1.2

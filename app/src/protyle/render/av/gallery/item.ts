@@ -3,6 +3,7 @@ import {fetchPost} from "../../../../util/fetch";
 import {setPage} from "../row";
 import {Constants} from "../../../../constants";
 import {clearSelect} from "../../../util/clear";
+import {escapeAttr, escapeHtml} from "../../../../util/escape";
 
 export const insertGalleryItemAnimation = (options: {
     blockElement: HTMLElement;
@@ -39,9 +40,9 @@ export const insertGalleryItemAnimation = (options: {
         }
 
         const cellHTML = `<div class="av__cell${fieldType === "checkbox" ? " av__cell-uncheck" : ""}" 
-data-field-id="${item.dataset.fieldId}" 
+data-field-id="${escapeAttr(escapeHtml(item.dataset.fieldId))}"
 data-wrap="${item.dataset.wrap}" 
-data-dtype="${item.dataset.dtype}" 
+data-dtype="${escapeAttr(escapeHtml(item.dataset.dtype))}"
 ${fieldType === "block" ? ' data-detached="true"' : ""}>${renderCell(genCellValue(fieldType, null), lineNumber, false, type)}</div>`;
         if (item.previousElementSibling.classList.contains("av__gallery-name")) {
             cellsHTML += `<div class="av__gallery-field av__gallery-field--name" data-empty="${item.parentElement.dataset.empty}">

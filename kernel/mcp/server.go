@@ -419,17 +419,7 @@ func syncGuardedTool(server *mcpsdk.Server, name string, tool *tools.Tool, adver
 			return toolErrorResult(fmt.Sprintf("invalid tool arguments: %v", err)), nil
 		}
 
-		var (
-			result tools.CallToolResult
-			err    error
-		)
-		if tool.ContextHandler != nil {
-			result, err = tool.ContextHandler(ctx, arguments)
-		} else if tool.Handler != nil {
-			result, err = tool.Handler(arguments)
-		} else {
-			err = fmt.Errorf("tool handler is not configured")
-		}
+		result, err := tools.InvokeTool(ctx, tool, arguments)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}

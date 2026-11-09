@@ -457,6 +457,10 @@ func loadTreeByData0(data []byte) (ret *parse.Tree, err error) {
 }
 
 func getRollbackDockPath(boxID, historyPath string, workingDoc *treenode.BlockTree) (destPath, parentHPath string, err error) {
+	return getRollbackDockPathWithChange(boxID, historyPath, workingDoc, nil)
+}
+
+func getRollbackDockPathWithChange(boxID, historyPath string, workingDoc *treenode.BlockTree, markChanged func()) (destPath, parentHPath string, err error) {
 	var parentID string
 	baseName := filepath.Base(historyPath)
 	var parentWorkingDoc *treenode.BlockTree
@@ -472,7 +476,7 @@ func getRollbackDockPath(boxID, historyPath string, workingDoc *treenode.BlockTr
 
 		parentDir := strings.TrimSuffix(parentWorkingDoc.Path, ".sy")
 		parentDir = filepath.Join(util.DataDir, boxID, parentDir)
-		if err = os.MkdirAll(parentDir, 0755); err != nil {
+		if err = mkdirRestore(parentDir, markChanged); err != nil {
 			return
 		}
 		destPath = filepath.Join(parentDir, baseName)
@@ -653,6 +657,7 @@ func FullTextSearchHistoryItems(created, query, box, op string, typ int) (ret []
 }
 
 func buildSearchHistoryQueryFilter(query, op, box, table string, typ int) (stmt string) {
+	query = strings.ReplaceAll(query, "'", "''")
 	if "" != query {
 		switch typ {
 		case HistoryTypeDocName:
@@ -1222,13 +1227,17 @@ func subscribeSQLHistoryEvents() {
 }
 
 func getRollbackBox(boxID string) (ret *Box, created bool, err error) {
+	return getRollbackBoxWithChange(boxID, nil)
+}
+
+func getRollbackBoxWithChange(boxID string, markChanged func()) (ret *Box, created bool, err error) {
 	ret = Conf.Box(boxID)
 	if nil == ret {
 		boxName := "Rollback"
 		ret = GetBoxByName(boxName)
 		if nil == ret {
 			var id string
-			id, err = CreateBox(boxName)
+			id, err = createBoxWithChange(boxName, markChanged)
 			if nil != err {
 				return
 			}

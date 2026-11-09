@@ -17,16 +17,77 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/icha-senpai/note/kernel/model"
+	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 	"github.com/icha-senpai/note/third_party/forks/logging"
 )
 
-func ServeAPI(ginServer *gin.Engine) {
+type restoreAdmissionRouter struct {
+	*gin.Engine
+}
+
+func (router *restoreAdmissionRouter) Handle(method, path string, handlers ...gin.HandlerFunc) gin.IRoutes {
+	return router.Engine.Handle(method, path, restoreHandlers(handlers)...)
+}
+
+func (router *restoreAdmissionRouter) Any(path string, handlers ...gin.HandlerFunc) gin.IRoutes {
+	return router.Engine.Any(path, restoreHandlers(handlers)...)
+}
+
+func restoreHandlers(handlers []gin.HandlerFunc) []gin.HandlerFunc {
+	admission := func(c *gin.Context) {
+		switch c.FullPath() {
+		case "/api/repo/checkoutRepo", "/api/repo/rollbackRepoSnapshotFile",
+			"/api/repo/getWorkspaceRestoreState", "/api/ai/agent/frontendToolResult",
+			"/api/system/bootProgress", "/api/system/version", "/api/system/currentTime",
+			"/api/system/getConf", "/api/system/loginAuth", "/api/system/logoutAuth":
+			c.Next()
+			return
+		}
+		WorkspaceWriteAdmission(c)
+	}
+	ret := append([]gin.HandlerFunc{}, handlers[:len(handlers)-1]...)
+	ret = append(ret, admission, handlers[len(handlers)-1])
+	return ret
+}
+
+func WorkspaceWriteAdmission(c *gin.Context) {
+	release, err := util.TryWorkspaceWriteAtEpoch(c.GetHeader("X-Scribli-Workspace-Epoch"))
+	if err != nil {
+		if errors.Is(err, util.ErrWorkspaceEpochChanged) {
+			RejectWorkspaceEpoch(c)
+		} else {
+			rejectWorkspaceWrite(c, 344)
+		}
+		return
+	}
+	defer release()
+	c.Next()
+}
+
+func RejectWorkspaceEpoch(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	ret.Code = -1
+	ret.Msg = model.Conf.Language(348)
+	ret.Data = map[string]any{"workspaceEpochMismatch": true}
+	c.AbortWithStatusJSON(http.StatusConflict, ret)
+}
+
+func rejectWorkspaceWrite(c *gin.Context, message int) {
+	ret := gulu.Ret.NewResult()
+	ret.Code = -1
+	ret.Msg = model.Conf.Language(message)
+	c.AbortWithStatusJSON(http.StatusLocked, ret)
+}
+
+func ServeAPI(engine *gin.Engine) {
+	ginServer := &restoreAdmissionRouter{Engine: engine}
 
 	ginServer.Handle("GET", "/api/system/bootProgress", bootProgress)
 	ginServer.Handle("POST", "/api/system/bootProgress", bootProgress)
@@ -432,6 +493,7 @@ func ServeAPI(ginServer *gin.Engine) {
 	ginServer.Handle("POST", "/api/repo/createSnapshot", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, createSnapshot)
 	ginServer.Handle("POST", "/api/repo/tagSnapshot", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, tagSnapshot)
 	ginServer.Handle("POST", "/api/repo/checkoutRepo", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, checkoutRepo)
+	ginServer.Handle("POST", "/api/repo/getWorkspaceRestoreState", model.CheckAuth, getWorkspaceRestoreState)
 	ginServer.Handle("POST", "/api/repo/getRepoSnapshots", model.CheckAuth, model.CheckAdminRole, getRepoSnapshots)
 	ginServer.Handle("POST", "/api/repo/searchRepoFile", model.CheckAuth, model.CheckAdminRole, searchRepoFile)
 	ginServer.Handle("POST", "/api/repo/getRepoTagSnapshots", model.CheckAuth, model.CheckAdminRole, getRepoTagSnapshots)

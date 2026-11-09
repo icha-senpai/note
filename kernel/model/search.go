@@ -1808,7 +1808,7 @@ func fullTextSearchRefBlockInBox(keyword string, beforeLen int, onlyDoc bool, bo
 		return
 	}
 
-	quotedKeyword := stringQuery(keyword)
+	quotedKeyword := strings.ReplaceAll(stringQuery(keyword), "'", "''")
 	table := "blocks_fts"
 
 	projections := "id, parent_id, root_id, hash, box, path, " +
@@ -1964,6 +1964,7 @@ func fullTextSearchByFTS(query, boxFilter, pathFilter string, boxArgs, pathArgs 
 
 func fullTextSearchByFTSInBox(query, boxFilter, pathFilter string, boxArgs, pathArgs []any, typeFilter, ignoreFilter, orderBy string, beforeLen, page, pageSize int, boxID string) (ret []*Block, matchedBlockCount, matchedRootCount int) {
 	table := "blocks_fts"
+	quotedQuery := strings.ReplaceAll(query, "'", "''")
 	projections := "id, parent_id, root_id, hash, box, path, " +
 		// Search result content snippet returns more text
 		"snippet(" + table + ", 6, '" + search.SearchMarkLeft + "', '" + search.SearchMarkRight + "', '...', 512) AS hpath, " +
@@ -1973,7 +1974,7 @@ func fullTextSearchByFTSInBox(query, boxFilter, pathFilter string, boxArgs, path
 		"snippet(" + table + ", 10, '" + search.SearchMarkLeft + "', '" + search.SearchMarkRight + "', '...', 64) AS tag, " +
 		"snippet(" + table + ", 11, '" + search.SearchMarkLeft + "', '" + search.SearchMarkRight + "', '...', 512) AS content, " +
 		"fcontent, markdown, length, type, subtype, ial, sort, created, updated"
-	stmt := "SELECT " + projections + " FROM " + table + " WHERE (`" + table + "` MATCH '" + columnFilter() + ":(" + query + ")'"
+	stmt := "SELECT " + projections + " FROM " + table + " WHERE (`" + table + "` MATCH '" + columnFilter() + ":(" + quotedQuery + ")'"
 	stmt += ") AND " + typeFilter
 	stmt += boxFilter + pathFilter + ignoreFilter + " " + orderBy
 	stmt += " LIMIT " + strconv.Itoa(pageSize) + " OFFSET " + strconv.Itoa((page-1)*pageSize)
@@ -1995,6 +1996,7 @@ func fullTextSearchCountByFTS(query, boxFilter, pathFilter string, boxArgs, path
 
 func fullTextSearchCountByFTSInBox(query, boxFilter, pathFilter string, boxArgs, pathArgs []any, typeFilter, ignoreFilter, boxID string) (matchedBlockCount, matchedRootCount int) {
 	table := "blocks_fts"
+	query = strings.ReplaceAll(query, "'", "''")
 
 	stmt := "SELECT COUNT(id) AS `matches`, COUNT(DISTINCT(root_id)) AS `docs` FROM `" + table + "` WHERE (`" + table + "` MATCH '" + columnFilter() + ":(" + query + ")'"
 	stmt += ") AND " + typeFilter
@@ -2080,6 +2082,7 @@ func highlightByFTS(query, typeFilter, id string) (ret []string) {
 
 func highlightByFTSInBox(query, typeFilter, id, boxID string) (ret []string) {
 	query = strings.ReplaceAll(query, " ", " OR ")
+	query = strings.ReplaceAll(query, "'", "''")
 	const limit = 256
 	table := "blocks_fts"
 	projections := "id, parent_id, root_id, hash, box, path, " +
@@ -2380,9 +2383,7 @@ func stringQuery(query string) string {
 		return "\"" + query + "\""
 	}
 
-	query = strings.ReplaceAll(query, "\"", "\"\"")
-	query = strings.ReplaceAll(query, "'", "''")
-
+	query = strings.ReplaceAll(trimmedQuery, "\"", "\"\"")
 	if strings.Contains(trimmedQuery, " ") {
 		buf := bytes.Buffer{}
 		parts := strings.SplitSeq(query, " ")

@@ -1,6 +1,6 @@
 module github.com/icha-senpai/note/third_party/forks
 
-go 1.26.5
+go 1.26.10
 
 require (
 	github.com/alecthomas/chroma v0.10.0

@@ -3,6 +3,7 @@ import {hideMessage, showMessage} from "../../dialog/message";
 import {Constants} from "../../constants";
 import {destroy} from "../util/destroy";
 import {fetchPost} from "../../util/fetch";
+import {isWorkspaceEpochTarget, notifyWorkspaceEpochMismatch, workspaceEpochHeaders} from "../../util/workspaceEpoch";
 import {getEditorRange} from "../util/selection";
 import {pathPosix} from "../../util/pathName";
 import {genAssetHTML} from "../../asset/renderAssets";
@@ -18,6 +19,16 @@ import * as dayjs from "dayjs";
 interface FileWithPath extends File {
     path: string;
 }
+
+const notifyUploadEpochMismatch = (responseText: string) => {
+    try {
+        if (JSON.parse(responseText)?.data?.workspaceEpochMismatch === true) {
+            notifyWorkspaceEpochMismatch();
+        }
+    } catch {
+        return;
+    }
+};
 
 export class Upload {
     public element: HTMLElement;
@@ -356,7 +367,9 @@ export const uploadFiles = (protyle: IProtyle, files: FileList | DataTransferIte
     }
     confirmDialog(msg ? window.scribli.languages.upload : "", msg, () => {
         const xhr = new XMLHttpRequest();
-        xhr.open("POST", protyle.options.upload.url);
+        const uploadURL = protyle.options.upload.url;
+        xhr.open("POST", uploadURL);
+        workspaceEpochHeaders(uploadURL).forEach((value, name) => xhr.setRequestHeader(name, value));
         if (protyle.options.upload.token) {
             xhr.setRequestHeader("X-Upload-Token", protyle.options.upload.token);
         }
@@ -368,6 +381,9 @@ export const uploadFiles = (protyle: IProtyle, files: FileList | DataTransferIte
         xhr.onreadystatechange = () => {
             if (xhr.readyState === XMLHttpRequest.DONE) {
                 protyle.upload.isUploading = false;
+                if (xhr.status === 409 && isWorkspaceEpochTarget(uploadURL)) {
+                    notifyUploadEpochMismatch(xhr.responseText);
+                }
                 if (!document.body.contains(protyle.element)) {
                     destroy(protyle);
                     return;

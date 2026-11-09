@@ -51,6 +51,7 @@ import (
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 	"github.com/icha-senpai/note/third_party/forks/logging"
+	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 	"github.com/olahol/melody"
 	"github.com/soheilhy/cmux"
 
@@ -156,6 +157,7 @@ func Serve(fastMode bool, cookieKey string) {
 		Secure: util.SSL,
 
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
 	})
 	ginServer.Use(sessions.Sessions("scribli", sessionStore))
 
@@ -667,7 +669,7 @@ func setAssetsAttachmentDisposition(c *gin.Context, pathForBaseName string) {
 }
 
 func serveAssets(ginServer *gin.Engine) {
-	ginServer.POST("/upload", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, model.Upload)
+	ginServer.POST("/upload", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, api.WorkspaceWriteAdmission, model.Upload)
 
 	ginServer.GET("/assets/*path", model.CheckAuth, func(context *gin.Context) {
 		requestPath := context.Param("path")
@@ -981,8 +983,13 @@ func serveDebug(ginServer *gin.Engine) {
 	ginServer.GET("/debug/pprof/trace", gin.WrapF(pprof.Trace))
 }
 
+var newWorkspaceCommand = cmd.NewCommand
+
 func serveWebSocket(ginServer *gin.Engine) {
 	util.WebSocketServer = melody.New()
+	util.WebSocketServer.Upgrader.CheckOrigin = func(r *http.Request) bool {
+		return util.IsSessionOriginAllowed(r.Header.Get("Origin"), r.Host)
+	}
 	util.WebSocketServer.Config.MaxMessageSize = 1024 * 1024 * 8
 
 	ginServer.GET("/ws", func(c *gin.Context) {
@@ -997,7 +1004,15 @@ func serveWebSocket(ginServer *gin.Engine) {
 
 	util.WebSocketServer.HandleConnect(func(s *melody.Session) {
 		//logging.LogInfof("ws check auth for [%s]", s.Request.RequestURI)
-		authOk := true
+		if util.HasDuplicateQueryValues(s.Request) {
+			s.CloseWithMsg([]byte("  invalid query"))
+			return
+		}
+		keepalive := util.IsAuthPageKeepaliveRequest(s.Request)
+		if keepalive {
+			s.Set("authSession", true)
+		}
+		authOk := "" == model.Conf.AccessAuthCode && (util.ScribliAccessAuthCodeBypass || util.IsLocalRequest(s.Request))
 
 		if "" != model.Conf.AccessAuthCode {
 			session, err := sessionStore.Get(s.Request, "scribli")
@@ -1035,7 +1050,7 @@ func serveWebSocket(ginServer *gin.Engine) {
 
 		if !authOk {
 
-			authOk = strings.Contains(s.Request.RequestURI, "/ws?app=scribli") && strings.Contains(s.Request.RequestURI, "&id=auth&type=auth")
+			authOk = keepalive
 		}
 
 		if !authOk {
@@ -1051,11 +1066,13 @@ func serveWebSocket(ginServer *gin.Engine) {
 		}
 
 		util.AddPushChan(s)
+		util.WorkspaceRestoreConnected(s)
 		//sessionId, _ := s.Get("id")
 		//logging.LogInfof("ws [%s] connected", sessionId)
 	})
 
 	util.WebSocketServer.HandleDisconnect(func(s *melody.Session) {
+		util.WorkspaceRestoreDisconnected(s)
 		util.RemovePushChan(s)
 		//sessionId, _ := s.Get("id")
 		//logging.LogInfof("ws [%s] disconnected", sessionId)
@@ -1097,11 +1114,45 @@ func serveWebSocket(ginServer *gin.Engine) {
 			s.Write(result.Bytes())
 			return
 		}
+		if _, ok := s.Get("id"); !ok {
+			result := util.NewResult()
+			result.Code = -1
+			result.Msg = "Bad Request"
+			s.Write(result.Bytes())
+			return
+		}
 
-		cmdStr := request["cmd"].(string)
-		cmdId := request["reqId"].(float64)
-		param := request["param"].(map[string]any)
-		command := cmd.NewCommand(cmdStr, cmdId, param, s)
+		cmdStr, cmdOK := request["cmd"].(string)
+		cmdId, idOK := request["reqId"].(float64)
+		param, paramOK := request["param"].(map[string]any)
+		if !cmdOK || !idOK || !paramOK || cmdStr == "" {
+			result := util.NewResult()
+			result.Code = -1
+			result.Msg = "Bad Request"
+			s.Write(result.Bytes())
+			return
+		}
+		if pushMode := param["pushMode"]; pushMode != nil {
+			if _, ok := pushMode.(float64); !ok {
+				result := util.NewResult()
+				result.Code = -1
+				result.Msg = "Bad Request"
+				s.Write(result.Bytes())
+				return
+			}
+		}
+		if cmdStr == "workspaceRestoreReady" {
+			token, tokenOK := param["token"].(string)
+			ready, readyOK := param["ok"].(bool)
+			if !tokenOK || !readyOK || !util.WorkspaceRestoreReady(s, token, ready) {
+				result := util.NewResult()
+				result.Code = -1
+				result.Msg = "Bad Request"
+				s.Write(result.Bytes())
+			}
+			return
+		}
+		command := newWorkspaceCommand(cmdStr, cmdId, param, s)
 		if nil == command {
 			result := util.NewResult()
 			result.Code = -1
@@ -1132,44 +1183,174 @@ func serveWebSocket(ginServer *gin.Engine) {
 		end := time.Now()
 		logging.LogTracef("parse cmd [%s] consumed [%d]ms", command.Name(), end.Sub(start).Milliseconds())
 
-		cmd.Exec(command)
+		if cmdStr == "ping" || cmdStr == "closews" {
+			cmd.Exec(command)
+			return
+		}
+		expectedEpoch := ""
+		if epoch, present := request["workspaceEpoch"]; present {
+			var ok bool
+			expectedEpoch, ok = epoch.(string)
+			if !ok {
+				result := util.NewResult()
+				result.Code = -1
+				result.Msg = "Bad Request"
+				s.Write(result.Bytes())
+				return
+			}
+		}
+		release, err := util.TryWorkspaceWriteAtEpoch(expectedEpoch)
+		if err != nil {
+			result := util.NewResult()
+			result.Code = -1
+			if errors.Is(err, util.ErrWorkspaceEpochChanged) {
+				result.Msg = model.Conf.Language(348)
+				result.Data = map[string]any{"workspaceEpochMismatch": true}
+			} else {
+				result.Msg = model.Conf.Language(344)
+			}
+			s.Write(result.Bytes())
+			return
+		}
+		go func() {
+			defer logging.Recover()
+			defer release()
+			command.Exec()
+		}()
 	})
 }
 
 type encryptedBoxAwareWebdavFS struct {
-	inner webdav.FileSystem
+	inner   webdav.FileSystem
+	readDir func(string) ([]os.DirEntry, error)
+	stat    func(string) (os.FileInfo, error)
 }
 
 func (fs *encryptedBoxAwareWebdavFS) isEncryptedBoxPath(name string) bool {
-
-	rel := filepath.ToSlash(path.Clean(name))
-	rel = strings.TrimPrefix(rel, "/")
+	rel := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(name)), "/")
 	parts := strings.Split(rel, "/")
 	if len(parts) < 1 || parts[0] == "" || rel == "" || rel == "." {
 		return false
 	}
 
-	if parts[0] == "temp" {
+	if strings.EqualFold(parts[0], "temp") {
 		return true
 	}
 
-	if len(parts) >= 2 && parts[0] == "data" && model.IsEncryptedBox(parts[1]) {
-		return true
+	if len(parts) >= 2 && strings.EqualFold(parts[0], "data") && ast.IsNodeIDPattern(parts[1]) {
+		boxInfo, err := os.Stat(filepath.Join(util.DataDir, parts[1]))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		if err == nil && boxInfo.IsDir() && isEncryptedBoxOrUnknown(parts[1]) {
+			return true
+		}
 	}
 
-	absPath := filepath.Join(util.WorkspaceDir, name)
-	if resolved := util.ResolveLongestExistingParent(absPath); resolved != absPath {
-		resolvedRel, _ := filepath.Rel(util.WorkspaceDir, resolved)
-		resolvedRel = filepath.ToSlash(resolvedRel)
-		resolvedParts := strings.Split(resolvedRel, "/")
-		if len(resolvedParts) >= 1 && resolvedParts[0] == "temp" {
+	tempInfo, err := os.Stat(filepath.Join(util.WorkspaceDir, "temp"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	boxes, err := fs.boxDirectories()
+	if err != nil {
+		return true
+	}
+	p := util.ResolveLongestExistingParent(filepath.Join(util.WorkspaceDir, filepath.FromSlash(rel)))
+	for {
+		if info, err := os.Stat(p); err == nil {
+			if tempInfo != nil && os.SameFile(info, tempInfo) {
+				return true
+			}
+			for _, box := range boxes {
+				if os.SameFile(info, box.info) && isEncryptedBoxOrUnknown(box.name) {
+					return true
+				}
+			}
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return false
+		}
+		p = parent
+	}
+}
+
+func isEncryptedBoxOrUnknown(boxID string) bool {
+	if model.IsEncryptedBox(boxID) {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(util.DataDir, boxID, ".scribli", "conf.json"))
+	if err != nil {
+		return true
+	}
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal(data, &config); err != nil || config == nil {
+		return true
+	}
+	if encrypted, ok := config["encrypted"]; ok {
+		var value bool
+		if string(encrypted) == "null" || json.Unmarshal(encrypted, &value) != nil {
 			return true
 		}
-		if len(resolvedParts) >= 2 && resolvedParts[0] == "data" && model.IsEncryptedBox(resolvedParts[1]) {
-			return true
-		}
+		return value
 	}
 	return false
+}
+
+type webDAVBoxDirectory struct {
+	name string
+	info os.FileInfo
+}
+
+func (fs *encryptedBoxAwareWebdavFS) boxDirectories() ([]webDAVBoxDirectory, error) {
+	readDir := fs.readDir
+	if readDir == nil {
+		readDir = os.ReadDir
+	}
+	entries, err := readDir(util.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	stat := fs.stat
+	if stat == nil {
+		stat = os.Stat
+	}
+	var boxes []webDAVBoxDirectory
+	for _, entry := range entries {
+		if !ast.IsNodeIDPattern(entry.Name()) {
+			continue
+		}
+		entryInfo, statErr := stat(filepath.Join(util.DataDir, entry.Name()))
+		if statErr != nil {
+			return nil, statErr
+		}
+		if entryInfo.IsDir() {
+			boxes = append(boxes, webDAVBoxDirectory{name: entry.Name(), info: entryInfo})
+		}
+	}
+	return boxes, nil
+}
+
+func (fs *encryptedBoxAwareWebdavFS) containsDataDir(name string) bool {
+	rel := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(name)), "/")
+	if rel == "" || rel == "." || strings.EqualFold(rel, "data") {
+		return true
+	}
+	target, err := os.Stat(filepath.Join(util.WorkspaceDir, filepath.FromSlash(rel)))
+	if err != nil {
+		return false
+	}
+	p := util.ResolveLongestExistingParent(util.DataDir)
+	for {
+		if info, err := os.Stat(p); err == nil && os.SameFile(target, info) {
+			return true
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return false
+		}
+		p = parent
+	}
 }
 
 func (fs *encryptedBoxAwareWebdavFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
@@ -1187,14 +1368,14 @@ func (fs *encryptedBoxAwareWebdavFS) OpenFile(ctx context.Context, name string, 
 }
 
 func (fs *encryptedBoxAwareWebdavFS) RemoveAll(ctx context.Context, name string) error {
-	if fs.isEncryptedBoxPath(name) {
+	if fs.isEncryptedBoxPath(name) || fs.containsDataDir(name) {
 		return os.ErrPermission
 	}
 	return fs.inner.RemoveAll(ctx, name)
 }
 
 func (fs *encryptedBoxAwareWebdavFS) Rename(ctx context.Context, oldName, newName string) error {
-	if fs.isEncryptedBoxPath(oldName) || fs.isEncryptedBoxPath(newName) {
+	if fs.isEncryptedBoxPath(oldName) || fs.isEncryptedBoxPath(newName) || fs.containsDataDir(oldName) || fs.containsDataDir(newName) {
 		return os.ErrPermission
 	}
 	return fs.inner.Rename(ctx, oldName, newName)
@@ -1205,6 +1386,18 @@ func (fs *encryptedBoxAwareWebdavFS) Stat(ctx context.Context, name string) (os.
 		return nil, os.ErrPermission
 	}
 	return fs.inner.Stat(ctx, name)
+}
+
+func acquireDAVWrite(c *gin.Context) (func(), bool) {
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		ret := gulu.Ret.NewResult()
+		ret.Code = -1
+		ret.Msg = model.Conf.Language(344)
+		c.AbortWithStatusJSON(http.StatusLocked, ret)
+		return nil, false
+	}
+	return release, true
 }
 
 func serveWebDAV(ginServer *gin.Engine) {
@@ -1240,6 +1433,11 @@ func serveWebDAV(ginServer *gin.Engine) {
 				return
 			}
 		}
+		release, ok := acquireDAVWrite(c)
+		if !ok {
+			return
+		}
+		defer release()
 		handler.ServeHTTP(c.Writer, c.Request)
 	})
 }
@@ -1274,6 +1472,11 @@ func serveCalDAV(ginServer *gin.Engine) {
 				return
 			}
 		}
+		release, ok := acquireDAVWrite(c)
+		if !ok {
+			return
+		}
+		defer release()
 		handler.ServeHTTP(c.Writer, c.Request)
 		// logging.LogDebugf("CalDAV <- [%s] %v", c.Request.Method, c.Writer.Status())
 	})
@@ -1309,6 +1512,11 @@ func serveCardDAV(ginServer *gin.Engine) {
 			}
 		}
 		// TODO: Can't handle Thunderbird's PROPFIND request with prop <current-user-privilege-set/>
+		release, ok := acquireDAVWrite(c)
+		if !ok {
+			return
+		}
+		defer release()
 		handler.ServeHTTP(c.Writer, c.Request)
 		// logging.LogDebugf("CardDAV <- [%s] %v", c.Request.Method, c.Writer.Status())
 	})

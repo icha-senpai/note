@@ -78,7 +78,7 @@ export const genAVValueHTML = (value: IAVCellValue) => {
     let html = "";
     switch (value.type) {
         case "block":
-            html = `<input data-id="${value.block.id}" value="${escapeAttr(value.block.content)}" type="text" class="b3-text-field b3-text-field--text fn__flex-1" placeholder="${window.scribli.languages.empty}">`;
+            html = `<input data-id="${escapeAttr(escapeHtml(value.block.id))}" value="${escapeAttr(escapeHtml(value.block.content))}" type="text" class="b3-text-field b3-text-field--text fn__flex-1" placeholder="${window.scribli.languages.empty}">`;
             break;
         case "text":
             html = `<textarea style="resize: vertical" rows="${(value.text?.content || "").split("\n").length}" class="b3-text-field b3-text-field--text fn__flex-1" placeholder="${window.scribli.languages.empty}">${escapeHtml(value.text?.content || "")}</textarea>`;
@@ -99,7 +99,7 @@ export const genAVValueHTML = (value: IAVCellValue) => {
         case "mAsset":
             value.mAsset?.forEach(item => {
                 if (item.type === "image") {
-                    html += `<img loading="lazy" class="av__cellassetimg ariaLabel" aria-label="${escapeAriaLabel(item.content)}" src="${getCompressURL(item.content)}">`;
+                    html += `<img loading="lazy" class="av__cellassetimg ariaLabel" aria-label="${escapeAriaLabel(item.content)}" src="${escapeAttr(escapeHtml(getCompressURL(item.content)))}">`;
                 } else {
                     html += `<span class="b3-chip b3-chip--middle av__celltext--url ariaLabel" aria-label="${escapeAriaLabel(item.content)}" data-name="${escapeAttr(item.name)}" data-url="${escapeAttr(item.content)}">${escapeHtml(item.name || item.content)}</span>`;
                 }
@@ -210,22 +210,22 @@ export const renderAVAttribute = (element: HTMLElement, id: string, protyle: IPr
             avName: string
         }) => {
             let innerHTML = `<div class="custom-attr__avheader">
-    <div class="block__logo block__logo--icon popover__block" style="max-width:calc(100% - 40px)" data-id='${JSON.stringify(table.blockIDs)}'>
+    <div class="block__logo block__logo--icon popover__block" style="max-width:calc(100% - 40px)" data-id='${escapeAttr(escapeHtml(JSON.stringify(table.blockIDs)))}'>
         <svg class="block__logoicon"><use xlink:href="#iconDatabase"></use></svg>
-        <span class="fn__ellipsis">${table.avName || window.scribli.languages.database}</span>
+        <span class="fn__ellipsis">${escapeHtml(table.avName || window.scribli.languages.database)}</span>
     </div>
     <div class="fn__flex-1"></div>
-    <span data-type="remove" data-row-id="${table.keyValues && table.keyValues[0].values[0].blockID}" class="block__icon block__icon--warning block__icon--show b3-tooltips__w b3-tooltips" aria-label="${window.scribli.languages.removeAV}"><svg><use xlink:href="#iconTrashcan"></use></svg></span>
+    <span data-type="remove" data-row-id="${escapeAttr(escapeHtml(table.keyValues && table.keyValues[0].values[0].blockID))}" class="block__icon block__icon--warning block__icon--show b3-tooltips__w b3-tooltips" aria-label="${window.scribli.languages.removeAV}"><svg><use xlink:href="#iconTrashcan"></use></svg></span>
 </div>`;
             table.keyValues?.forEach(item => {
-                innerHTML += `<div class="block__icons av__row" data-id="${id}" data-col-id="${item.key.id}">
+                innerHTML += `<div class="block__icons av__row" data-id="${escapeAttr(escapeHtml(id))}" data-col-id="${escapeAttr(escapeHtml(item.key.id))}">
     <div class="block__icon" draggable="true"><svg><use xlink:href="#iconDrag"></use></svg></div>
     <div class="block__logo block__logo--icon ariaLabel fn__pointer" data-type="editCol" data-position="parentW" aria-label="${escapeAriaLabel(item.key.name)}<div class='ft__on-surface'>${escapeAriaLabel(item.key.desc)}</div>">
         ${item.key.icon ? unicode2Emoji(item.key.icon, "block__logoicon", true) : `<svg class="block__logoicon"><use xlink:href="#${getColIconByType(item.key.type)}"></use></svg>`}
         <span>${escapeHtml(item.key.name)}</span>
     </div>
-    <div data-av-id="${table.avID}" data-col-id="${item.values[0].keyID}" data-row-id="${item.values[0].blockID}" data-id="${item.values[0].id}" data-type="${item.values[0].type}"${item.values[0].isDetached ? ' data-detached="true"' : ""}
-data-options="${item.key?.options ? escapeAttr(JSON.stringify(item.key.options)) : "[]"}" 
+    <div data-av-id="${escapeAttr(escapeHtml(table.avID))}" data-col-id="${escapeAttr(escapeHtml(item.values[0].keyID))}" data-row-id="${escapeAttr(escapeHtml(item.values[0].blockID))}" data-id="${escapeAttr(escapeHtml(item.values[0].id))}" data-type="${escapeAttr(escapeHtml(item.values[0].type))}"${item.values[0].isDetached ? ' data-detached="true"' : ""}
+data-options="${item.key?.options ? escapeAttr(escapeHtml(JSON.stringify(item.key.options))) : "[]"}"
 ${["text", "number", "date", "url", "phone", "template", "email"].includes(item.values[0].type) ? "" : `placeholder="${window.scribli.languages.empty}"`}  
 class="fn__flex-1 fn__flex${["url", "text", "number", "email", "phone", "block"].includes(item.values[0].type) ? "" : " custom-attr__avvalue"}${["created", "updated"].includes(item.values[0].type) ? " custom-attr__avvalue--readonly" : ""}">${genAVValueHTML(item.values[0])}</div>
 </div>`;
@@ -233,14 +233,14 @@ class="fn__flex-1 fn__flex${["url", "text", "number", "email", "phone", "block"]
             innerHTML += `<div class="fn__hr"></div>
 <button data-type="addColumn" class="b3-button b3-button--cancel"><svg><use xlink:href="#iconAdd"></use></svg>${window.scribli.languages.newCol}</button>
 <div class="fn__hr--b"></div><div class="fn__hr--b"></div>`;
-            html += `<div data-av-id="${table.avID}" data-av-type="table" data-node-id="${id}" data-type="NodeAttributeView">${innerHTML}</div>`;
+            html += `<div data-av-id="${escapeAttr(escapeHtml(table.avID))}" data-av-type="table" data-node-id="${escapeAttr(escapeHtml(id))}" data-type="NodeAttributeView">${innerHTML}</div>`;
 
             if (element.innerHTML) {
                 const blockElement = element.querySelector(`[data-node-id="${id}"][data-av-id="${table.avID}"]`);
                 if (blockElement) {
                     blockElement.innerHTML = innerHTML;
                 } else {
-                    element.insertAdjacentHTML("beforeend", `<div data-av-id="${table.avID}" data-av-type="table" data-node-id="${id}" data-type="NodeAttributeView">${innerHTML}</div>`);
+                    element.insertAdjacentHTML("beforeend", `<div data-av-id="${escapeAttr(escapeHtml(table.avID))}" data-av-type="table" data-node-id="${escapeAttr(escapeHtml(id))}" data-type="NodeAttributeView">${innerHTML}</div>`);
                 }
             }
         });

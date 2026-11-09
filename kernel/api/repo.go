@@ -17,12 +17,14 @@
 package api
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/gin-gonic/gin"
@@ -30,6 +32,12 @@ import (
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 )
+
+func getWorkspaceRestoreState(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	ret.Data = util.GetWorkspaceRestoreState()
+	c.JSON(http.StatusOK, ret)
+}
 
 func setRepoIndexRetentionDays(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
@@ -111,7 +119,8 @@ func getRepoFile(c *gin.Context) {
 
 func rollbackRepoSnapshotFile(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
-	defer c.JSON(http.StatusOK, ret)
+	status := http.StatusOK
+	defer func() { c.JSON(status, ret) }()
 
 	arg, ok := util.JsonArg(c, ret)
 	if !ok {
@@ -123,10 +132,15 @@ func rollbackRepoSnapshotFile(c *gin.Context) {
 		return
 	}
 
-	err := model.RollbackRepoSnapshotFile(id)
+	err := model.RollbackRepoSnapshotFileAtEpoch(id, c.GetHeader("X-Scribli-Workspace-Epoch"))
 	if nil != err {
 		ret.Code = -1
 		ret.Msg = err.Error()
+		if errors.Is(err, util.ErrWorkspaceEpochChanged) {
+			status = http.StatusConflict
+			ret.Msg = model.Conf.Language(348)
+			ret.Data = map[string]any{"workspaceEpochMismatch": true}
+		}
 		return
 	}
 }
@@ -195,7 +209,8 @@ func diffRepoSnapshots(c *gin.Context) {
 
 func checkoutRepo(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
-	defer c.JSON(http.StatusOK, ret)
+	status := http.StatusOK
+	defer func() { c.JSON(status, ret) }()
 
 	arg, ok := util.JsonArg(c, ret)
 	if !ok {
@@ -209,17 +224,15 @@ func checkoutRepo(c *gin.Context) {
 	) {
 		return
 	}
-	if sessionID != "" {
-		markerDir := filepath.Join(util.TempDir, "ai", "agent")
-		os.MkdirAll(markerDir, 0755)
-		markerPath := filepath.Join(markerDir, "agentRollback_"+sessionID+".json")
-		marker := map[string]string{"sessionID": sessionID, "snapshotID": id}
-		if data, err := json.Marshal(marker); err == nil {
-			os.WriteFile(markerPath, data, 0644)
+	if err := model.CheckoutRepoDirectForSessionAtEpoch(id, c.GetHeader("X-Scribli-Workspace-Epoch"), sessionID); err != nil {
+		ret.Code = -1
+		ret.Msg = err.Error()
+		if errors.Is(err, util.ErrWorkspaceEpochChanged) {
+			status = http.StatusConflict
+			ret.Msg = model.Conf.Language(348)
+			ret.Data = map[string]any{"workspaceEpochMismatch": true}
 		}
 	}
-
-	model.CheckoutRepo(id)
 }
 
 func getRepoSnapshots(c *gin.Context) {
@@ -232,10 +245,12 @@ func getRepoSnapshots(c *gin.Context) {
 	}
 
 	var page float64
-	if !util.ParseJsonArgs(arg, ret, util.BindJsonArg("page", &page, true, false)) {
+	var startDate, endDate string
+	if !util.ParseJsonArgs(arg, ret, util.BindJsonArg("page", &page, true, false)) ||
+		!parseRepoDates(arg, ret, &startDate, &endDate) || !validRepoPage(page, ret) {
 		return
 	}
-	snapshots, pageCount, totalCount, err := model.GetRepoSnapshots(int(page))
+	snapshots, pageCount, totalCount, err := model.GetRepoSnapshotsByDate(int(page), startDate, endDate)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
@@ -259,10 +274,11 @@ func searchRepoFile(c *gin.Context) {
 
 	var keyword string
 	var page float64
+	var startDate, endDate string
 	if !util.ParseJsonArgs(arg, ret,
 		util.BindJsonArg("keyword", &keyword, true, true),
 		util.BindJsonArg("page", &page, true, false),
-	) {
+	) || !parseRepoDates(arg, ret, &startDate, &endDate) || !validRepoPage(page, ret) {
 		return
 	}
 	if 1 > len(keyword) {
@@ -271,7 +287,7 @@ func searchRepoFile(c *gin.Context) {
 		return
 	}
 
-	files, pageCount, totalCount, err := model.SearchRepoFile(keyword, int(page))
+	files, pageCount, totalCount, err := model.SearchRepoFileByDate(keyword, int(page), startDate, endDate)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
@@ -317,7 +333,22 @@ func getRepoTagSnapshots(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
 
-	snapshots, err := model.GetTagSnapshots()
+	arg := map[string]any{}
+	if err := c.ShouldBindJSON(&arg); err != nil && !errors.Is(err, io.EOF) {
+		ret.Code = -1
+		ret.Msg = err.Error()
+		return
+	}
+	if arg == nil {
+		ret.Code = -1
+		ret.Msg = "Request body must be an object"
+		return
+	}
+	var startDate, endDate string
+	if !parseRepoDates(arg, ret, &startDate, &endDate) {
+		return
+	}
+	snapshots, err := model.GetTagSnapshotsByDate(startDate, endDate)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
@@ -325,8 +356,32 @@ func getRepoTagSnapshots(c *gin.Context) {
 	}
 
 	ret.Data = map[string]any{
-		"snapshots": snapshots,
+		"snapshots":  snapshots,
+		"totalCount": len(snapshots),
 	}
+}
+
+func parseRepoDates(arg map[string]any, ret *gulu.Result, startDate, endDate *string) bool {
+	for _, key := range []string{"startDate", "endDate"} {
+		if value, exists := arg[key]; exists && value == nil {
+			ret.Code = -1
+			ret.Msg = fmt.Sprintf("Field [%s] should be of type [String]", key)
+			return false
+		}
+	}
+	return util.ParseJsonArgs(arg, ret,
+		util.BindJsonArg("startDate", startDate, false, false),
+		util.BindJsonArg("endDate", endDate, false, false),
+	)
+}
+
+func validRepoPage(page float64, ret *gulu.Result) bool {
+	if math.IsNaN(page) || math.IsInf(page, 0) || page < 1 || math.Trunc(page) != page || page >= math.Exp2(float64(strconv.IntSize-1)) {
+		ret.Code = -1
+		ret.Msg = "page must be a positive integer"
+		return false
+	}
+	return true
 }
 
 func removeRepoTagSnapshot(c *gin.Context) {

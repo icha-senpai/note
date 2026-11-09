@@ -284,15 +284,21 @@ func CancelObsidianVaultTask(taskID string) (*ObsidianVaultTask, error) {
 }
 
 func StartObsidianVaultImport(taskID, notebookName string) (*ObsidianVaultTask, error) {
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return nil, err
+	}
 	obsidianTasksMu.Lock()
 	task := obsidianTasks[taskID]
 	if task == nil || task.State != ObsidianTaskStateReady || task.Context == nil {
 		obsidianTasksMu.Unlock()
+		release()
 		return nil, errors.New(Conf.Language(332))
 	}
 	if time.Now().After(task.ExpiresAt) {
 		finishObsidianTaskLocked(task, ObsidianTaskStateCancelled, "Analysis expired", "")
 		obsidianTasksMu.Unlock()
+		release()
 		return nil, errors.New(Conf.Language(332))
 	}
 
@@ -308,7 +314,10 @@ func StartObsidianVaultImport(taskID, notebookName string) (*ObsidianVaultTask, 
 	ret := snapshotObsidianTask(task)
 	obsidianTasksMu.Unlock()
 
-	go importObsidianVaultTask(ctx, taskID, name)
+	go func() {
+		defer release()
+		importObsidianVaultTask(ctx, taskID, name)
+	}()
 	return ret, nil
 }
 

@@ -112,10 +112,80 @@ func IsLocalHost(host string) bool {
 }
 
 func IsLocalOrigin(origin string) bool {
-	if u, err := url.Parse(origin); err == nil {
-		return IsLocalHostname(u.Hostname())
+	u, ok := parseOrigin(origin)
+	return ok && IsLocalHostname(u.Hostname())
+}
+
+func parseOrigin(origin string) (*url.URL, bool) {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" ||
+		u.ForceQuery || u.Fragment != "" || !validHost(u.Host) {
+		return nil, false
 	}
-	return false
+	return u, true
+}
+
+func validHost(host string) bool {
+	if host == "" || strings.TrimSpace(host) != host || strings.HasSuffix(host, ":") || strings.ContainsAny(host, "/?#@\\") {
+		return false
+	}
+	u, err := url.Parse("http://" + host)
+	return err == nil && u.Host == host && u.Hostname() != "" && u.User == nil &&
+		u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+}
+
+func localHostHeader(host string) bool {
+	if !validHost(host) {
+		return false
+	}
+	u, _ := url.Parse("http://" + host)
+	return IsLocalHostname(strings.ToLower(u.Hostname()))
+}
+
+func IsSessionOriginAllowed(origin, host string) bool {
+	if origin == "" {
+		return true
+	}
+	u, ok := parseOrigin(origin)
+	if !ok || !validHost(host) {
+		return false
+	}
+	return strings.EqualFold(u.Host, host)
+}
+
+func IsLocalRequest(request *http.Request) bool {
+	if request == nil || !IsLocalHost(request.RemoteAddr) || !localHostHeader(request.Host) {
+		return false
+	}
+	if origin := request.Header.Get("Origin"); origin != "" &&
+		(!IsLocalOrigin(origin) || !IsSessionOriginAllowed(origin, request.Host)) {
+		return false
+	}
+	if HasForwardedHeaders(request) {
+		if !IsLocalProxyRequest(request) {
+			return false
+		}
+		forwarded := request.Header.Values("X-Forwarded-For")
+		if len(forwarded) == 0 {
+			return false
+		}
+		for _, value := range forwarded {
+			for _, addr := range strings.Split(value, ",") {
+				if !IsLocalHostname(strings.TrimSpace(addr)) {
+					return false
+				}
+			}
+		}
+		for _, value := range request.Header.Values("X-Forwarded-Host") {
+			for _, host := range strings.Split(value, ",") {
+				if !localHostHeader(strings.TrimSpace(host)) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // SSRFSafeDialer returns a net.Dialer whose Control hook blocks private, loopback, link-local and unspecified IPs.

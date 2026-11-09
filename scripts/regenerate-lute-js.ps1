@@ -18,7 +18,8 @@ Fail instead of downloading Go 1.21.13 if the repo-local toolchain is missing.
 [CmdletBinding()]
 param(
     [switch]$KeepScratch,
-    [switch]$SkipToolchainDownload
+    [switch]$SkipToolchainDownload,
+    [string]$ScratchDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,7 +27,10 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 $ToolsRoot = Join-Path $RepoRoot ".tools"
-$ScratchRoot = Join-Path $ToolsRoot "lute-js-build"
+$ScratchRoot = if ($ScratchDir) { [System.IO.Path]::GetFullPath($ScratchDir) } else { Join-Path $ToolsRoot "lute-js-build" }
+if ($ScratchDir -and (!(($ScratchRoot.TrimEnd("\") + "\").StartsWith($ToolsRoot.TrimEnd("\") + "\", [System.StringComparison]::OrdinalIgnoreCase)) -or (Test-Path -LiteralPath $ScratchRoot))) {
+    throw "Scratch directory must be a new path under .tools: $ScratchRoot"
+}
 $GoVersion = "1.21.13"
 $GoRoot = Join-Path $ToolsRoot "go$GoVersion"
 $GoZip = Join-Path $ToolsRoot "go$GoVersion.windows-amd64.zip"

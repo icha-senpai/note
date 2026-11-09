@@ -582,7 +582,9 @@ func documentDuplicate(args map[string]any) (CallToolResult, error) {
 	}
 
 	originalID := id
-	model.DuplicateDoc(tree)
+	if err := model.DuplicateDoc(tree); err != nil {
+		return CallToolResult{}, err
+	}
 	util.PushReloadFiletree()
 	return structuredTextResult("document duplicated: "+originalID+" -> "+tree.Root.ID, map[string]any{
 		"action":     "duplicate",

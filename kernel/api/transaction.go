@@ -76,7 +76,11 @@ func performTransactions(c *gin.Context) {
 		transaction.MarkFromAPI()
 	}
 
-	model.PerformTransactions(&transactions)
+	if err = model.PerformTransactions(&transactions); err != nil {
+		ret.Code = -1
+		ret.Msg = err.Error()
+		return
+	}
 
 	ret.Data = transactions
 

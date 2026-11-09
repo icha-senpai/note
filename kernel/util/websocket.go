@@ -17,6 +17,8 @@
 package util
 
 import (
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,14 +153,36 @@ func AddPushChan(session *melody.Session) {
 	}
 }
 
+func HasDuplicateQueryValues(r *http.Request) bool {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return true
+	}
+	for _, values := range query {
+		if len(values) != 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func IsAuthPageKeepaliveRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.URL.Path != "/ws" || HasDuplicateQueryValues(r) {
+		return false
+	}
+	query := r.URL.Query()
+	return strings.HasPrefix(query.Get("app"), "scribli") && query.Get("id") == "auth" && query.Get("type") == "auth"
+}
+
 func IsAuthSession(session *melody.Session) bool {
+	if isAuth, ok := session.Get("authSession"); ok {
+		return isAuth == true
+	}
 	id, _ := session.Get("id")
 	if "auth" == id {
 		return true
 	}
-
-	id = session.Request.URL.Query().Get("id")
-	return "auth" == id
+	return false
 }
 
 func RemovePushChan(session *melody.Session) {

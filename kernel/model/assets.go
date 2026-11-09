@@ -1026,14 +1026,17 @@ func GetAssetAbsPathInBox(relativePath, boxID string) (string, error) {
 			return "", fmt.Errorf("[%s] is not sub path of workspace", p)
 		}
 
-		if realP, evalErr := filepath.EvalSymlinks(p); evalErr == nil && realP != p {
-			if !gulu.File.IsSubPath(util.WorkspaceDir, realP) {
+		if realP, evalErr := util.ResolveRealPath(p); evalErr == nil && realP != p {
+			if !util.IsAbsPathInWorkspace(realP) {
 				return "", fmt.Errorf("symlink [%s] resolves outside workspace: [%s]", p, realP)
 			}
 
 			expectedPrefix := filepath.Join(util.DataDir, "assets")
 			if boxID != "" {
 				expectedPrefix = filepath.Join(util.DataDir, boxID, "assets")
+			}
+			if realPrefix, rootErr := util.ResolveRealPath(expectedPrefix); rootErr == nil {
+				expectedPrefix = realPrefix
 			}
 			if !gulu.File.IsSubPath(expectedPrefix, realP) {
 				return "", fmt.Errorf("symlink [%s] resolves outside assets directory: [%s]", p, realP)
@@ -1074,9 +1077,9 @@ func getAssetAbsPath(relativePath string, includeEncrypted bool) (absPath string
 			return "", fmt.Errorf("[%s] is not sub path of workspace", p)
 		}
 
-		if realP, evalErr := filepath.EvalSymlinks(p); evalErr == nil && realP != p {
+		if realP, evalErr := util.ResolveRealPath(p); evalErr == nil && realP != p {
 			assetsRoot := util.GetDataAssetsAbsPath()
-			realAssetsRoot, rootEvalErr := filepath.EvalSymlinks(assetsRoot)
+			realAssetsRoot, rootEvalErr := util.ResolveRealPath(assetsRoot)
 			if rootEvalErr != nil {
 				return "", fmt.Errorf("resolve assets root [%s] failed: %w", assetsRoot, rootEvalErr)
 			}

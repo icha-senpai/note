@@ -262,7 +262,9 @@ func blockInsert(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 
 	reloadID := nextID
@@ -316,7 +318,9 @@ func blockAppend(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 
 	if bt := treenode.GetBlockTree(parentID); bt != nil {
@@ -358,7 +362,9 @@ func blockPrepend(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 
 	if bt := treenode.GetBlockTree(parentID); bt != nil {
@@ -459,7 +465,9 @@ func updateBlockContent(id, data, dataType string) (operationCount int, err erro
 		operationCount = 1
 	}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return 0, err
+	}
 	model.FlushTxQueue()
 
 	if bt := treenode.GetBlockTree(id); bt != nil {
@@ -515,7 +523,9 @@ func blockDelete(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 
 	if bt != nil {
@@ -575,7 +585,9 @@ func blockMove(args map[string]any) (CallToolResult, error) {
 		}},
 	}}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		return CallToolResult{}, err
+	}
 	model.FlushTxQueue()
 
 	if bt := treenode.GetBlockTree(id); bt != nil {

@@ -1003,7 +1003,7 @@ func ExportMarkdownHTML(id, savePath string, docx, merge bool) (name, dom string
 		if util.IsSymlinkPath(util.AppearancePath) {
 			// Support for symlinked theme folder when exporting HTML
 			var readErr error
-			appearancePath, readErr = filepath.EvalSymlinks(util.AppearancePath)
+			appearancePath, readErr = util.ResolveRealPath(util.AppearancePath)
 			if nil != readErr {
 				logging.LogErrorf("readlink [%s] failed: %s", util.AppearancePath, readErr)
 				return nil
@@ -1202,7 +1202,7 @@ func ExportHTML(id, savePath string, pdf, keepFold, merge bool) (name, dom strin
 			if util.IsSymlinkPath(util.AppearancePath) {
 				// Support for symlinked theme folder when exporting HTML
 				var readErr error
-				appearancePath, readErr = filepath.EvalSymlinks(util.AppearancePath)
+				appearancePath, readErr = util.ResolveRealPath(util.AppearancePath)
 				if nil != readErr {
 					logging.LogErrorf("readlink [%s] failed: %s", util.AppearancePath, readErr)
 					return nil

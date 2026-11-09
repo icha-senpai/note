@@ -19,7 +19,9 @@ import {
     moveColumnToRight,
     moveRowToDown,
     moveRowToUp,
+    openTableRowHeightDialog,
     setTableAlign,
+    setTableRowHeight,
     updateTableTitle
 } from "../protyle/util/table";
 import {mathRender} from "../protyle/render/mathRender";
@@ -2115,6 +2117,21 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
                 thMatchElement.style.width = "";
                 thMatchElement.style.minWidth = "60px";
                 updateTransaction(protyle, nodeElement, html);
+            }
+        });
+    }
+    const rowElement = cellElement.parentElement as HTMLTableRowElement;
+    otherMenus.push({
+        id: "tableRowHeight",
+        label: window.scribli.languages.tableRowHeight,
+        click: () => openTableRowHeightDialog(protyle, nodeElement, rowElement, range)
+    });
+    if (rowElement.style.height) {
+        otherMenus.push({
+            id: "useDefaultHeight",
+            label: window.scribli.languages.useDefaultHeight,
+            click: () => {
+                setTableRowHeight(protyle, nodeElement, rowElement, 0, range);
             }
         });
     }

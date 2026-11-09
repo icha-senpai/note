@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/logging"
@@ -36,7 +37,7 @@ func InitFixedPortService(host string, certPath, keyPath string) {
 
 		addr := host + ":" + util.FixedPort
 
-		proxy := httputil.NewSingleHostReverseProxy(util.ServerURL)
+		proxy := newFixedPortReverseProxy(util.ServerURL)
 		proxy.Transport = &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		}
@@ -63,4 +64,14 @@ func InitFixedPortService(host string, certPath, keyPath string) {
 		}
 		logging.LogInfof("fixed port service [%s] is stopped", addr)
 	}
+}
+
+func newFixedPortReverseProxy(target *url.URL) *httputil.ReverseProxy {
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	director := proxy.Director
+	proxy.Director = func(request *http.Request) {
+		director(request)
+		request.Header.Set(util.LocalProxyHeader, util.LocalProxyToken)
+	}
+	return proxy
 }

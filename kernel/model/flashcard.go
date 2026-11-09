@@ -113,7 +113,7 @@ func SetFlashcardsDueTime(cardDues []*SetFlashcardDueTime) (err error) {
 	return
 }
 
-func ResetFlashcards(typ, id, deckID string, blockIDs []string) {
+func ResetFlashcards(typ, id, deckID string, blockIDs []string) error {
 	// Support resetting the learning progress of flashcards
 
 	if 0 < len(blockIDs) {
@@ -131,13 +131,14 @@ func ResetFlashcards(typ, id, deckID string, blockIDs []string) {
 					logging.LogWarnf("deck not found for blocks [%s]", strings.Join(blockIDs, ","))
 					continue
 				}
-				resetFlashcards(deckID, blockIDs)
+				if err := resetFlashcards(deckID, blockIDs); err != nil {
+					return err
+				}
 			}
-			return
+			return nil
 		}
 
-		resetFlashcards(deckID, blockIDs)
-		return
+		return resetFlashcards(deckID, blockIDs)
 	}
 
 	var blocks []*Block
@@ -177,10 +178,10 @@ func ResetFlashcards(typ, id, deckID string, blockIDs []string) {
 	}
 
 	blockIDs = gulu.Str.RemoveDuplicatedElem(blockIDs)
-	resetFlashcards(deckID, blockIDs)
+	return resetFlashcards(deckID, blockIDs)
 }
 
-func resetFlashcards(deckID string, blockIDs []string) {
+func resetFlashcards(deckID string, blockIDs []string) error {
 	transactions := []*Transaction{
 		{
 			DoOperations: []*Operation{
@@ -202,8 +203,11 @@ func resetFlashcards(deckID string, blockIDs []string) {
 		},
 	}
 
-	PerformTransactions(&transactions)
+	if err := PerformTransactions(&transactions); err != nil {
+		return err
+	}
 	FlushTxQueue()
+	return nil
 }
 
 func GetFlashcardNotebooks() (ret []*Box) {

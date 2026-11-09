@@ -103,7 +103,7 @@ func GetNotExistPaths(boxID string, paths []string) (ret []string) {
 func GetRootUpdated() (ret map[string]string) {
 	ret = map[string]string{}
 	sqlStmt := "SELECT root_id, updated FROM blocktrees WHERE root_id = id AND type = 'd'"
-	rows, err := db.Query(sqlStmt)
+	rows, err := query(sqlStmt)
 	if err != nil {
 		logging.LogErrorf("query block tree failed: %s", err)
 		return

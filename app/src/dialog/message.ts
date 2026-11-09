@@ -31,6 +31,10 @@ export const initMessage = () => {
         showMessage(item.innerHTML, parseInt(item.getAttribute("data-timeout")), item.getAttribute("data-type"), item.getAttribute("data-message-id"));
         item.remove();
     });
+    if (sessionStorage.getItem("workspaceRestoreFailed")) {
+        sessionStorage.removeItem("workspaceRestoreFailed");
+        showMessage(window.scribli.languages._kernel[347], 0, "error");
+    }
 };
 
 export const showMessage = (message: string, timeout = 6000, type = "info", messageId?: string) => {

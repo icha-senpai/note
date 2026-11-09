@@ -1,6 +1,5 @@
 // Copyright (c) 2019-present, Scribli
 
-
 package parse
 
 import (
@@ -108,6 +107,9 @@ func IALValMap(ial *ast.Node) (ret map[string]string) {
 func IAL2Map(ial [][]string) (ret map[string]string) {
 	ret = map[string]string{}
 	for _, kv := range ial {
+		if len(kv) < 2 {
+			continue
+		}
 		ret[kv[0]] = html.UnescapeAttrVal(kv[1])
 	}
 	return
@@ -116,6 +118,9 @@ func IAL2Map(ial [][]string) (ret map[string]string) {
 func IAL2MapUnEsc(ial [][]string) (ret map[string]string) {
 	ret = map[string]string{}
 	for _, kv := range ial {
+		if len(kv) < 2 {
+			continue
+		}
 		ret[kv[0]] = kv[1]
 	}
 	return

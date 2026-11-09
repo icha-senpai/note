@@ -1,4 +1,4 @@
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {setPosition} from "../util/setPosition";
 import {hasClosestByAttribute, hasClosestByClassName} from "../protyle/util/hasClosest";
 import {setStorageVal, writeText} from "../protyle/util/compatibility";
@@ -10,12 +10,68 @@ import {showMessage} from "../dialog/message";
 import {isMobile} from "../util/functions";
 import {confirmDialog} from "../dialog/confirmDialog";
 import {filesize} from "filesize";
+import {AnnotationSaveQueue, parseAnnotationConfig, serializeAnnotationConfig} from "./annotationSave";
+
+const annotationStates = new WeakMap<object, {file: string, queue?: AnnotationSaveQueue, config?: any}>();
+const activeAnnotationQueues = new Set<AnnotationSaveQueue>();
+const annotationPaths = new Map<AnnotationSaveQueue, string>();
+const failedAnnotationDrafts: Array<{path: string, data: string}> = [];
+let annotationFailure: unknown;
+
+const reportAnnotationFailure = () => {
+    showMessage(window.scribli.languages.settingsSaveFailed, 0, "error");
+};
+
+export const annotationPath = (file: string) => {
+    const relativePath = file.replace(location.origin, "").substr(1);
+    const query = relativePath.indexOf("?");
+    return query < 0 ? relativePath + ".sya" :
+        relativePath.substring(0, query) + ".sya" + relativePath.substring(query);
+};
+
+export const flushAnnotationSaves = async (): Promise<void> => {
+    try {
+        await Promise.all(Array.from(activeAnnotationQueues, queue => queue.flush()));
+    } catch (error) {
+        annotationFailure = error;
+    }
+    if (annotationFailure) {
+        throw annotationFailure;
+    }
+};
+
+export const getAnnotationDrafts = (): Array<{path: string, data: string}> => [
+    ...failedAnnotationDrafts,
+    ...Array.from(annotationPaths, ([queue, path]) => ({path, data: queue.getDraft()})),
+];
+
+export const disposeAnnotationSaves = (pdf: any) => {
+    if (!pdf) {
+        return;
+    }
+    const state = annotationStates.get(pdf);
+    annotationStates.delete(pdf);
+    if (state?.queue) {
+        const queue = state.queue;
+        void queue.flush().catch(error => {
+            annotationFailure = error;
+            failedAnnotationDrafts.push({path: annotationPaths.get(queue), data: queue.getDraft()});
+        }).then(() => {
+            activeAnnotationQueues.delete(queue);
+            annotationPaths.delete(queue);
+        });
+    }
+};
 
 export const initAnno = (element: HTMLElement, pdf: any) => {
     getConfig(pdf);
     const pdfConfig = pdf.appConfig;
     const rectAnnoElement = pdfConfig.toolbar.rectAnno;
     rectAnnoElement.addEventListener("click", () => {
+        if (!getConfig(pdf)) {
+            reportAnnotationFailure();
+            return;
+        }
         if (rectAnnoElement.classList.contains("toggled")) {
             rectAnnoElement.classList.remove("toggled");
             pdfConfig.mainContainer.classList.remove("rect-to-annotation");
@@ -123,6 +179,10 @@ export const initAnno = (element: HTMLElement, pdf: any) => {
         let processed = false;
         let target = event.target as HTMLElement;
         if (typeof event.detail === "string") {
+            if (!getConfig(pdf)) {
+                reportAnnotationFailure();
+                return;
+            }
             window.scribli.storage[Constants.LOCAL_PDFTHEME].annoColor = event.detail === "0" ?
                 (window.scribli.storage[Constants.LOCAL_PDFTHEME].annoColor || "var(--b3-pdf-background1)")
                 : `var(--b3-pdf-background${event.detail})`;
@@ -149,6 +209,10 @@ export const initAnno = (element: HTMLElement, pdf: any) => {
                 setStorageVal(Constants.LOCAL_PDFTHEME, window.scribli.storage[Constants.LOCAL_PDFTHEME]);
                 if (rectElement) {
                     const config = getConfig(pdf);
+                    if (!config) {
+                        reportAnnotationFailure();
+                        return;
+                    }
                     const annoItem = config[rectElement.getAttribute("data-node-id")];
                     annoItem.color = color;
                     element.querySelectorAll(`.pdf__rect[data-node-id="${rectElement.getAttribute("data-node-id")}"]`).forEach(rectItem => {
@@ -161,11 +225,12 @@ export const initAnno = (element: HTMLElement, pdf: any) => {
                             }
                         });
                     });
-                    fetchPost("/api/asset/setFileAnnotation", {
-                        path: pdf.appConfig.file.replace(location.origin, "").substr(1) + ".sya",
-                        data: JSON.stringify(config),
-                    });
+                    saveConfig(pdf, config);
                 } else {
+                    if (!getConfig(pdf)) {
+                        reportAnnotationFailure();
+                        return;
+                    }
                     const coords = getHightlightCoordsByRange(pdf, color);
                     if (coords) {
                         coords.forEach((item, index) => {
@@ -190,17 +255,17 @@ export const initAnno = (element: HTMLElement, pdf: any) => {
                 processed = true;
                 break;
             } else if (type === "remove") {
-                const urlPath = pdf.appConfig.file.replace(location.origin, "").substr(1);
                 const config = getConfig(pdf);
+                if (!config) {
+                    reportAnnotationFailure();
+                    return;
+                }
                 const id = rectElement.getAttribute("data-node-id");
                 delete config[id];
                 element.querySelectorAll(`[data-node-id="${id}"]`).forEach(item => {
                     item.remove();
                 });
-                fetchPost("/api/asset/setFileAnnotation", {
-                    path: urlPath + ".sya",
-                    data: JSON.stringify(config),
-                });
+                saveConfig(pdf, config);
                 hideToolbar(element);
                 event.preventDefault();
                 event.stopPropagation();
@@ -223,6 +288,10 @@ export const initAnno = (element: HTMLElement, pdf: any) => {
                 break;
             } else if (type === "toggle") {
                 const config = getConfig(pdf);
+                if (!config) {
+                    reportAnnotationFailure();
+                    return;
+                }
                 const annoItem = config[rectElement.getAttribute("data-node-id")];
                 if (annoItem.type === "border") {
                     annoItem.type = "text";
@@ -238,10 +307,7 @@ export const initAnno = (element: HTMLElement, pdf: any) => {
                         }
                     });
                 });
-                fetchPost("/api/asset/setFileAnnotation", {
-                    path: pdf.appConfig.file.replace(location.origin, "").substr(1) + ".sya",
-                    data: JSON.stringify(config),
-                });
+                saveConfig(pdf, config);
                 event.preventDefault();
                 event.stopPropagation();
                 processed = true;
@@ -292,6 +358,10 @@ const getRelationHTML = (ids: string[]) => {
 
 const setRelation = (pdf: any) => {
     const config = getConfig(pdf);
+    if (!config) {
+        reportAnnotationFailure();
+        return;
+    }
     const configItem = config[rectElement.getAttribute("data-node-id")];
     if (!configItem.ids) {
         configItem.ids = [];
@@ -325,10 +395,7 @@ const setRelation = (pdf: any) => {
     };
 
     const updateRelation = (pdf: any, config: any) => {
-        fetchPost("/api/asset/setFileAnnotation", {
-            path: pdf.appConfig.file.replace(location.origin, "").substr(1) + ".sya",
-            data: JSON.stringify(config),
-        });
+        saveConfig(pdf, config);
     };
 
     const inputElement = dialog.element.querySelector(".b3-text-field") as HTMLInputElement;
@@ -505,13 +572,15 @@ const getHightlightCoordsByRange = (pdf: any, color: string) => {
     if (pages.length === 0) {
         return;
     }
-    setConfig(pdf, id, {
+    if (!setConfig(pdf, id, {
         pages,
         content,
         color,
         type: "text",
         mode: "text",
-    });
+    })) {
+        return;
+    }
     return results;
 };
 
@@ -585,13 +654,15 @@ const getHightlightCoordsByRect = (pdf: any, color: string, rectResizeElement: H
         }
     }
 
-    setConfig(pdf, id, {
+    if (!setConfig(pdf, id, {
         pages,
         content,
         color,
         type,
         mode: "rect",
-    });
+    })) {
+        return;
+    }
     return result;
 };
 
@@ -632,6 +703,9 @@ export const getHighlight = (element: HTMLElement) => {
     const pageIndex = parseInt(
         element.parentElement.getAttribute("data-page-number")) - 1;
     const config = getConfig(pdfInstance);
+    if (!config) {
+        return;
+    }
     Object.keys(config).find(key => {
         const item = config[key];
         const page = item.pages.find((page: { index: number }) => {
@@ -813,25 +887,66 @@ async function getRectImgData(pdfObj: any) {
 
 const setConfig = (pdf: any, id: string, data: IPdfAnno) => {
     const config = getConfig(pdf);
+    if (!config) {
+        reportAnnotationFailure();
+        return false;
+    }
     config[id] = data;
-    fetchPost("/api/asset/setFileAnnotation", {
-        path: pdf.appConfig.file.replace(location.origin, "").substr(1) + ".sya",
-        data: JSON.stringify(config),
-    });
+    saveConfig(pdf, config);
+    return true;
+};
+
+const saveConfig = (pdf: any, config: any) => {
+    const state = annotationStates.get(pdf);
+    if (!state?.queue || state.file !== pdf.appConfig.file) {
+        reportAnnotationFailure();
+        return;
+    }
+    void state.queue.save(serializeAnnotationConfig(config));
 };
 
 const getConfig = (pdf: any) => {
-    if (pdf.appConfig.config) {
-        return pdf.appConfig.config;
+    const file = pdf.appConfig.file as string;
+    let state = annotationStates.get(pdf);
+    if (state && state.file !== file) {
+        disposeAnnotationSaves(pdf);
+        state = undefined;
     }
-    const urlPath = pdf.appConfig.file.replace(location.origin, "").substr(1) + ".sya";
-    fetchPost("/api/asset/getFileAnnotation", {
-        path: urlPath,
-    }, (response) => {
-        let config = {};
-        if (response.code !== 1) {
-            config = JSON.parse(response.data.data);
+    if (state) {
+        return state.config;
+    }
+    state = {file};
+    annotationStates.set(pdf, state);
+    const currentState = state;
+    const viewerRef = new WeakRef<any>(pdf);
+    const urlPath = annotationPath(file);
+    void fetchSyncPost("/api/asset/getFileAnnotation", {path: urlPath}).then(response => {
+        const viewer = viewerRef.deref();
+        if (!viewer || annotationStates.get(viewer) !== currentState || viewer.appConfig.file !== file) {
+            return;
         }
-        pdf.appConfig.config = config;
+        if (response.code !== 0 && response.code !== 1) {
+            throw new Error(response.msg);
+        }
+        const baseline = response.code === 1 ? "{}" : response.data.data;
+        if (typeof baseline !== "string") {
+            throw new Error("Invalid annotation data");
+        }
+        const config = parseAnnotationConfig(baseline);
+        if (!config || Array.isArray(config) || typeof config !== "object") {
+            throw new Error("Invalid annotation data");
+        }
+        currentState.config = config;
+        viewer.appConfig.config = config;
+        currentState.queue = new AnnotationSaveQueue(baseline, (baseData, data) =>
+            fetchSyncPost("/api/asset/setFileAnnotation", {path: urlPath, baseData, data}), reportAnnotationFailure);
+        activeAnnotationQueues.add(currentState.queue);
+        annotationPaths.set(currentState.queue, urlPath);
+        viewer.appConfig.mainContainer.querySelectorAll(".textLayer").forEach((element: HTMLElement) => getHighlight(element));
+    }).catch(() => {
+        const viewer = viewerRef.deref();
+        if (viewer && annotationStates.get(viewer) === currentState) {
+            reportAnnotationFailure();
+        }
     });
 };

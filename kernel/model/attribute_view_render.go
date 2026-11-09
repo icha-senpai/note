@@ -685,7 +685,7 @@ func RenderRepoSnapshotAttributeView(indexID, avID string) (viewable av.Viewable
 		return
 	}
 
-	repo, err := newRepository()
+	repo, err := newLocalRepository()
 	if err != nil {
 		return
 	}

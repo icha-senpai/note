@@ -627,9 +627,10 @@ func getConf(c *gin.Context) {
 	}
 
 	ret.Data = map[string]any{
-		"conf":      maskedConf,
-		"start":     !util.IsUILoaded,
-		"isPublish": isPublish,
+		"conf":           maskedConf,
+		"start":          !util.IsUILoaded,
+		"isPublish":      isPublish,
+		"workspaceEpoch": util.WorkspaceEpoch(),
 	}
 }
 

@@ -92,7 +92,9 @@ func resetRiffCards(c *gin.Context) {
 		}
 	}
 
-	model.ResetFlashcards(typ, id, deckID, blockIDs)
+	if err := model.ResetFlashcards(typ, id, deckID, blockIDs); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+	}
 }
 
 func getNotebookRiffCards(c *gin.Context) {
@@ -324,7 +326,10 @@ func removeRiffCards(c *gin.Context) {
 		},
 	}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
 	model.FlushTxQueue()
 
 	if "" != deckID {
@@ -362,7 +367,10 @@ func addRiffCards(c *gin.Context) {
 		},
 	}
 
-	model.PerformTransactions(&transactions)
+	if err := model.PerformTransactions(&transactions); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
 	model.FlushTxQueue()
 
 	deck := model.Decks[deckID]

@@ -4,6 +4,8 @@ import type {App} from "../index";
 import {kernelError} from "../util/kernelFault";
 import {processMessage} from "../util/processMessage";
 import {reloadSync} from "../util/reloadSync";
+import {workspaceRestoreDisconnected, workspaceRestoreFrozen, workspaceRestoreMessage, workspaceRestoreOpen} from "../util/workspaceRestore";
+import {notifyWorkspaceEpochMismatch, workspaceEpoch} from "../util/workspaceEpoch";
 
 interface IConnectOptions {
     id: string,
@@ -31,28 +33,61 @@ export class Model {
         const websocketURL = `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`;
         const ws = new WebSocket(`${websocketURL}?app=${Constants.SCRIBLI_APPID}&id=${options.id}${options.type ? "&type=" + options.type : ""}`);
         ws.onopen = () => {
+            if (this.ws !== ws) {
+                return;
+            }
+            const recover = () => {
+                if (this.ws !== ws) {
+                    return;
+                }
+                const logElement = document.getElementById("errorLog");
+                if (logElement) {
+                    reloadSync(this.app, {upsertRootIDs: [], removeRootIDs: []});
+                    window.scribli.dialogs.find(item => {
+                        if (item.element.id === "errorLog") {
+                            item.destroy();
+                            return true;
+                        }
+                    });
+                }
+            };
+            if (options.type === "main") {
+                workspaceRestoreOpen(ws, recover);
+            } else {
+                recover();
+            }
             if (options.callback) {
                 options.callback.call(this);
             }
-            const logElement = document.getElementById("errorLog");
-            if (logElement) {
-                reloadSync(this.app, {upsertRootIDs: [], removeRootIDs: []});
-                window.scribli.dialogs.find(item => {
-                    if (item.element.id === "errorLog") {
-                        item.destroy();
-                        return true;
-                    }
-                });
-            }
         };
         ws.onmessage = (event) => {
+            if (this.ws !== ws) {
+                return;
+            }
+            const data = JSON.parse(event.data);
+            if (data.data?.workspaceEpochMismatch === true) {
+                notifyWorkspaceEpochMismatch();
+                return;
+            }
+            if (options.type === "main" && data.cmd === "workspaceRestore") {
+                workspaceRestoreMessage(data.data, ws);
+                return;
+            }
+            if (workspaceRestoreFrozen()) {
+                return;
+            }
             if (options.msgCallback &&
                 window.scribli.config) {
-                const data = processMessage(JSON.parse(event.data));
-                options.msgCallback.call(this, data);
+                options.msgCallback.call(this, processMessage(data));
             }
         };
         ws.onclose = (ev) => {
+            if (this.ws !== ws) {
+                return;
+            }
+            if (options.type === "main" && 0 > ev.reason.indexOf("close websocket")) {
+                workspaceRestoreDisconnected();
+            }
             if (0 <= ev.reason.indexOf("unauthenticated")) {
                 return;
             }
@@ -60,6 +95,9 @@ export class Model {
             if (0 > ev.reason.indexOf("close websocket")) {
                 console.warn("WebSocket is closed. Reconnect will be attempted in 3 second.", ev);
                 setTimeout(() => {
+                    if (this.ws !== ws) {
+                        return;
+                    }
                     this.connect({
                         id: options.id,
                         type: options.type,
@@ -69,7 +107,7 @@ export class Model {
             }
         };
         ws.onerror = (err: Event & { target: { url: string, readyState: number } }) => {
-            if (err.target.url.endsWith("&type=main") && err.target.readyState === 3) {
+            if (this.ws === ws && err.target.url.endsWith("&type=main") && err.target.readyState === 3) {
                 kernelError();
             }
         };
@@ -89,6 +127,7 @@ export class Model {
             cmd,
             reqId: this.reqId,
             param,
+            workspaceEpoch: workspaceEpoch(),
             // pushMode
         }));
     }

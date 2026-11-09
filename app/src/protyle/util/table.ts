@@ -10,6 +10,7 @@ import {hasNextSibling, hasPreviousSibling} from "../wysiwyg/getBlock";
 import * as dayjs from "dayjs";
 import {Dialog} from "../../dialog";
 import {isMobile} from "../../util/functions";
+import {escapeAttr, escapeHtml} from "../../util/escape";
 
 const scrollToView = (nodeElement: Element, rowElement: HTMLElement, protyle: IProtyle) => {
     if (nodeElement.getAttribute("custom-pinthead") === "true") {
@@ -32,6 +33,122 @@ export const getColIndex = (cellElement: HTMLElement) => {
         previousElement = previousElement.previousElementSibling;
     }
     return index;
+};
+
+export const updateTableResizeHandle = (block: HTMLElement, cell: HTMLTableCellElement, clientX: number): void => {
+    const table = block?.querySelector("table") as HTMLTableElement;
+    const resize = block?.querySelector(".table__resize") as HTMLElement;
+    const container = block?.firstElementChild as HTMLElement;
+    const colgroup = table?.querySelector("colgroup");
+    if (!block?.isConnected || !cell?.isConnected || !table || !resize?.parentElement || !container || !colgroup ||
+        window.scribli.config.readonly || table.getAttribute("contenteditable") !== "true" ||
+        cell.closest("table") !== table) {
+        return;
+    }
+    const rect = cell.getBoundingClientRect();
+    const right = rect.right - clientX > 0 && rect.right - clientX < 3;
+    const left = clientX - rect.left > 0 && clientX - rect.left < 3 && !!cell.previousElementSibling;
+    if (!right && !left) {
+        return;
+    }
+    const tableHeight = colgroup.clientHeight;
+    const caption = table.querySelector("caption");
+    const captionHeight = caption && caption.style.captionSide !== "bottom" ? caption.clientHeight : 0;
+    const offsetLeft = cell.offsetLeft;
+    const offsetWidth = right ? cell.offsetWidth : 0;
+    const scrollLeft = container.scrollLeft;
+    const parentLeft = block.style.textAlign === "center" || block.style.textAlign === "right" ? `${table.offsetLeft}px` : "";
+    const colIndex = String(getColIndex(cell) + (right ? cell.colSpan - 1 : -1));
+    const position = offsetLeft + offsetWidth - 3;
+    const style = `top:${captionHeight}px;height:${tableHeight}px;left: ${Math.round(position - scrollLeft)}px;display:block`;
+    if (resize.parentElement.style.left !== parentLeft) {
+        resize.parentElement.style.left = parentLeft;
+    }
+    if (resize.getAttribute("data-col-index") !== colIndex) {
+        resize.setAttribute("data-col-index", colIndex);
+    }
+    if (resize.getAttribute("data-left") !== String(position)) {
+        resize.setAttribute("data-left", String(position));
+    }
+    if (resize.getAttribute("style") !== style) {
+        resize.setAttribute("style", style);
+    }
+};
+
+const restoreTableRange = (protyle: IProtyle, range?: Range) => {
+    const root = protyle.wysiwyg?.element;
+    if (range && root?.isConnected && root.contains(range.startContainer) && root.contains(range.endContainer)) {
+        focusByRange(range);
+    }
+};
+
+export const setTableRowHeight = (protyle: IProtyle, nodeElement: Element, rowElement: HTMLTableRowElement,
+                                  height: number, range?: Range): boolean => {
+    const root = protyle.wysiwyg?.element;
+    if (!Number.isInteger(height) || height < 0 || height > 10000 || protyle.disabled ||
+        window.scribli.config.readonly || !root?.isConnected || !nodeElement?.isConnected || !rowElement?.isConnected ||
+        !root.contains(nodeElement) || !nodeElement.contains(rowElement)) {
+        return false;
+    }
+    const currentHeight = rowElement.style.height;
+    if (height === 0 ? !currentHeight : currentHeight === `${height}px`) {
+        return false;
+    }
+    const oldHTML = nodeElement.outerHTML;
+    if (height === 0) {
+        rowElement.style.removeProperty("height");
+        if (!rowElement.getAttribute("style")?.trim()) {
+            rowElement.removeAttribute("style");
+        }
+    } else {
+        rowElement.style.height = `${height}px`;
+    }
+    updateTransaction(protyle, nodeElement, oldHTML);
+    restoreTableRange(protyle, range);
+    return true;
+};
+
+export const openTableRowHeightDialog = (protyle: IProtyle, nodeElement: Element,
+                                         rowElement: HTMLTableRowElement, range?: Range) => {
+    window.scribli.menus.menu.remove();
+    const dialog = new Dialog({
+        title: window.scribli.languages.tableRowHeight,
+        width: isMobile() ? "92vw" : "520px",
+        destroyCallback: () => restoreTableRange(protyle, range),
+        content: `<div class="b3-dialog__content">
+    <label>
+        <div>${window.scribli.languages.tableRowHeight}</div>
+        <div class="fn__hr"></div>
+        <input class="b3-text-field fn__block" type="number" min="0" max="10000" step="1"
+            aria-label="${window.scribli.languages.tableRowHeight}" aria-describedby="tableRowHeightTip">
+    </label>
+    <div id="tableRowHeightTip" class="ft__secondary">${window.scribli.languages.tableRowHeightTip}</div>
+</div>
+<div class="b3-dialog__action">
+    <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
+    <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
+</div>`,
+    });
+    const input = dialog.element.querySelector("input") as HTMLInputElement;
+    const buttons = dialog.element.querySelectorAll("button");
+    const savedHeight = rowElement.style.height;
+    input.value = savedHeight.endsWith("px") ? String(Math.round(parseFloat(savedHeight))) : "";
+    dialog.bindInput(input, () => buttons[1].click());
+    input.select();
+    buttons[0].addEventListener("click", () => dialog.destroy());
+    buttons[1].addEventListener("click", () => {
+        if (!input.checkValidity()) {
+            input.reportValidity();
+            return;
+        }
+        const height = input.value === "" ? 0 : Number(input.value);
+        if (!Number.isInteger(height) || height < 0 || height > 10000) {
+            input.reportValidity();
+            return;
+        }
+        setTableRowHeight(protyle, nodeElement, rowElement, height, range);
+        dialog.destroy();
+    });
 };
 
 const goPreviousCell = (cellElement: HTMLElement, range: Range, isSelected = true) => {
@@ -58,27 +175,27 @@ const goPreviousCell = (cellElement: HTMLElement, range: Range, isSelected = tru
 };
 
 export const setTableAlign = (protyle: IProtyle, cellElements: HTMLElement[], nodeElement: Element, type: string, range: Range) => {
+    const tableElement = nodeElement.querySelector("table");
+    const firstCell = cellElements?.[0];
+    const row = firstCell?.parentElement as HTMLTableRowElement;
+    if (!tableElement || !firstCell || !row || row.tagName !== "TR" || row.closest("table") !== tableElement) {
+        return;
+    }
+    const selected = new Set(cellElements);
+    const currentColumns: number[] = [];
+    Array.from(row.cells).forEach((cell, index) => {
+        if (selected.has(cell)) {
+            currentColumns.push(index);
+        }
+    });
+    if (currentColumns.length === 0) {
+        return;
+    }
     range.insertNode(document.createElement("wbr"));
     const html = nodeElement.outerHTML;
-
-    const tableElement = nodeElement.querySelector("table");
-    const columnCnt = tableElement.rows[0].cells.length;
-    const rowCnt = tableElement.rows.length;
-    const currentColumns: number[] = [];
-
-    for (let i = 0; i < rowCnt; i++) {
-        for (let j = 0; j < columnCnt; j++) {
-            if (tableElement.rows[i].cells[j] === cellElements[currentColumns.length]) {
-                currentColumns.push(j);
-            }
-        }
-        if (currentColumns.length > 0) {
-            break;
-        }
-    }
-    for (let k = 0; k < rowCnt; k++) {
+    for (let k = 0; k < tableElement.rows.length; k++) {
         currentColumns.forEach(item => {
-            tableElement.rows[k].cells[item].setAttribute("align", type);
+            tableElement.rows[k].cells[item]?.setAttribute("align", type);
         });
     }
     updateTransaction(protyle, nodeElement, html);
@@ -887,42 +1004,34 @@ export interface ITableRangeCell {
 const buildTableGrid = (tableElement: HTMLElement): ITableGrid => {
     const cellInfos: ITableCellInfo[] = [];
     const sectionOfRow: string[] = [];
-    const grid: (HTMLTableCellElement | null)[][] = [];
-    const getCS = (cell: HTMLTableCellElement, attr: string) => {
-        const v = cell.getAttribute(attr);
-        if (!v) {
-            return 1;
-        }
-        const n = parseInt(v, 10);
-        return isNaN(n) || n < 1 ? 1 : n;
-    };
-    const ensureRow = (r: number) => {
-        while (grid.length <= r) {
-            grid.push([]);
-            sectionOfRow.push("");
-        }
-    };
-    const trElements = Array.from(tableElement.querySelectorAll("tr"));
+    const occupiedUntil: number[] = [];
+    const trElements = Array.from(tableElement.querySelectorAll("tr"))
+        .filter(tr => tr.closest("table") === tableElement) as HTMLTableRowElement[];
+    let groupEnd = 0;
     trElements.forEach((tr, rowIdx) => {
-        ensureRow(rowIdx);
+        if (rowIdx >= groupEnd) {
+            groupEnd = rowIdx + 1;
+            while (groupEnd < trElements.length && trElements[groupEnd].parentElement === tr.parentElement) {
+                groupEnd++;
+            }
+            occupiedUntil.length = 0;
+        }
         const section = (tr.parentElement && (tr.parentElement.tagName === "THEAD")) ? "thead" : "tbody";
         sectionOfRow[rowIdx] = section;
         let colIdx = 0;
-        tr.querySelectorAll("th, td").forEach((cell: HTMLTableCellElement) => {
+        Array.from(tr.cells).forEach(cell => {
             if (cell.classList.contains("fn__none")) {
                 return;
             }
-            const rowspan = getCS(cell, "rowspan");
-            const colspan = getCS(cell, "colspan");
-            while (grid[rowIdx][colIdx]) {
+            const remaining = groupEnd - rowIdx;
+            const rowspan = cell.rowSpan === 0 ? remaining : Math.min(cell.rowSpan, remaining);
+            const colspan = cell.colSpan;
+            while (occupiedUntil[colIdx] > rowIdx) {
                 colIdx++;
             }
             cellInfos.push({cell, row: rowIdx, col: colIdx, rowspan, colspan});
-            for (let dr = 0; dr < rowspan; dr++) {
-                ensureRow(rowIdx + dr);
-                for (let dc = 0; dc < colspan; dc++) {
-                    grid[rowIdx + dr][colIdx + dc] = cell;
-                }
+            for (let dc = 0; dc < colspan; dc++) {
+                occupiedUntil[colIdx + dc] = Math.max(occupiedUntil[colIdx + dc] || 0, rowIdx + rowspan);
             }
             colIdx += colspan;
         });
@@ -1021,27 +1130,14 @@ export const getTableRangeHTML = (tableElement: HTMLElement, startCell: HTMLElem
     }
     const maxOutRow = outCells.reduce((m, oc) => Math.max(m, oc.newRow + oc.newRowspan - 1), 0);
     const maxOutCol = outCells.reduce((m, oc) => Math.max(m, oc.newCol + oc.newColspan - 1), 0);
-    const coveredSlots: boolean[][] = [];
-    const outGrid: (OutCell | null)[][] = [];
-    for (let r = 0; r <= maxOutRow; r++) {
-        outGrid.push(new Array(maxOutCol + 1).fill(null));
-        coveredSlots.push(new Array(maxOutCol + 1).fill(false));
-    }
-    outCells.sort((a, b) => a.newRow - b.newRow || a.newCol - b.newCol);
+    const anchorsByRow = new Map<number, Map<number, OutCell>>();
     outCells.forEach(oc => {
-        outGrid[oc.newRow][oc.newCol] = oc;
-        for (let dr = 0; dr < oc.newRowspan; dr++) {
-            for (let dc = 0; dc < oc.newColspan; dc++) {
-                if (dr === 0 && dc === 0) {
-                    continue;
-                }
-                const rr = oc.newRow + dr;
-                const cc = oc.newCol + dc;
-                if (rr <= maxOutRow && cc <= maxOutCol) {
-                    coveredSlots[rr][cc] = true;
-                }
-            }
+        let anchors = anchorsByRow.get(oc.newRow);
+        if (!anchors) {
+            anchors = new Map<number, OutCell>();
+            anchorsByRow.set(oc.newRow, anchors);
         }
+        anchors.set(oc.newCol, oc);
     });
     const outSection = (outRow: number) => {
         const origRow = selRowStart + outRow;
@@ -1072,6 +1168,9 @@ export const getTableRangeHTML = (tableElement: HTMLElement, startCell: HTMLElem
     };
     let html = "<table>";
     let curSection = "";
+    const coveredUntil: number[] = [];
+    const sourceRows = Array.from(tableElement.querySelectorAll("tr"))
+        .filter(tr => tr.closest("table") === tableElement);
     for (let r = 0; r <= maxOutRow; r++) {
         const section = getOutputSection(r);
         if (section !== curSection) {
@@ -1081,12 +1180,16 @@ export const getTableRangeHTML = (tableElement: HTMLElement, startCell: HTMLElem
             html += `<${section}>`;
             curSection = section;
         }
-        html += "<tr>";
+        const style = sourceRows[selRowStart + r]?.getAttribute("style");
+        html += style ? `<tr style="${escapeAttr(escapeHtml(style))}">` : "<tr>";
         for (let c = 0; c <= maxOutCol; c++) {
-            const slot = outGrid[r][c];
+            const slot = anchorsByRow.get(r)?.get(c);
             if (slot) {
                 html += getCellHTML(slot.newCell, section);
-            } else if (coveredSlots[r][c]) {
+                for (let dc = 0; dc < slot.newColspan; dc++) {
+                    coveredUntil[c + dc] = Math.max(coveredUntil[c + dc] || 0, r + slot.newRowspan);
+                }
+            } else if (coveredUntil[c] > r) {
                 const tagName = section === "thead" ? "th" : "td";
                 html += `<${tagName} class="fn__none"></${tagName}>`;
             } else {

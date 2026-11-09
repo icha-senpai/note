@@ -498,7 +498,9 @@ func wsProxy(c *gin.Context) {
 		forwardResponseHeaders(upgradeHeaders, targetResp.Header)
 	}
 	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return true },
+		CheckOrigin: func(r *http.Request) bool {
+			return util.IsSessionOriginAllowed(r.Header.Get("Origin"), r.Host)
+		},
 	}
 	clientConn, upgradeErr := upgrader.Upgrade(c.Writer, c.Request, upgradeHeaders)
 	if upgradeErr != nil {
