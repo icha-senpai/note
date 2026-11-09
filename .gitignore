@@ -26,6 +26,10 @@ pprof
 tmp/
 .pnpm-store/
 
+# Local-only configuration and inventory data
+/inv.json
+/kernel/model/conf.json
+
 # Test binary, build with `go test -c`
 *.test
 
