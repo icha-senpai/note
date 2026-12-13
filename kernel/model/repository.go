@@ -1719,7 +1719,7 @@ func IsSyncingFile(rootID string) (ret bool) {
 	return
 }
 
-func syncRepoDownload() (err error) {
+func syncRepoDownload(preview *dejavu.SyncPreview) (err error) {
 	if 1 > len(Conf.Repo.Key) {
 		planSyncAfter(fixSyncInterval)
 
@@ -1759,7 +1759,7 @@ func syncRepoDownload() (err error) {
 	beforeSyncPetals := getPetals()
 
 	syncContext := map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar}
-	mergeResult, trafficStat, err := repo.SyncDownload(syncContext)
+	mergeResult, trafficStat, err := repo.SyncDownloadChecked(syncContext, preview)
 	elapsed := time.Since(start)
 	if err != nil {
 		planSyncAfter(fixSyncInterval)
@@ -1786,7 +1786,7 @@ func syncRepoDownload() (err error) {
 	return
 }
 
-func syncRepoUpload() (err error) {
+func syncRepoUpload(preview *dejavu.SyncPreview) (err error) {
 	if 1 > len(Conf.Repo.Key) {
 		planSyncAfter(fixSyncInterval)
 
@@ -1824,7 +1824,7 @@ func syncRepoUpload() (err error) {
 	}
 
 	syncContext := map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar}
-	trafficStat, err := repo.SyncUpload(syncContext)
+	trafficStat, err := repo.SyncUploadChecked(syncContext, preview)
 	elapsed := time.Since(start)
 	if err != nil {
 		planSyncAfter(fixSyncInterval)
@@ -2146,18 +2146,25 @@ func processSyncMergeResult(exit, byHand bool, mergeResult *dejavu.MergeResult, 
 				tree.Path = strings.TrimPrefix(file.Path, "/"+boxID)
 
 				previousPath := tree.Path
+				fromBoxDoc := IsBoxDocPath(boxID, previousPath)
 				resetTree(tree, "Conflicted", true)
-				if err := createTreeTx(tree); err != nil {
+				if fromBoxDoc {
+					removeBoxDocHiddenAttr(tree)
+				}
+				if err := PerformTxSync(&Transaction{DoOperations: []*Operation{{Action: "create", Data: tree}}}); err != nil {
 					logging.LogErrorf("create sync conflict tree failed: %s", err)
 					continue
 				}
+				needReloadFiletree = true
 				box := Conf.Box(boxID)
 				if nil != box {
-					box.addSort(previousPath, tree.ID)
+					if fromBoxDoc {
+						box.setSortByConf(path.Dir(tree.Path), tree.ID)
+					} else {
+						box.addSort(previousPath, tree.ID)
+					}
 				}
 			}
-
-			needReloadFiletree = true
 		}
 
 		historyDir := filepath.Join(util.HistoryDir, mergeResult.Time.Format("2006-01-02-150405")+"-sync")
@@ -2454,6 +2461,18 @@ func needFullReindex(upsertTrees int) bool {
 
 var promotedPurgeDataRepo bool
 
+// Hold the barrier through both the file write and its final timestamp.
+var syncFileBarrier sync.RWMutex
+
+func HoldPutFileForSync(absPath string) func() {
+	rel, err := filepath.Rel(util.DataDir, absPath)
+	if err != nil || !filepath.IsLocal(rel) {
+		return func() {}
+	}
+	syncFileBarrier.RLock()
+	return syncFileBarrier.RUnlock
+}
+
 func indexRepoBeforeCloudSync(repo *dejavu.Repo) (beforeIndex, afterIndex *entity.Index, err error) {
 	start := time.Now()
 
@@ -2466,8 +2485,12 @@ func indexRepoBeforeCloudSync(repo *dejavu.Repo) (beforeIndex, afterIndex *entit
 		checkChunks = false
 	}
 
-	afterIndex, err = repo.Index("[Sync] Cloud sync", checkChunks,
-		map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar})
+	func() {
+		syncFileBarrier.Lock()
+		defer syncFileBarrier.Unlock()
+		afterIndex, err = repo.Index("[Sync] Cloud sync", checkChunks,
+			map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar})
+	}()
 	if err != nil {
 		logging.LogErrorf("index data repo before cloud sync failed: %s", err)
 		return

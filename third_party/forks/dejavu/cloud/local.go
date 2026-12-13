@@ -86,20 +86,30 @@ func (local *Local) UploadBytes(filePath string, data []byte, overwrite bool) (l
 		return
 	}
 
-	if !overwrite { // not overwrite the file
-		_, err = os.Stat(key)
-		if err != nil {
-			if os.IsNotExist(err) { // file not exist
-				// do nothing and continue
-				err = nil
-			} else { // other error
-				logging.LogErrorf("upload object [%s] failed: %s", key, err)
-				return
+	if !overwrite {
+		file, openErr := os.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if errors.Is(openErr, os.ErrExist) {
+			info, statErr := os.Stat(key)
+			if statErr != nil {
+				return 0, statErr
 			}
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				return 0, openErr
+			}
+			return 0, nil
 		}
+		if openErr != nil {
+			return 0, openErr
+		}
+		n, writeErr := file.Write(data)
+		if writeErr = errors.Join(writeErr, file.Close()); writeErr != nil {
+			_ = os.Remove(key)
+			return 0, writeErr
+		}
+		return int64(n), nil
 	}
 
-	err = os.WriteFile(key, data, 0644)
+	err = gulu.File.WriteFileSafer(key, data, 0644)
 	if err != nil {
 		logging.LogErrorf("upload object [%s] failed: %s", key, err)
 		return

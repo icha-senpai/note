@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -99,7 +100,29 @@ func (webdav *WebDAV) UploadBytes(filePath string, data []byte, overwrite bool) 
 		return
 	}
 
-	err = webdav.Client.Write(key, data, 0644)
+	client := *webdav.Client
+	if !overwrite {
+		// Some DAV servers ignore conditional PUT. Check first under the sync lease.
+		info, statErr := client.Stat(key)
+		if statErr == nil {
+			if file, ok := info.(*gowebdav.File); !ok || file == nil || file.IsDir() || file.Size() == 0 {
+				return 0, ErrWebDAVInvalidResponse
+			}
+			return 0, nil
+		}
+		if !gowebdav.IsErrNotFound(statErr) {
+			return 0, webdav.parseErr(statErr)
+		}
+		client.SetInterceptor(func(method string, req *http.Request) {
+			if method == http.MethodPut {
+				req.Header.Set("If-None-Match", "*")
+			}
+		})
+	}
+	err = client.Write(key, data, 0644)
+	if !overwrite && gowebdav.IsErrCode(err, http.StatusPreconditionFailed) {
+		return 0, nil
+	}
 	err = webdav.parseErr(err)
 	if nil != err {
 		logging.LogErrorf("upload object [%s] failed: %s", key, err)

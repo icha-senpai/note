@@ -1184,6 +1184,10 @@ export const dragFillCellsValue = (protyle: IProtyle, nodeElement: HTMLElement, 
     });
     focusBlock(nodeElement);
     if (doOperations.length > 0) {
+        // Database edits need a host document operation to enter its undo history.
+        const id = nodeElement.dataset.nodeId;
+        doOperations.push({action: "doUpdateUpdated", id, data: dayjs().format("YYYYMMDDHHmmss")});
+        undoOperations.push({action: "doUpdateUpdated", id, data: nodeElement.getAttribute("updated")});
         transaction(protyle, doOperations, undoOperations);
     }
 };

@@ -18,6 +18,7 @@ package api
 
 import (
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/icha-senpai/note/third_party/forks/dejavu"
 	"github.com/icha-senpai/note/third_party/forks/dejavu/cloud"
 	"github.com/icha-senpai/note/third_party/forks/logging"
 
@@ -453,6 +455,17 @@ func getBootSync(c *gin.Context) {
 	}
 }
 
+func previewManualSync(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	preview, err := model.PreviewManualSync()
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	ret.Data = preview
+}
+
 func performSync(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
@@ -472,6 +485,16 @@ func performSync(c *gin.Context) {
 		}
 	}
 
+	var preview *dejavu.SyncPreview
+	if arg["localID"] != nil || arg["cloudID"] != nil {
+		local, localOK := arg["localID"].(string)
+		remote, remoteOK := arg["cloudID"].(string)
+		if !localOK || !remoteOK || local == "" || model.Conf.Sync.Mode != 3 {
+			ret.Code, ret.Msg = -1, dejavu.ErrSyncChanged.Error()
+			return
+		}
+		preview = &dejavu.SyncPreview{LocalID: local, CloudID: remote}
+	}
 	if 3 != model.Conf.Sync.Mode {
 		model.SyncData(true)
 		return
@@ -481,10 +504,11 @@ func performSync(c *gin.Context) {
 	if !util.ParseJsonArgs(arg, ret, util.BindJsonArg("upload", &upload, true, false)) {
 		return
 	}
-	if upload {
-		model.SyncDataUpload()
-	} else {
-		model.SyncDataDownload()
+	if err := model.PerformManualSync(upload, preview); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		if errors.Is(err, dejavu.ErrSyncChanged) {
+			ret.Code = 2
+		}
 	}
 }
 

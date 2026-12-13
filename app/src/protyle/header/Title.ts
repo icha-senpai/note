@@ -33,6 +33,7 @@ export class Title {
     public editElement: HTMLElement;
     private timeout: number;
     private pendingRename: () => Promise<void>;
+    private renameResult = Promise.resolve();
     private invalidRename = false;
     private pasteTimeout: number;
     private pendingPaste: () => void;
@@ -356,7 +357,10 @@ export class Title {
         }
         const task = this.pendingRename;
         this.pendingRename = undefined;
-        return task ? task() : Promise.resolve();
+        if (task) {
+            this.renameResult = task();
+        }
+        return this.renameResult;
     }
 
     public setTitle(title: string, empty = false) {

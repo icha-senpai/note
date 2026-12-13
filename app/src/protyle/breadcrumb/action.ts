@@ -8,6 +8,7 @@ import {resize} from "../util/resize";
 import {disabledProtyle, enableProtyle} from "../util/onGet";
 import {isWindow} from "../../util/functions";
 import {Wnd} from "../../layout/Wnd";
+import {showMessage} from "../../dialog/message";
 
 export const net2LocalAssets = (protyle: IProtyle, type: "Assets" | "Img") => {
     if (protyle.element.querySelector(".wysiwygLoading")) {
@@ -94,22 +95,40 @@ export const fullscreen = (element: Element, btnElement?: Element) => {
     });
 };
 
-export const updateReadonly = (target: Element, protyle: IProtyle) => {
-    if (!window.scribli.config.readonly && protyle.element.getAttribute("disabled-forever") !== "true") {
-        const isReadonly = target.querySelector("use").getAttribute("xlink:href") !== "#iconUnlock";
-        if (window.scribli.config.editor.readOnly) {
-            if (isReadonly) {
-                enableProtyle(protyle);
-            } else {
-                disabledProtyle(protyle);
-            }
-        } else {
-            fetchPost("/api/attr/setBlockAttrs", {
-                id: protyle.block.rootID,
-                attrs: {
-                    [Constants.CUSTOM_SY_READONLY]: isReadonly ? "false" : "true"
-                }
-            });
+const locking = new WeakSet<IProtyle>();
+
+export const updateReadonly = async (target: Element, protyle: IProtyle) => {
+    const icon = target?.querySelector("use");
+    const unavailable = () => window.scribli.config.readonly || protyle.element.getAttribute("disabled-forever") === "true";
+    if (!icon || unavailable() || locking.has(protyle)) {
+        return;
+    }
+    const lock = icon.getAttribute("xlink:href") === "#iconUnlock";
+    const id = protyle.block.rootID;
+    const temporary = window.scribli.config.editor.readOnly;
+    if (lock && protyle.title) {
+        locking.add(protyle);
+        const title = protyle.title.editElement?.textContent;
+        try {
+            await protyle.title.flushPendingRename();
+        } catch {
+            showMessage(window.scribli.languages.titleLockSaveFailed, 6000, "error");
+            return;
+        } finally {
+            locking.delete(protyle);
         }
+        if (unavailable() || !protyle.element.isConnected || protyle.disabled || protyle.block.rootID !== id ||
+            window.scribli.config.editor.readOnly !== temporary || title !== protyle.title?.editElement?.textContent) {
+            return;
+        }
+    }
+    if (temporary) {
+        if (lock) {
+            disabledProtyle(protyle);
+        } else {
+            enableProtyle(protyle);
+        }
+    } else {
+        fetchPost("/api/attr/setBlockAttrs", {id, attrs: {[Constants.CUSTOM_SY_READONLY]: String(lock)}});
     }
 };

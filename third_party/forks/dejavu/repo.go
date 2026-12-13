@@ -61,6 +61,8 @@ type Repo struct {
 	store       *Store
 	chunkPol    chunker.Pol
 	cloud       cloud.Cloud
+	leaseID     string
+	stopRefresh chan struct{}
 	fileStateMu sync.Mutex
 	fileState   *localFileState
 }

@@ -827,6 +827,14 @@ func putFile(c *gin.Context) {
 		return
 	}
 
+	if !isDir {
+		release := model.HoldPutFileForSync(fileAbsPath)
+		defer release()
+		if err = c.Request.Context().Err(); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
 	fileExists := filelock.IsExist(fileAbsPath)
 	if !fileExists {
 		if !util.IsValidUploadFileName(filepath.Base(fileAbsPath)) { // Improve kernel API `/api/file/putFile` parameter validation
@@ -876,6 +884,7 @@ func putFile(c *gin.Context) {
 				logging.LogErrorf("open file failed: %s", err)
 				break
 			}
+			defer f.Close()
 
 			var data []byte
 			data, err = io.ReadAll(f)

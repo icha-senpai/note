@@ -31,6 +31,40 @@ const load = (name: string, extra: Record<string, unknown> = {}, globals: Record
     return exports;
 };
 
+test("drag fill records the detached primary key and host document for undo", () => {
+    let forward: IOperation[];
+    let reverse: IOperation[];
+    const cell = load("cell", {
+        "../../util/hasClosest": {hasClosestByClassName: () => ({dataset: {id: "row"}})},
+        "../../util/selection": {focusBlock: () => {}},
+        "../../wysiwyg/transaction": {transaction: (_editor: unknown, apply: IOperation[], undo: IOperation[]) => {
+            forward = apply;
+            reverse = undo;
+        }},
+        dayjs: () => ({format: () => "new-time"}),
+    });
+    const target = {
+        dataset: {id: "target", colId: "key", detached: "true"},
+        parentElement: {classList: {contains: () => true}},
+        getAttribute: (name: string) => name === "data-dtype" ? "block" : "true",
+        setAttribute: () => {},
+        querySelector: () => ({textContent: "before", dataset: {}}),
+    };
+    const host = {
+        dataset: {nodeId: "host", avId: "database"},
+        querySelector: (): null => null,
+        querySelectorAll: () => [target],
+        getAttribute: () => "old-time",
+    };
+    cell.dragFillCellsValue({}, host, {source: [{type: "block", block: {content: "after", id: "source"}}]}, [], host);
+    assert.equal(forward[0].data.block.content, "after");
+    assert.equal(forward[0].data.block.id, undefined);
+    assert.equal(reverse[0].data.block.content, "before");
+    assert.equal(reverse[0].rowID, "row");
+    assert.equal(reverse[1].id, "host");
+    assert.equal(reverse[1].data, "old-time");
+});
+
 test("database attribute image URL cannot create attributes", () => {
     const html = load("blockAttr").genAVValueHTML({
         type: "mAsset",

@@ -71,6 +71,13 @@ func (s3 *S3) GetRepos() (repos []*Repo, size int64, err error) {
 }
 
 func (s3 *S3) UploadObject(filePath string, overwrite bool) (length int64, err error) {
+	if !overwrite {
+		data, readErr := os.ReadFile(filepath.Join(s3.Conf.RepoPath, filePath))
+		if readErr != nil {
+			return 0, readErr
+		}
+		return s3.UploadBytes(filePath, data, false)
+	}
 	svc := s3.getService()
 	ctx, cancelFn := context.WithTimeout(context.Background(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancelFn()
@@ -104,6 +111,27 @@ func (s3 *S3) UploadObject(filePath string, overwrite bool) (length int64, err e
 }
 
 func (s3 *S3) UploadBytes(filePath string, data []byte, overwrite bool) (length int64, err error) {
+	if !overwrite {
+		n, putErr := s3.UploadBytesIfUnchanged(filePath, data, "", false)
+		if !errors.Is(putErr, ErrCloudObjectChanged) && !errors.Is(putErr, ErrCloudConditionalWriteUnsupported) {
+			return n, putErr
+		}
+		// A 409 can also mean a concurrent delete. Verify the key before reusing it.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(s3.S3.Timeout)*time.Second)
+		defer cancel()
+		info, headErr := s3.getService().HeadObject(ctx, &as3.HeadObjectInput{
+			Bucket: aws.String(s3.Conf.S3.Bucket), Key: aws.String(path.Join("repo", filePath)),
+		})
+		if headErr == nil {
+			if aws.ToInt64(info.ContentLength) <= 0 {
+				return 0, ErrCloudCheckFailed
+			}
+			return 0, nil
+		}
+		if !s3.isErrNotFound(headErr) || !errors.Is(putErr, ErrCloudConditionalWriteUnsupported) {
+			return 0, headErr
+		}
+	}
 	length = int64(len(data))
 	svc := s3.getService()
 	ctx, cancelFn := context.WithTimeout(context.Background(), time.Duration(s3.S3.Timeout)*time.Second)
@@ -125,6 +153,11 @@ func (s3 *S3) UploadBytes(filePath string, data []byte, overwrite bool) (length 
 }
 
 func (s3 *S3) DownloadObject(filePath string) (data []byte, err error) {
+	data, _, err = s3.DownloadWithETag(filePath)
+	return
+}
+
+func (s3 *S3) DownloadWithETag(filePath string) (data []byte, etag string, err error) {
 	svc := s3.getService()
 	ctx, cancelFn := context.WithTimeout(context.Background(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancelFn()
@@ -142,6 +175,7 @@ func (s3 *S3) DownloadObject(filePath string) (data []byte, err error) {
 		return
 	}
 	defer resp.Body.Close()
+	etag = aws.ToString(resp.ETag)
 	data, err = io.ReadAll(resp.Body)
 	if nil != err {
 		return

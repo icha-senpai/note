@@ -6,7 +6,7 @@ This note records the intended split between Scribli's HTTP API and MCP tool sur
 
 ## HTTP API
 
-The HTTP API is the broad runtime surface used by the desktop frontend, plugins, local integrations, and authenticated automation. The registered route table in `kernel/api/router.go` currently contains 498 routes across `/api/*`, `/ws/*`, and `/es/*`.
+The HTTP API is the broad runtime surface used by the desktop frontend, plugins, local integrations, and authenticated automation. The registered route table in `kernel/api/router.go` covers `/api/*`, `/ws/*`, and `/es/*`.
 
 The largest route families are:
 
@@ -19,7 +19,7 @@ The largest route families are:
 | `/api/export` | 33 | Document, notebook, workspace, asset, preview, and package export flows |
 | `/api/ai` | 27 | AI calls, embedding, MCP OAuth, agent sessions, confirmations, questions, and skills |
 | `/api/notebook` | 23 | Notebook lifecycle, encryption, icons, status, and crypto backups |
-| `/api/sync` | 21 | User-configured sync, sync status, cloud file listing, and sync provider operations |
+| `/api/sync` | 22 | User-configured sync, manual preview, sync status, cloud file listing, and sync provider operations |
 | `/api/setting` | 20 | User configuration for editor, appearance, AI, publish, snippets, and virtual refs |
 | `/api/repo` | 19 | Repository keys, snapshots, tags, checkout, diff, retention, and file rollback/export |
 | `/api/storage` | 19 | Local UI/session storage, recent documents, outline storage, and criteria |
@@ -30,6 +30,8 @@ The largest route families are:
 | `/api/history` | 11 | Document, notebook, asset, database, and workspace history |
 
 `docs/API.md` remains a useful human-facing compatibility reference, but it is not a complete generated contract for the live router. Treat `kernel/api/router.go` as the source of truth for route existence until generated API reference work is added.
+
+In full manual mode, `POST /api/sync/previewManualSync` with `{}` indexes local data and reads metadata from the enabled, user-configured sync provider. It returns `data.local`, `data.remote`, and `data.modified` file counts plus `data.localID` and `data.cloudID`. Send both IDs unchanged (including an empty `cloudID` for a new remote) alongside `upload` in `POST /api/sync/performSync`. Code `2` means the snapshot changed; preview again before confirming. Older callers omitting both IDs retain the original unpreviewed behavior.
 
 ## MCP
 

@@ -890,7 +890,10 @@ func TestPhaseACloudSequenceRefsAreNotDeletedWhenMalformed(t *testing.T) {
 		},
 	}}
 	repo.cloud = fake
-	got, number, refs := repo.getSeqNumLatest()
+	got, number, refs, listErr := repo.getSeqNumLatest()
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
 	if got != id || number != 1 || len(refs) != 1 || len(fake.removed) != 0 {
 		t.Fatalf("sequence scan: id=%q number=%d refs=%v removed=%v", got, number, refs, fake.removed)
 	}

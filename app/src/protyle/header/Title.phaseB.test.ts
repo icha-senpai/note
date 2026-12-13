@@ -48,7 +48,49 @@ test("an invalid title vetoes preparation until corrected without poisoning pers
     valid = true;
     title.editElement.textContent = "corrected";
     title.rename(editor);
-    await title.flushPendingRename();
+    const saving = title.flushPendingRename();
+    assert.equal(title.flushPendingRename(), saving, "locking must await an already submitted rename");
+    await saving;
     await waitForPendingTransactions(editor, true);
     assert.equal(saved, "corrected");
+});
+
+test("locking waits for the title and cannot lock another document or a failed rename", async () => {
+    const exports: any = {};
+    const locked: string[] = [];
+    let errors = 0;
+    const js = transpileModule(readFileSync("src/protyle/breadcrumb/action.ts", "utf8"), {
+        compilerOptions: {module: ModuleKind.CommonJS, target: ScriptTarget.ES2020},
+    }).outputText;
+    runInNewContext(js, {
+        exports,
+        window: {scribli: {config: {editor: {readOnly: false}}, languages: {}}},
+        require: () => ({
+            Constants: {CUSTOM_SY_READONLY: "readonly"},
+            fetchPost: (_url: string, data: {id: string}) => locked.push(data.id),
+            showMessage: () => errors++,
+        }),
+    });
+    const target = {querySelector: () => ({getAttribute: () => "#iconUnlock"})};
+    let finish: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const editor = {
+        block: {rootID: "first"},
+        element: {isConnected: true, getAttribute: () => ""},
+        title: {flushPendingRename: () => pending},
+    };
+    const request = exports.updateReadonly(target, editor);
+    await exports.updateReadonly(target, editor);
+    assert.deepEqual(locked, []);
+    editor.block.rootID = "second";
+    finish();
+    await request;
+    assert.deepEqual(locked, []);
+    editor.title.flushPendingRename = () => Promise.reject(new Error("failed"));
+    await exports.updateReadonly(target, editor);
+    assert.equal(errors, 1);
+    assert.deepEqual(locked, []);
+    editor.title.flushPendingRename = () => Promise.resolve();
+    await exports.updateReadonly(target, editor);
+    assert.deepEqual(locked, ["second"]);
 });

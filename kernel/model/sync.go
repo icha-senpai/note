@@ -40,46 +40,39 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute/html"
 )
 
-func SyncDataDownload() {
-	defer logging.Recover()
+func PreviewManualSync() (*dejavu.SyncPreview, error) {
 	release, err := util.TryWorkspaceWrite()
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer release()
-
-	if util.OfflineMode {
-		return
-	}
-
-	if !checkSync(false, false, true) {
-		return
-	}
-
-	util.BroadcastByType("main", "syncing", 0, Conf.Language(81), nil)
-	if !isProviderOnline(true) {
-		util.BroadcastByType("main", "syncing", 2, Conf.Language(28), nil)
-		return
-	}
-
 	lockSync()
 	defer unlockSync()
-
-	now := util.CurrentTimeMillis()
-	Conf.Sync.Synced = now
-
-	err = syncRepoDownloadWithDNSRetry()
-	code := 1
+	if util.OfflineMode || Conf.Sync.Mode != 3 || Conf.Sync.Provider == conf.ProviderDisabled || !checkSync(false, false, true) {
+		return nil, errors.New(Conf.Language(124))
+	}
+	if len(Conf.Repo.Key) == 0 {
+		return nil, errors.New(Conf.Language(26))
+	}
+	repo, err := newRepository()
 	if err != nil {
-		code = 2
+		return nil, err
 	}
-	util.BroadcastByType("main", "syncing", code, Conf.Sync.Stat, nil)
-	if 1 == code {
-		consumeShorthands()
+	if _, _, err = indexRepoBeforeCloudSync(repo); err != nil {
+		return nil, err
 	}
+	return repo.PreviewSync(map[string]any{})
+}
+
+func SyncDataDownload() {
+	_ = PerformManualSync(false, nil)
 }
 
 func SyncDataUpload() {
+	_ = PerformManualSync(true, nil)
+}
+
+func PerformManualSync(upload bool, preview *dejavu.SyncPreview) (err error) {
 	defer logging.Recover()
 	release, err := util.TryWorkspaceWrite()
 	if err != nil {
@@ -87,18 +80,14 @@ func SyncDataUpload() {
 	}
 	defer release()
 
-	if util.OfflineMode {
-		return
-	}
-
-	if !checkSync(false, false, true) {
-		return
+	if util.OfflineMode || !checkSync(false, false, true) {
+		return errors.New(Conf.Language(124))
 	}
 
 	util.BroadcastByType("main", "syncing", 0, Conf.Language(81), nil)
 	if !isProviderOnline(true) {
 		util.BroadcastByType("main", "syncing", 2, Conf.Language(28), nil)
-		return
+		return errors.New(Conf.Language(28))
 	}
 
 	lockSync()
@@ -107,12 +96,22 @@ func SyncDataUpload() {
 	now := util.CurrentTimeMillis()
 	Conf.Sync.Synced = now
 
-	err = syncRepoUploadWithDNSRetry()
+	run := syncRepoDownload
+	if upload {
+		run = syncRepoUpload
+	}
+	err = run(preview)
+	if err != nil && flushAndRetryOnDNSError(err) {
+		err = run(preview)
+	}
 	code := 1
 	if err != nil {
 		code = 2
 	}
 	util.BroadcastByType("main", "syncing", code, Conf.Sync.Stat, nil)
+	if !upload && err == nil {
+		consumeShorthands()
+	}
 	return
 }
 
@@ -727,22 +726,6 @@ func syncRepoWithDNSRetry(exit, byHand bool) (dataChanged bool, err error) {
 	dataChanged, err = syncRepo(exit, byHand)
 	if nil != err && flushAndRetryOnDNSError(err) {
 		dataChanged, err = syncRepo(exit, byHand)
-	}
-	return
-}
-
-func syncRepoDownloadWithDNSRetry() (err error) {
-	err = syncRepoDownload()
-	if nil != err && flushAndRetryOnDNSError(err) {
-		err = syncRepoDownload()
-	}
-	return
-}
-
-func syncRepoUploadWithDNSRetry() (err error) {
-	err = syncRepoUpload()
-	if nil != err && flushAndRetryOnDNSError(err) {
-		err = syncRepoUpload()
 	}
 	return
 }

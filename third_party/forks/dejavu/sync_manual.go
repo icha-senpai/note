@@ -17,7 +17,6 @@
 package dejavu
 
 import (
-	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -28,7 +27,42 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/logging"
 )
 
-func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *MergeResult, trafficStat *TrafficStat, err error) {
+type SyncPreview struct {
+	LocalID  string `json:"localID"`
+	CloudID  string `json:"cloudID"`
+	Local    int    `json:"local"`
+	Remote   int    `json:"remote"`
+	Modified int    `json:"modified"`
+}
+
+func (repo *Repo) PreviewSync(context map[string]interface{}) (*SyncPreview, error) {
+	lock.Lock()
+	defer lock.Unlock()
+	local, err := repo.Latest()
+	if err != nil {
+		return nil, err
+	}
+	_, remote, err := repo.downloadCloudLatest(context)
+	if err != nil {
+		return nil, err
+	}
+	if remote.ID != "" {
+		if _, err = repo.getSyncCloudFiles(remote, context); err != nil {
+			return nil, err
+		}
+	}
+	diff, err := repo.diffIndex(local, remote)
+	if err != nil {
+		return nil, err
+	}
+	return &SyncPreview{LocalID: local.ID, CloudID: remote.ID, Local: len(diff.AddsLeft), Remote: len(diff.RemovesRight), Modified: len(diff.UpdatesLeft)}, nil
+}
+
+func (repo *Repo) SyncDownload(context map[string]interface{}) (*MergeResult, *TrafficStat, error) {
+	return repo.SyncDownloadChecked(context, nil)
+}
+
+func (repo *Repo) SyncDownloadChecked(context map[string]interface{}, preview *SyncPreview) (mergeResult *MergeResult, trafficStat *TrafficStat, err error) {
 	lock.Lock()
 	defer lock.Unlock()
 
@@ -47,12 +81,12 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 
-	length, cloudLatest, err := repo.downloadCloudLatest(context)
-	if nil != err {
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogErrorf("download cloud latest failed: %s", err)
-			return
-		}
+	length, cloudLatest, base, err := repo.readSyncLatest(context)
+	if err != nil {
+		return
+	}
+	if preview != nil && (preview.LocalID != latest.ID || preview.CloudID != cloudLatest.ID) {
+		return nil, nil, ErrSyncChanged
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
@@ -92,6 +126,9 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	length, err = repo.downloadCloudChunksPut(fetchChunkIDs, context)
+	if err != nil {
+		return
+	}
 	trafficStat.DownloadBytes += length
 	trafficStat.DownloadChunkCount += len(fetchChunkIDs)
 	trafficStat.APIGet += trafficStat.DownloadChunkCount
@@ -151,13 +188,16 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		}
 	}
 
+	if err = repo.checkSyncBase(base); err != nil {
+		return
+	}
 	err = repo.restoreFiles(mergeResult, context)
 	if nil != err {
 		logging.LogErrorf("restore files failed: %s", err)
 		return
 	}
 
-	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, cloudChunkIDs, trafficStat, context)
+	err = repo.mergeSync(base, mergeResult, localChanged, false, latest, cloudLatest, cloudChunkIDs, trafficStat, context)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
 		return
@@ -172,7 +212,11 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	return
 }
 
-func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *TrafficStat, err error) {
+func (repo *Repo) SyncUpload(context map[string]interface{}) (*TrafficStat, error) {
+	return repo.SyncUploadChecked(context, nil)
+}
+
+func (repo *Repo) SyncUploadChecked(context map[string]interface{}, preview *SyncPreview) (trafficStat *TrafficStat, err error) {
 	lock.Lock()
 	defer lock.Unlock()
 
@@ -190,12 +234,12 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		return
 	}
 
-	length, cloudLatest, err := repo.downloadCloudLatest(context)
-	if nil != err {
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogErrorf("download cloud latest failed: %s", err)
-			return
-		}
+	length, cloudLatest, base, err := repo.readSyncLatest(context)
+	if err != nil {
+		return
+	}
+	if preview != nil && (preview.LocalID != latest.ID || preview.CloudID != cloudLatest.ID) {
+		return nil, ErrSyncChanged
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
@@ -250,7 +294,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	trafficStat.UploadBytes += length
 	trafficStat.APIPut += trafficStat.UploadChunkCount
 
-	err = repo.updateCloudIndexes(latest, trafficStat, context)
+	err = repo.updateCloudIndexes(base, latest, trafficStat, context)
 	if nil != err {
 		logging.LogErrorf("update cloud indexes failed: %s", err)
 		return

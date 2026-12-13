@@ -153,9 +153,18 @@ const syncNow = () => {
         fetchPost("/api/sync/performSync", {});
         return;
     }
+    fetchPost("/api/sync/previewManualSync", {}, (response) => {
+        if (response.code === 0 && response.data?.localID) {
+            chooseSyncDirection(response.data);
+        }
+    });
+};
+
+const chooseSyncDirection = (preview: {localID: string, cloudID: string, local: number, remote: number, modified: number}) => {
     const manualDialog = new Dialog({
         title: window.scribli.languages.chooseSyncDirection,
         content: `<div class="b3-dialog__content">
+    <div class="b3-label" data-type="preview"></div>
     <label class="fn__flex b3-label">
         <input type="radio" name="upload" value="true">
         <span class="fn__space"></span>
@@ -180,6 +189,8 @@ const syncNow = () => {
         width: isMobile() ? "92vw" : "520px",
     });
     manualDialog.element.setAttribute("data-key", Constants.DIALOG_SYNCCHOOSEDIRECTION);
+    manualDialog.element.querySelector('[data-type="preview"]').textContent = window.scribli.languages.syncManualPreview
+        .replace("${local}", String(preview.local)).replace("${remote}", String(preview.remote)).replace("${modified}", String(preview.modified));
     const btnsElement = manualDialog.element.querySelectorAll(".b3-button");
     btnsElement[0].addEventListener("click", () => {
         manualDialog.destroy();
@@ -190,7 +201,11 @@ const syncNow = () => {
             showMessage(window.scribli.languages.plsChoose);
             return;
         }
-        fetchPost("/api/sync/performSync", {upload: uploadElement.value === "true"});
+        fetchPost("/api/sync/performSync", {upload: uploadElement.value === "true", localID: preview.localID, cloudID: preview.cloudID}, (response) => {
+            if (response.code === 2) {
+                showMessage(window.scribli.languages.syncPreviewChanged);
+            }
+        });
         manualDialog.destroy();
     });
 };

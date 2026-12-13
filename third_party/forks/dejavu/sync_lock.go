@@ -17,6 +17,7 @@
 package dejavu
 
 import (
+	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
@@ -39,9 +40,12 @@ const (
 )
 
 func (repo *Repo) unlockCloud(context map[string]interface{}) {
-	endRefreshLock <- true
+	repo.stopRefresh <- struct{}{}
 	var err error
 	for i := 0; i < 3; i++ {
+		if repo.checkCloudLease() != nil {
+			return
+		}
 		eventbus.Publish(eventbus.EvtCloudUnlock, context)
 		err = repo.cloud.RemoveObject(lockSyncKey)
 		if nil == err {
@@ -57,9 +61,22 @@ func (repo *Repo) unlockCloud(context map[string]interface{}) {
 	return
 }
 
-var endRefreshLock = make(chan bool)
+func (repo *Repo) checkCloudLease() error {
+	data, err := repo.cloud.DownloadObject(lockSyncKey)
+	if err != nil {
+		return err
+	}
+	var lease struct {
+		LeaseID string `json:"leaseID"`
+	}
+	if err = gulu.JSON.UnmarshalJSON(data, &lease); err != nil || lease.LeaseID == "" || lease.LeaseID != repo.leaseID {
+		return ErrCloudLocked
+	}
+	return nil
+}
 
 func (repo *Repo) tryLockCloud(currentDeviceID string, context map[string]interface{}) (err error) {
+	repo.leaseID = rand.Text()
 	for i := 0; i < 3; i++ {
 		err = repo.lockCloud(currentDeviceID, context)
 		if nil != err {
@@ -71,14 +88,18 @@ func (repo *Repo) tryLockCloud(currentDeviceID string, context map[string]interf
 			return
 		}
 
+		repo.stopRefresh = make(chan struct{})
 		go func() {
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
-				case <-endRefreshLock:
+				case <-repo.stopRefresh:
 					return
 				case <-ticker.C:
+					if repo.checkCloudLease() != nil {
+						continue
+					}
 					if refershErr := repo.lockCloud0(currentDeviceID); nil != refershErr {
 						logging.LogErrorf("refresh cloud repo lock failed: %s", refershErr)
 					}
@@ -119,8 +140,12 @@ func (repo *Repo) lockCloud(currentDeviceID string, context map[string]interface
 		return
 	}
 
-	deviceID := content["deviceID"].(string)
-	t := int64(content["time"].(float64))
+	deviceID, validDevice := content["deviceID"].(string)
+	stamp, validTime := content["time"].(float64)
+	if !validDevice || !validTime {
+		return ErrLockCloudFailed
+	}
+	t := int64(stamp)
 	now := time.Now()
 	lockTime := time.UnixMilli(t)
 	if now.After(lockTime.Add(65*time.Second)) || deviceID == currentDeviceID {
@@ -143,6 +168,7 @@ func (repo *Repo) lockCloud0(currentDeviceID string) (err error) {
 
 	lockSyncPath := filepath.Join(repo.Path, lockSyncKey)
 	content := map[string]interface{}{
+		"leaseID":  repo.leaseID,
 		"deviceID": currentDeviceID,
 		"time":     time.Now().UnixMilli(),
 	}

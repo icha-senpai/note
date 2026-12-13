@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +41,6 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 	"github.com/icha-senpai/note/third_party/forks/lute/parse"
-	"github.com/panjf2000/ants/v2"
 	ignore "github.com/sabhiram/go-gitignore"
 )
 
@@ -137,12 +137,9 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 		return
 	}
 
-	length, cloudLatest, err := repo.downloadCloudLatest(context)
-	if nil != err {
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogErrorf("download cloud latest failed: %s", err)
-			return
-		}
+	length, cloudLatest, base, err := repo.readSyncLatest(context)
+	if err != nil {
+		return
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
@@ -173,11 +170,11 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 	trafficStat.DownloadFileCount += len(fetchFileIDs)
 	trafficStat.APIGet += trafficStat.DownloadFileCount
 
-	err = repo.sync0(context, fetchedFiles, cloudLatest, latest, mergeResult, trafficStat)
+	err = repo.sync0(context, base, fetchedFiles, cloudLatest, latest, mergeResult, trafficStat)
 	return
 }
 
-func (repo *Repo) sync0(context map[string]interface{},
+func (repo *Repo) sync0(context map[string]interface{}, base syncBase,
 	fetchedFiles []*entity.File, cloudLatest *entity.Index, latest *entity.Index, mergeResult *MergeResult, trafficStat *TrafficStat) (err error) {
 	cloudLatestFiles, err := repo.getFiles(cloudLatest.Files)
 	if nil != err {
@@ -189,21 +186,21 @@ func (repo *Repo) sync0(context map[string]interface{},
 
 	waitGroup := sync.WaitGroup{}
 	waitGroup.Add(1)
-	var errs []error
+	var errs [2]error
 	go func() {
 		defer waitGroup.Done()
 
 		fetchChunkIDs, downloadErr := repo.localNotFoundChunks(cloudChunkIDs)
 		if nil != downloadErr {
 			logging.LogErrorf("get local not found chunks failed: %s", downloadErr)
-			errs = append(errs, downloadErr)
+			errs[0] = downloadErr
 			return
 		}
 
 		length, downloadErr := repo.downloadCloudChunksPut(fetchChunkIDs, context)
 		if nil != downloadErr {
 			logging.LogErrorf("download cloud chunks put failed: %s", downloadErr)
-			errs = append(errs, downloadErr)
+			errs[0] = downloadErr
 			return
 		}
 		trafficStat.DownloadBytes += length
@@ -218,13 +215,12 @@ func (repo *Repo) sync0(context map[string]interface{},
 		uploadErr := repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat)
 		if nil != uploadErr {
 			logging.LogErrorf("upload cloud failed: %s", uploadErr)
-			errs = append(errs, uploadErr)
+			errs[1] = uploadErr
 			return
 		}
 	}()
 	waitGroup.Wait()
-	if 0 < len(errs) {
-		err = errs[0]
+	if err = errors.Join(errs[:]...); err != nil {
 		return
 	}
 
@@ -370,13 +366,17 @@ func (repo *Repo) sync0(context map[string]interface{},
 		}
 	}
 
+	err = repo.checkSyncBase(base)
+	if err != nil {
+		return
+	}
 	err = repo.restoreFiles(mergeResult, context)
 	if nil != err {
 		logging.LogErrorf("restore files failed: %s", err)
 		return
 	}
 
-	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context)
+	err = repo.mergeSync(base, mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
 		return
@@ -521,7 +521,7 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, context map[string]inte
 	return
 }
 
-func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}) (err error) {
+func (repo *Repo) mergeSync(base syncBase, mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}) (err error) {
 	if mergeResult.DataChanged() {
 		if localChanged {
 			logging.LogInfof("creating merge index [%s]", latest.ID)
@@ -570,7 +570,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 
 	if (localChanged && needSyncCloud) || "" == cloudLatest.ID {
-		err = repo.updateCloudIndexes(latest, trafficStat, context)
+		err = repo.updateCloudIndexes(base, latest, trafficStat, context)
 		if nil != err {
 			logging.LogErrorf("update cloud indexes failed: %s", err)
 			return
@@ -594,7 +594,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	return
 }
 
-func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficStat, context map[string]interface{}) (err error) {
+func (repo *Repo) updateCloudIndexes(base syncBase, latest *entity.Index, trafficStat *TrafficStat, context map[string]interface{}) (err error) {
 	files, getErr := repo.getFiles(latest.Files)
 	if nil != getErr {
 		logging.LogErrorf("get files failed: %s", getErr)
@@ -613,121 +613,42 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 		return
 	}
 
-	var errs []error
-	errLock := sync.Mutex{}
-	waitGroup := &sync.WaitGroup{}
-
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		length, uploadErr := repo.uploadIndex(latest, context)
-		if nil != uploadErr {
-			logging.LogErrorf("upload latest index failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
-		trafficStat.m.Lock()
-		trafficStat.UploadFileCount++
-		trafficStat.UploadBytes += length
-		trafficStat.APIPut++
-		trafficStat.m.Unlock()
-
-		length, uploadErr = repo.updateCloudRef("refs/latest", context)
-		if nil != uploadErr {
-			logging.LogErrorf("update cloud [refs/latest] failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
-		trafficStat.m.Lock()
-		trafficStat.UploadFileCount++
-		trafficStat.UploadBytes += length
-		trafficStat.APIPut++
-		trafficStat.m.Unlock()
-	}()
-
-	isS3 := repo.isCloudS3()
-	if isS3 {
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
-
-			_, maxSeqNum, seqNumLatests := repo.getSeqNumLatest()
-			seqNum := maxSeqNum + 1
-			_, uploadErr := repo.cloud.UploadBytes("refs/latest-"+strconv.Itoa(seqNum)+"-"+latest.ID, []byte(latest.ID), true)
-			if nil != uploadErr {
-				logging.LogErrorf("update cloud [refs/latest-%d] failed: %s", seqNum, uploadErr)
-				errLock.Lock()
-				errs = append(errs, uploadErr)
-				errLock.Unlock()
-				return
-			}
-
-			go func() {
-				for _, seqNumLatest := range seqNumLatests {
-					deleteErr := repo.cloud.RemoveObject(seqNumLatest)
-					if nil != deleteErr {
-						logging.LogWarnf("delete cloud [%s] failed: %s", seqNumLatest, deleteErr)
-						continue
-					}
-				}
-			}()
-		}()
+	if err = repo.checkSyncBase(base); err != nil {
+		return
 	}
-
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		downloadBytes, uploadBytes, uploadErr := repo.updateCloudIndexesV2(latest, context)
-		if nil != uploadErr {
-			logging.LogErrorf("update cloud indexes failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
-
-		trafficStat.m.Lock()
-		trafficStat.DownloadFileCount++
-		trafficStat.DownloadBytes += downloadBytes
-		trafficStat.UploadFileCount++
-		trafficStat.UploadBytes += uploadBytes
-		trafficStat.APIGet++
-		trafficStat.APIPut++
-		trafficStat.m.Unlock()
-	}()
-
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		uploadErr := repo.updateCloudCheckIndex(checkIndex, context)
-		if nil != uploadErr {
-			logging.LogErrorf("update cloud check index failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
-	}()
-
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		repo.uploadCloudMissingObjects(trafficStat, context)
-	}()
-
-	waitGroup.Wait()
-
-	if 0 < len(errs) {
-		err = errs[0]
+	length, err := repo.uploadIndex(latest, context)
+	if err != nil {
+		return
 	}
+	trafficStat.UploadFileCount++
+	trafficStat.UploadBytes += length
+	trafficStat.APIPut++
+	if err = repo.updateCloudCheckIndex(checkIndex, context); err != nil {
+		return
+	}
+	repo.uploadCloudMissingObjects(trafficStat, context)
+	if err = repo.checkSyncBase(base); err != nil {
+		return
+	}
+	downloaded, uploaded, err := repo.updateCloudIndexesV2(latest, context)
+	if err != nil {
+		return
+	}
+	trafficStat.DownloadFileCount++
+	trafficStat.DownloadBytes += downloaded
+	trafficStat.UploadFileCount++
+	trafficStat.UploadBytes += uploaded
+	trafficStat.APIGet++
+	trafficStat.APIPut++
+	// Publish only after the index and its dependencies are available.
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, "refs/latest")
+	length, err = repo.publishLatest(base, latest.ID)
+	if err != nil {
+		return
+	}
+	trafficStat.UploadFileCount++
+	trafficStat.UploadBytes += length
+	trafficStat.APIPut++
 	return
 }
 
@@ -814,127 +735,72 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, context map[strin
 	return
 }
 
-func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]interface{}) (downloadBytes int64, err error) {
-	if 1 > len(chunkIDs) {
-		return
+// Wait for all in-flight transfers before releasing the lease, even on failure.
+func (repo *Repo) transferObjects(total int, transfer func(int) (int64, error)) (int64, error) {
+	if total == 0 {
+		return 0, nil
 	}
-
-	waitGroup := &sync.WaitGroup{}
-	var downloadErr error
-	poolSize := repo.cloud.GetConcurrentReqs()
-	if poolSize > len(chunkIDs) {
-		poolSize = len(chunkIDs)
+	var next, transferred atomic.Int64
+	var workers sync.WaitGroup
+	var failed atomic.Bool
+	var firstErr error
+	for range min(total, max(1, repo.cloud.GetConcurrentReqs())) {
+		workers.Go(func() {
+			for !failed.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= total {
+					return
+				}
+				n, err := transfer(i)
+				if err != nil {
+					if failed.CompareAndSwap(false, true) {
+						firstErr = err
+					}
+					return
+				}
+				transferred.Add(n)
+			}
+		})
 	}
-	count := atomic.Int32{}
-	dBytes := atomic.Int64{}
-	total := len(chunkIDs)
-	p, err := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
-		defer waitGroup.Done()
-		if nil != downloadErr {
-			return
-		}
-
-		chunkID := arg.(string)
-		count.Add(1)
-		length, chunk, dccErr := repo.downloadCloudChunk(chunkID, int(count.Load()), total, context)
-		if nil != dccErr {
-			downloadErr = dccErr
-			return
-		}
-		if pcErr := repo.store.PutChunk(chunk); nil != pcErr {
-			downloadErr = pcErr
-			return
-		}
-		dBytes.Add(length)
-	})
-	if nil != err {
-		return
-	}
-
-	eventbus.Publish(eventbus.EvtCloudBeforeDownloadChunks, context, total)
-	for _, chunkID := range chunkIDs {
-		waitGroup.Add(1)
-		if err = p.Invoke(chunkID); nil != err {
-			logging.LogErrorf("invoke failed: %s", err)
-			return
-		}
-		if nil != downloadErr {
-			err = downloadErr
-			return
-		}
-	}
-	waitGroup.Wait()
-	p.Release()
-	downloadBytes = dBytes.Load()
-	if nil != downloadErr {
-		err = downloadErr
-		return
-	}
-	return
+	workers.Wait()
+	return transferred.Load(), firstErr
 }
 
-func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]interface{}) (downloadBytes int64, ret []*entity.File, err error) {
-	if 1 > len(fileIDs) {
-		return
+func (repo *Repo) downloadCloudChunksPut(ids []string, context map[string]interface{}) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
 	}
-
-	lock := &sync.Mutex{}
-	waitGroup := &sync.WaitGroup{}
-	var downloadErr error
-	poolSize := repo.cloud.GetConcurrentReqs()
-	if poolSize > len(fileIDs) {
-		poolSize = len(fileIDs)
-	}
-	count := atomic.Int32{}
-	dBytes := atomic.Int64{}
-	total := len(fileIDs)
-	p, err := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
-		defer waitGroup.Done()
-		if nil != downloadErr {
-			return
+	eventbus.Publish(eventbus.EvtCloudBeforeDownloadChunks, context, len(ids))
+	return repo.transferObjects(len(ids), func(i int) (int64, error) {
+		if !validObjectID(ids[i]) {
+			return 0, errors.New("invalid cloud chunk ID")
 		}
-
-		fileID := arg.(string)
-		count.Add(1)
-		length, file, dcfErr := repo.downloadCloudFile(fileID, int(count.Load()), total, context)
-		if nil != dcfErr {
-			downloadErr = dcfErr
-			return
+		n, chunk, err := repo.downloadCloudChunk(ids[i], i+1, len(ids), context)
+		if err != nil {
+			return 0, err
 		}
-		if pfErr := repo.store.PutFile(file); nil != pfErr {
-			downloadErr = pfErr
-			return
-		}
-		dBytes.Add(length)
-
-		lock.Lock()
-		ret = append(ret, file)
-		lock.Unlock()
+		return n, repo.store.PutChunk(chunk)
 	})
-	if nil != err {
-		return
-	}
+}
 
-	eventbus.Publish(eventbus.EvtCloudBeforeDownloadFiles, context, total)
-	for _, fileID := range fileIDs {
-		waitGroup.Add(1)
-		if err = p.Invoke(fileID); nil != err {
-			logging.LogErrorf("invoke failed: %s", err)
-			return
-		}
-		if nil != downloadErr {
-			err = downloadErr
-			return
-		}
+func (repo *Repo) downloadCloudFilesPut(ids []string, context map[string]interface{}) (int64, []*entity.File, error) {
+	if len(ids) == 0 {
+		return 0, nil, nil
 	}
-	waitGroup.Wait()
-	p.Release()
-	downloadBytes = dBytes.Load()
-	if nil != downloadErr {
-		err = downloadErr
-		return
+	eventbus.Publish(eventbus.EvtCloudBeforeDownloadFiles, context, len(ids))
+	files := make([]*entity.File, len(ids))
+	transferred, err := repo.transferObjects(len(ids), func(i int) (int64, error) {
+		n, file, err := repo.downloadCloudFile(ids[i], i+1, len(ids), context)
+		if err != nil {
+			return 0, err
+		}
+		files[i] = file
+		return n, repo.store.PutFile(file)
+	})
+	if err != nil {
+		return transferred, nil, err
 	}
-	return
+	return transferred, files, nil
 }
 
 func (repo *Repo) getFile(files []*entity.File, file *entity.File) *entity.File {
@@ -1044,117 +910,70 @@ func (repo *Repo) updateCloudIndexesV2(latest *entity.Index, context map[string]
 func (repo *Repo) uploadIndex(index *entity.Index, context map[string]interface{}) (uploadBytes int64, err error) {
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
 	length, err := repo.cloud.UploadObject(path.Join("indexes", index.ID), false)
+	if err == nil && length == 0 {
+		_, existing, readErr := repo.downloadCloudIndex(index.ID, context)
+		if readErr != nil {
+			return 0, readErr
+		}
+		if !slices.Equal(existing.Files, index.Files) {
+			return 0, errors.New("remote snapshot index collision")
+		}
+	}
 	uploadBytes += length
 	logging.LogInfof("uploaded index [%s]", index.String())
 	return
 }
 
-func (repo *Repo) uploadFiles(upsertFiles []*entity.File, context map[string]interface{}) (uploadBytes int64, err error) {
-	if 1 > len(upsertFiles) {
-		return
+func (repo *Repo) uploadFiles(files []*entity.File, context map[string]interface{}) (int64, error) {
+	if len(files) == 0 {
+		return 0, nil
 	}
-
-	waitGroup := &sync.WaitGroup{}
-	var uploadErr error
-	poolSize := repo.cloud.GetConcurrentReqs()
-	if poolSize > len(upsertFiles) {
-		poolSize = len(upsertFiles)
-	}
-	count, uploadedCount := atomic.Int32{}, atomic.Int32{}
-	total := len(upsertFiles)
-	p, err := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
-		defer waitGroup.Done()
-		if nil != uploadErr {
-			return
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadFiles, context, len(files))
+	return repo.transferObjects(len(files), func(i int) (int64, error) {
+		eventbus.Publish(eventbus.EvtCloudBeforeUploadFile, context, i+1, len(files))
+		n, err := repo.uploadImmutable(files[i].ID)
+		if err != nil || n != 0 {
+			return n, err
 		}
-
-		upsertFileID := arg.(string)
-		filePath := path.Join("objects", upsertFileID[:2], upsertFileID[2:])
-		count.Add(1)
-		eventbus.Publish(eventbus.EvtCloudBeforeUploadFile, context, int(count.Load()), total)
-		length, uoErr := repo.cloud.UploadObject(filePath, false)
-		if nil != uoErr {
-			uploadErr = uoErr
-			err = uploadErr
-			return
+		// Legacy file IDs only include the path and second-resolution timestamp.
+		_, existing, err := repo.downloadCloudFile(files[i].ID, i+1, len(files), context)
+		if err != nil {
+			return 0, err
 		}
-		uploadBytes += length
-		uploadedCount.Add(1)
-		//logging.LogInfof("uploaded file [%s, %d/%d]", filePath, int(uploadedCount.Load()), total)
+		if existing.Path != files[i].Path || existing.Size != files[i].Size || !slices.Equal(existing.Chunks, files[i].Chunks) {
+			return 0, errors.New("remote snapshot file ID collision")
+		}
+		return 0, nil
 	})
-	if nil != err {
-		return
-	}
-
-	eventbus.Publish(eventbus.EvtCloudBeforeUploadFiles, context, total)
-	for _, upsertFile := range upsertFiles {
-		waitGroup.Add(1)
-		if err = p.Invoke(upsertFile.ID); nil != err {
-			logging.LogErrorf("invoke failed: %s", err)
-			return
-		}
-		if nil != uploadErr {
-			err = uploadErr
-			return
-		}
-	}
-	waitGroup.Wait()
-	p.Release()
-	return
 }
 
-func (repo *Repo) uploadChunks(upsertChunkIDs []string, context map[string]interface{}) (uploadBytes int64, err error) {
-	if 1 > len(upsertChunkIDs) {
-		return
+func (repo *Repo) uploadChunks(ids []string, context map[string]interface{}) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
 	}
-
-	waitGroup := &sync.WaitGroup{}
-	var uploadErr error
-	poolSize := repo.cloud.GetConcurrentReqs()
-	if poolSize > len(upsertChunkIDs) {
-		poolSize = len(upsertChunkIDs)
-	}
-	count, uploadedCount := atomic.Int32{}, atomic.Int32{}
-	total := len(upsertChunkIDs)
-	p, err := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
-		defer waitGroup.Done()
-		if nil != uploadErr {
-			return
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadChunks, context, len(ids))
+	return repo.transferObjects(len(ids), func(i int) (int64, error) {
+		eventbus.Publish(eventbus.EvtCloudBeforeUploadChunk, context, i+1, len(ids))
+		n, err := repo.uploadImmutable(ids[i])
+		if err != nil || n != 0 {
+			return n, err
 		}
-
-		upsertChunkID := arg.(string)
-		filePath := path.Join("objects", upsertChunkID[:2], upsertChunkID[2:])
-		count.Add(1)
-		eventbus.Publish(eventbus.EvtCloudBeforeUploadChunk, context, int(count.Load()), total)
-		length, uoErr := repo.cloud.UploadObject(filePath, false)
-		if nil != uoErr {
-			uploadErr = uoErr
-			err = uploadErr
-			return
+		_, chunk, err := repo.downloadCloudChunk(ids[i], i+1, len(ids), context)
+		if err != nil {
+			return 0, err
 		}
-		uploadBytes += length
-		uploadedCount.Add(1)
-		//logging.LogInfof("uploaded chunk [%s, %d/%d]", filePath, int(uploadedCount.Load()), total)
+		if !strings.EqualFold(util.Hash(chunk.Data), ids[i]) {
+			return 0, errors.New("remote chunk hash mismatch")
+		}
+		return 0, nil
 	})
-	if nil != err {
-		return
-	}
+}
 
-	eventbus.Publish(eventbus.EvtCloudBeforeUploadChunks, context, total)
-	for _, upsertChunkID := range upsertChunkIDs {
-		waitGroup.Add(1)
-		if err = p.Invoke(upsertChunkID); nil != err {
-			logging.LogErrorf("invoke failed: %s", err)
-			return
-		}
-		if nil != uploadErr {
-			err = uploadErr
-			return
-		}
+func (repo *Repo) uploadImmutable(id string) (int64, error) {
+	if !validObjectID(id) {
+		return 0, errors.New("invalid sync object ID")
 	}
-	waitGroup.Wait()
-	p.Release()
-	return
+	return repo.cloud.UploadObject(path.Join("objects", id[:2], id[2:]), false)
 }
 
 func (repo *Repo) localNotFoundChunks(chunkIDs []string) (ret []string, err error) {
@@ -1426,81 +1245,40 @@ func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) 
 }
 
 func (repo *Repo) downloadCloudLatest(context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
-	start := time.Now()
-	index = &entity.Index{}
-
-	key := path.Join("refs", "latest")
-	eventbus.Publish(eventbus.EvtCloudBeforeDownloadRef, context, "refs/latest")
-	data, err := repo.downloadCloudObject(key)
-	if nil != err {
-		if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogWarnf("not found cloud latest")
-			err = nil
-			return
-		}
-
-		logging.LogErrorf("download cloud latest failed: %s", err)
-		return
-	}
-
-	latestID := strings.TrimSpace(string(data))
-	if !validObjectID(latestID) {
-		return 0, nil, fmt.Errorf("%w: invalid cloud latest reference", ErrRepoFatal)
-	}
-	latestID = strings.ToLower(latestID)
-
-	isS3 := repo.isCloudS3()
-	waitGroup := sync.WaitGroup{}
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		downloadBytes, index, err = repo.downloadCloudIndex(latestID, context)
-	}()
-
-	var seqNumLatestID string
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		if isS3 {
-			seqNumLatestID, _, _ = repo.getSeqNumLatest()
-		}
-	}()
-	waitGroup.Wait()
-	if err != nil {
-		return
-	}
-
-	if isS3 && ("" != seqNumLatestID && "" != index.ID && latestID != seqNumLatestID) {
-		logging.LogWarnf("cloud latest [%s] not match seq num latest [%s]", latestID, seqNumLatestID)
-		_, seqNumLatest, downloadErr := repo.downloadCloudIndex(seqNumLatestID, context)
-		if nil != downloadErr {
-			logging.LogWarnf("download seq num latest [%s] failed: %s", seqNumLatestID, downloadErr)
-		} else {
-			if seqNumLatest.Created > index.Created {
-				logging.LogWarnf("use seq num latest [%s] instead of cloud latest [%s]", seqNumLatest, index)
-				index = seqNumLatest
-			} else {
-				logging.LogWarnf("still use cloud latest [%s] rather than seq num latest [%s]", index, seqNumLatest)
-			}
-		}
-	}
-
-	if !index.VerifyAESKey(repo.store.AesKey) {
-		err = cloud.ErrDecryptFailed
-		logging.LogErrorf("cloud latest [%s] verify AES key failed", index.String())
-		return
-	}
-
-	logging.LogInfof("got cloud latest [%s], cost [%s]", index.String(), time.Since(start))
+	downloadBytes, index, _, err = repo.readSyncLatest(context)
 	return
 }
 
-func (repo *Repo) getSeqNumLatest() (id string, maxSeqNum int, seqNumLatests []string) {
+func (repo *Repo) readSyncLatest(context map[string]interface{}) (int64, *entity.Index, syncBase, error) {
+	eventbus.Publish(eventbus.EvtCloudBeforeDownloadRef, context, "refs/latest")
+	base, err := repo.readSyncBase()
+	if err != nil {
+		return 0, nil, base, err
+	}
+	if base.id == "" {
+		return 0, &entity.Index{}, base, nil
+	}
+	n, index, err := repo.downloadCloudIndex(base.id, context)
+	if err != nil {
+		return 0, nil, base, fmt.Errorf("read referenced snapshot %s: %w", base.id, err)
+	}
+	if base.sequenceID != "" && base.sequenceID != base.id {
+		size, alternate, readErr := repo.downloadCloudIndex(base.sequenceID, context)
+		if readErr != nil {
+			return 0, nil, base, readErr
+		}
+		n += size
+		if alternate.Created > index.Created {
+			index = alternate
+		}
+	}
+	return n, index, base, nil
+}
+
+func (repo *Repo) getSeqNumLatest() (id string, maxSeqNum int, seqNumLatests []string, err error) {
 	refs, listErr := repo.cloud.ListObjects("refs/")
 	if nil != listErr {
-		logging.LogErrorf("list refs failed: %s", listErr)
+		err = listErr
 		return
 	}
 	for _, ref := range refs {
