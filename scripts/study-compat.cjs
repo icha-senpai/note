@@ -81,7 +81,7 @@ async function start(exe, name, initialized = false) {
     const preview = () => api("sync/previewManualSync");
     const sync = async (upload, plan, code = 0) => {
         // d65b174758 does not supply a progress context for manual previews.
-        if (exe === prior) return api("sync/performSync", {upload});
+        if (exe === prior && !process.argv.includes("--checked-prior")) return api("sync/performSync", {upload});
         const {localID, cloudID} = plan || await preview();
         assert.ok(localID && typeof cloudID === "string");
         await api("sync/performSync", {upload, localID, cloudID}, code);
@@ -128,11 +128,14 @@ async function run() {
     const original = (await study("cards")).cards[0];
     assert.equal(original.reps, 1);
     console.log("Prior -> current: identical deck, cards and logs");
-    await review(next, 4);
+    await study("review", {rating: 4, scheduleRevision: original.scheduleRevision});
+    const queued = (await study("cards")).cards[0];
     await next.sync(true);
     await old.sync(false);
     assert.deepEqual(old.files(), next.files());
-    assert.equal(fs.existsSync(path.join(old.workspace, "study-backups")), false);
+    // Transaction-aware kernels create this directory for their local journal.
+    const localBackups = path.join(old.workspace, "study-backups");
+    assert.deepEqual(fs.existsSync(localBackups) ? fs.readdirSync(localBackups) : [], [], "backup or index synced to prior device");
     const stale = await next.preview();
     await review(old, 2);
     await old.sync(true);
@@ -142,6 +145,9 @@ async function run() {
     await next.sync(false);
     assert.deepEqual(next.files(), old.files());
     const history = await study("history");
+    const synced = next.files();
+    await next.api("riff/study", {action: "review", deckID, cardID, rating: 1, scheduleRevision: queued.scheduleRevision}, -1);
+    assert.deepEqual(next.files(), synced, "stale offline review changed synced data");
     const live = await study("activity");
     assert.equal(live.index.current, false);
     assert.equal(live.activity.reviews, 3);

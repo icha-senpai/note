@@ -196,6 +196,30 @@ func TestToolsListExposesEveryEligibleNativeDirectTool(t *testing.T) {
 	actual := map[string]bool{}
 	for _, tool := range result.Tools {
 		actual[tool.Name] = true
+		if !expected[tool.Name] {
+			continue
+		}
+		// Compare JSON values, not struct field order. A tool name alone does
+		// not establish that clients received nested schemas and references.
+		canonical := func(schema any) []byte {
+			t.Helper()
+			raw, err := json.Marshal(schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var value any
+			if err = json.Unmarshal(raw, &value); err != nil {
+				t.Fatal(err)
+			}
+			raw, err = json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		if !bytes.Equal(canonical(tool.InputSchema), canonical(tools.GetTool(tool.Name).InputSchema)) {
+			t.Errorf("tools/list changed the input schema of %s", tool.Name)
+		}
 	}
 
 	var missing, unexpected []string

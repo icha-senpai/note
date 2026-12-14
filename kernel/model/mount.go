@@ -163,12 +163,14 @@ func normalizeBoxName(name string) string {
 var boxLock = sync.Map{}
 
 func RemoveBox(boxID string) (err error) {
-	if _, ok := boxLock.Load(boxID); ok {
+	if !ast.IsNodeIDPattern(boxID) {
+		return ErrInvalidID
+	}
+	if _, ok := boxLock.LoadOrStore(boxID, true); ok {
 		err = errors.New(Conf.language(239))
 		return
 	}
 
-	boxLock.Store(boxID, true)
 	defer boxLock.Delete(boxID)
 
 	if util.IsReservedFilename(boxID) {
@@ -200,13 +202,13 @@ func RemoveBox(boxID string) (err error) {
 
 	p := strings.TrimPrefix(localPath, util.DataDir)
 	historyPath := filepath.Join(historyDir, p)
-	if err = filelock.Copy(localPath, historyPath); err != nil {
-		logging.LogErrorf("gen sync history failed: %s", err)
-		return
-	}
-
 	if !isEncrypted {
 		copyBoxAssetsToDataAssets(boxID)
+	}
+
+	if err = archiveNotebook(localPath, historyPath); err != nil {
+		logging.LogErrorf("archive notebook failed: %s", err)
+		return
 	}
 
 	if isEncrypted {
@@ -214,10 +216,6 @@ func RemoveBox(boxID string) (err error) {
 			logging.LogWarnf("remove export/[%s] dir failed: %s", boxID, rmErr)
 		}
 		RevokeManagedEncryptedExportsForBox(boxID)
-	}
-
-	if err = filelock.Remove(localPath); err != nil {
-		return
 	}
 
 	if isEncrypted {
@@ -276,12 +274,11 @@ func unmount0(boxID string) {
 }
 
 func Mount(boxID string) (alreadyMount bool, err error) {
-	if _, ok := boxLock.Load(boxID); ok {
+	if _, ok := boxLock.LoadOrStore(boxID, true); ok {
 		err = errors.New(Conf.language(239))
 		return
 	}
 
-	boxLock.Store(boxID, true)
 	defer boxLock.Delete(boxID)
 
 	FlushTxQueue()

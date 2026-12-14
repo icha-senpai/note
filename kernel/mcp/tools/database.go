@@ -27,23 +27,58 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 )
 
+func databaseColorFilterSchema() ToolSchema {
+	text := Property{Type: "object", Properties: map[string]Property{"content": {Type: "string"}}}
+	date := Property{Type: "object", Description: "Unix milliseconds. Set isNotEmpty for the start and isNotEmpty2 for a range end.", Properties: map[string]Property{
+		"content": {Type: "integer"}, "content2": {Type: "integer"}, "isNotEmpty": {Type: "boolean"}, "isNotEmpty2": {Type: "boolean"},
+		"hasEndDate": {Type: "boolean"}, "isNotTime": {Type: "boolean"},
+	}}
+	relative := Property{Type: "object", Properties: map[string]Property{
+		"count": {Type: "integer"}, "unit": {Type: "integer", Description: "0 day, 1 week, 2 month, 3 year"},
+		"direction": {Type: "integer", Description: "-1 before, 0 this, 1 after"},
+	}}
+	return ToolSchema{Type: "object", AnyOf: []ToolSchema{
+		{Required: []string{"column", "operator", "value"}, Properties: map[string]Property{
+			"column":       {Type: "string", Description: "Field ID from describe"},
+			"operator":     {Type: "string", Enum: []string{"=", "!=", ">", ">=", "<", "<=", "Contains", "Does not contains", "Is empty", "Is not empty", "Starts with", "Ends with", "Is between", "Is true", "Is false"}},
+			"quantifier":   {Type: "string", Enum: []string{"", "Any", "All", "None"}},
+			"relativeDate": relative, "relativeDate2": relative,
+			"value": {Type: "object", Required: []string{"type"}, Description: "Match the field type even for empty checks. Supply the corresponding typed comparison value.", Properties: map[string]Property{
+				"type":  {Type: "string", Enum: []string{"block", "text", "number", "date", "created", "updated", "select", "mSelect", "checkbox", "url", "email", "phone"}},
+				"block": text, "text": text, "url": text, "email": text, "phone": text,
+				"date": date, "created": date, "updated": date,
+				"number":   {Type: "object", Description: "Set isNotEmpty true even for zero.", Properties: map[string]Property{"content": {Type: "number"}, "isNotEmpty": {Type: "boolean"}}},
+				"checkbox": {Type: "object", Properties: map[string]Property{"checked": {Type: "boolean"}}},
+				"mSelect":  {Type: "array", Items: &text, Description: "Option names as content, for both select and mSelect."},
+			}},
+		}},
+		{Required: []string{"combination", "filters"}, Properties: map[string]Property{
+			"combination": {Type: "string", Enum: []string{"and", "or"}},
+			"filters":     {Type: "array", Description: "One or more conditions or nested groups.", Items: &Property{Ref: "#/$defs/colorFilter"}},
+		}},
+	}}
+}
+
 var DatabaseTool = &Tool{
 	Name:        "database",
 	Description: "Attribute view (database) operations. Actions: create(name, id?, blockID?), search(keyword), get(id), render(id, viewID?, query?, page=1, pageSize=50), keys(id), key_add(id, name, type, icon?, prev?), key_remove(id, keyID, removeRelationDest?), item_add(id, blockID?, content?, viewID?, groupID?, previousID?, detached?, ignoreDefaultFill?), item_remove(id, itemIDs comma-separated), item_update(id, keyID, itemID, value as JSON string), view_list(id), view_add(id, name?, layout?), view_remove(id, viewID), view_update(id, viewID, name?, desc?, icon?, pageSize?, hideName?), view_layout(id, blockID, layout) changes a bound view's layout, view_group(id, blockID, keyID?, order?, hideEmpty?) sets grouping/group-by on a bound view (empty keyID clears), unused(), clean(id?).",
 	InputSchema: ToolSchema{
 		Type: "object",
+		Defs: map[string]ToolSchema{"colorFilter": databaseColorFilterSchema()},
 		Properties: map[string]Property{
 			"includeLinks":    {Type: "boolean", Description: "In describe, return notebook-visible database links with relationship IDs for knowledge get/set/history."},
 			"includeItems":    {Type: "boolean", Description: "Include native item IDs, titles and hierarchies keyed by parent field ID in describe, independent of view filters."},
 			"includeIncoming": {Type: "boolean", Description: "In describe, scan this notebook for fields and views referencing this database. Check incoming.unavailable before interpreting missing references."},
-			"action":          {Type: "string", Description: "describe(notebook, id?) returns supported schema, native revision, fields, views and anchors. memberships(notebook, blockID) lists native records for a document or block. render/history/snapshot return typed cells. render(id, blockID) uses that placement's view. view_select(id, blockID, viewID) changes only that placement. Record forms, project, save_project, report, preview_cells and apply_cells require notebook and id.", Enum: []string{"save_checkpoint", "spatial", "save_spatial_canvas", "save_database_action", "record", "save_record_layout", "preview_record", "apply_record", "save_project", "project", "report", "preview_cells", "apply_cells", "describe", "memberships", "create", "search", "get", "render", "history", "snapshot", "keys", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_list", "view_select", "view_add", "view_remove", "view_update", "view_layout", "view_group", "unused", "clean"}},
-			"checkpointName":  {Type: "string", Description: "save_checkpoint requires notebook, id, checkpointName and live databaseRevision. Retain exact native bytes for report.capture or project.baseline; manage access required."},
+			"action":          {Type: "string", Description: "describe(notebook, id?) returns supported schema, native revision, fields, views and anchors. memberships(notebook, blockID) lists native records for a document or block. render/history/snapshot return typed cells. render(id, blockID) uses that placement's view. view_select(id, blockID, viewID) changes only that placement. Record forms, project, save_project, report, preview_cells and apply_cells require notebook and id.", Enum: []string{"verify_checkpoints", "recover_checkpoint", "save_checkpoint", "spatial", "save_spatial_canvas", "save_database_action", "record", "save_record_layout", "preview_record", "apply_record", "save_project", "project", "report", "preview_cells", "apply_cells", "describe", "memberships", "create", "search", "get", "render", "history", "snapshot", "keys", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_list", "view_select", "view_add", "view_remove", "view_update", "view_layout", "view_group", "unused", "clean"}},
+			"checkpointName":  {Type: "string", Description: "save_checkpoint requires notebook, id, checkpointName and reviewed databaseRevision. Retain exact native bytes for report.capture or project.baseline; manage access required."},
+			"historyCapture":  {Type: "string", Description: "save_checkpoint only: select an ordinary capture from report.historyWindows and pass that report's revision as databaseRevision. Omit to keep live data."},
 			"spatial": {Type: "object", Description: "Live notebook record graph or offline coordinates. Graph focus accepts a full record ID. Latitude and longitude require numeric field IDs.", Required: []string{"mode"}, Properties: map[string]Property{
 				"mode": {Type: "string", Enum: []string{"graph", "map"}}, "search": {Type: "string"}, "relation": {Type: "string"}, "focus": {Type: "string"}, "depth": {Type: "integer", Description: "1 to 4 hops"}, "latitude": {Type: "string"}, "longitude": {Type: "string"},
 			}},
-			"plan": {Type: "string", Description: "save_spatial_canvas requires the spatial.plan from this channel and identical graph selection"},
+			"plan": {Type: "string", Description: "save_spatial_canvas requires the spatial.plan from this channel and identical graph selection. verify_checkpoints(notebook,id) returns checkpointAudit.copies. For recover_checkpoint, give an unnamed copy's plan, revision as databaseRevision, and checkpointName. Does not replace live data."},
 			"databaseAction": {Type: "object", Description: "Save with notebook revision and databaseRevision. Field IDs reference native text, number or checkbox fields.", Required: []string{"name", "trigger", "field", "value"}, Properties: map[string]Property{
-				"id": {Type: "string"}, "name": {Type: "string"}, "trigger": {Type: "string", Enum: []string{"manual", "button"}}, "disabled": {Type: "boolean"}, "field": {Type: "string"}, "matchAny": {Type: "boolean"},
+				"id": {Type: "string"}, "name": {Type: "string"}, "trigger": {Type: "string", Enum: []string{"manual", "button", "schedule"}}, "disabled": {Type: "boolean"}, "field": {Type: "string"}, "matchAny": {Type: "boolean"},
+				"start": {Type: "string", Description: "Schedule RFC3339 start. Save disabled, preview_cells with actionID, then repeat unchanged with disabled false and top-level plan from batch.plan."}, "everyMinutes": {Type: "integer", Description: "0 for once, otherwise 1 to 525600 minutes"},
 				"value": {AnyOf: []Property{{Type: "string"}, {Type: "number"}, {Type: "boolean"}}},
 				"filters": {Type: "array", Items: &Property{Type: "object", Required: []string{"field", "op"}, Properties: map[string]Property{
 					"field": {Type: "string"}, "op": {Type: "string", Enum: []string{"eq", "ne", "gt", "gte", "lt", "lte", "contains", "present", "missing", "error"}}, "value": {AnyOf: []Property{{Type: "string"}, {Type: "number"}, {Type: "boolean"}}},
@@ -66,21 +101,31 @@ var DatabaseTool = &Tool{
 			}},
 			"report": {Type: "object", Description: "All-record pivot; {} discovers captures and count. Row and column are scalar field IDs. Measure is number or checkbox. Only use numeric stats when values > 0. Drill with returned cell ID or total and report revision.", Properties: map[string]Property{
 				"row": {Type: "string"}, "column": {Type: "string"}, "measure": {Type: "string"}, "period": {Type: "string", Enum: []string{"day", "week", "month", "quarter", "year"}},
-				"dateField": {Type: "string", Description: "Date field ID. Inclusive local dates apply to range starts. Compare reports using the same revision and different bounds."}, "from": {Type: "string", Description: "YYYY-MM-DD"}, "through": {Type: "string", Description: "YYYY-MM-DD"},
+				"dateField": {Type: "string", Description: "Date, created or updated field ID. Inclusive local dates apply to range starts. Created and updated use record timestamps in the selected database revision, not linked document dates. These also support row and column grouping."}, "from": {Type: "string", Description: "YYYY-MM-DD"}, "through": {Type: "string", Description: "YYYY-MM-DD"},
 				"capture": {Type: "string"}, "revision": {Type: "string"}, "drill": {Type: "string"}, "page": {Type: "integer"},
+				"explainItem": {Type: "string", Description: "Explain a single record's formula. Send item ID, measure (computed field ID), exact revision and optional capture without filters or drill. Returns calculation steps instead of totals."},
 			}},
 			"batch": {Type: "object", Required: []string{"revision"}, Properties: map[string]Property{
 				"transfer": {Type: "object", Description: "Use preview_cells to export or inspect CSV/TSV. For update or append, map each column by field ID, itemID, title or empty string to ignore. Repeat with plan through apply_cells.", Required: []string{"mode", "format"}, Properties: map[string]Property{
 					"mode": {Type: "string", Enum: []string{"export", "inspect", "update", "append"}}, "format": {Type: "string", Enum: []string{"csv", "tsv"}}, "data": {Type: "string"},
-					"fields": {Type: "array", Items: &Property{Type: "string"}}, "match": {Type: "string", Description: "Update only: itemID or distinct text, email or number field ID"}, "clearBlank": {Type: "boolean"}, "encoded": {Type: "boolean", Description: "Decode Scribli exported text escapes"},
+					"includeFormulas":  {Type: "boolean", Description: "Export only: add read-only formula results and separate error columns."},
+					"includeRelations": {Type: "boolean", Description: "Export only: add JSON arrays of stored record:databaseID:itemID links, without resolving targets."},
+					"fields":           {Type: "array", Items: &Property{Type: "string"}}, "match": {Type: "string", Description: "Update only: itemID or distinct text, email or number field ID"}, "clearBlank": {Type: "boolean"}, "encoded": {Type: "boolean", Description: "Decode Scribli exported text escapes"},
 				}},
 				"actionID": {Type: "string", Description: "Execute saved action instead of explicit changes. Use preview_cells then apply_cells with plan."}, "itemID": {Type: "string", Description: "Required only for button actions"},
 				"revision": {Type: "string", Description: "Native database revision from describe"},
 				"schema": {Type: "object", Description: "Review a single field change instead of cell edits. Apply and undo require manage. Convert copies to a new field, retaining the original. Validate takes keyID and validation instead of name.", Required: []string{"action"}, Properties: map[string]Property{
-					"action": {Type: "string", Enum: []string{"create", "rename", "convert", "validate", "formula", "colors", "format"}},
-					"viewID": {Type: "string", Description: "Native view ID for colors"},
+					"action":  {Type: "string", Enum: []string{"create", "rename", "convert", "validate", "formula", "colors", "format", "view_query", "view_columns", "calendar"}},
+					"viewID":  {Type: "string", Description: "Native view ID for colors, view_query, view_columns or calendar from describe.database.views"},
+					"dateKey": {Type: "string", Description: "calendar: date, created or updated field ID in this view. Empty string returns to the first eligible column. Read effectiveDateKey to verify."},
+					"columns": {Type: "array", Items: &Property{Type: "string"}, Description: "view_columns: list every saved view column ID exactly once in display order, including hidden fields. Omit to preserve order."},
+					"hidden":  {Type: "array", Items: &Property{Type: "string"}, Description: "view_columns: replace hidden field IDs. Omit to preserve visibility or send [] to show all. Hiding does not restrict access."},
+					"filters": {Type: "array", Description: "view_query: replace this view's scalar filters. Top-level conditions use AND. Supply one explicit group for OR. [] clears; omit to preserve.", Items: &Property{Ref: "#/$defs/colorFilter"}},
+					"sorts": {Type: "array", Description: "view_query: replace sort priority in order, one entry per field ID. [] clears; omit to preserve.", Items: &Property{Type: "object", Required: []string{"column", "order"}, Properties: map[string]Property{
+						"column": {Type: "string"}, "order": {Type: "string", Enum: []string{"ASC", "DESC"}},
+					}}},
 					"colors": {Type: "array", Description: "Ordered, first matching rule wins. Use [] to clear this view. Native filter has column, operator and typed value, or combination and filters.", Items: &Property{Type: "object", Required: []string{"id", "enabled", "color", "filter"}, Properties: map[string]Property{
-						"id": {Type: "string"}, "enabled": {Type: "boolean"}, "color": {Type: "string", Description: "#RRGGBB"}, "filter": {Type: "object"},
+						"id": {Type: "string"}, "enabled": {Type: "boolean"}, "color": {Type: "string", Description: "#RRGGBB"}, "filter": {Ref: "#/$defs/colorFilter"},
 					}}},
 					"numberFormat": {Type: "string", Description: "For format with keyID: empty string, commas, percent or supported currency code (USD, EUR etc.)"},
 					"formula":      {Type: "string", Description: "Create with name and type number/text/checkbox, or update with action formula and keyID. Use field(\"ID\"), count(\"relationID\"), choose, coalesce and arithmetic. Preview returns samples."},
@@ -142,8 +187,8 @@ var DatabaseTool = &Tool{
 	OutputSchema: structuredOutputSchema(),
 	EffectScope:  EffectScopeLocal,
 	ActionEffects: mergeEffectMaps(
-		effectMap(ToolEffects{LocalRead: true}, "spatial", "preview_cells", "project", "record", "preview_record"),
-		effectMap(ToolEffects{LocalWrite: true}, "save_spatial_canvas", "apply_cells", "save_project", "save_record_layout", "apply_record", "save_database_action"),
+		effectMap(ToolEffects{LocalRead: true}, "verify_checkpoints", "spatial", "preview_cells", "project", "record", "preview_record"),
+		effectMap(ToolEffects{LocalWrite: true}, "recover_checkpoint", "save_spatial_canvas", "apply_cells", "save_project", "save_record_layout", "apply_record", "save_database_action"),
 		effectMap(ToolEffects{LocalRead: true}, "report", "describe", "memberships", "search", "get", "render", "history", "snapshot", "keys", "view_list", "unused"),
 		effectMap(ToolEffects{LocalWrite: true}, "save_checkpoint", "create", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_select", "view_add", "view_remove", "view_update", "view_layout", "view_group", "clean"),
 	),
@@ -174,6 +219,7 @@ func redactReport(report *model.DatabaseReport) {
 	if report == nil {
 		return
 	}
+	redactCalculation(report.Calculation)
 	for i := range report.Checkpoints {
 		report.Checkpoints[i].Name = redactSensitiveText(report.Checkpoints[i].Name)
 	}
@@ -232,6 +278,7 @@ func databaseHandler(ctx context.Context, args map[string]any) (CallToolResult, 
 		req.ItemID, _ = args["itemID"].(string)
 		req.Revision, _ = args["revision"].(string)
 		req.DatabaseRevision, _ = args["databaseRevision"].(string)
+		req.Plan, _ = args["plan"].(string)
 		for key, dest := range map[string]any{"recordLayout": &req.RecordLayout, "batch": &req.Batch, "databaseAction": &req.DatabaseAction} {
 			data, err := json.Marshal(args[key])
 			if err != nil || json.Unmarshal(data, dest) != nil {
@@ -328,14 +375,20 @@ func databaseHandler(ctx context.Context, args map[string]any) (CallToolResult, 
 			load.Owner = redactSensitiveText(load.Owner)
 		}
 		return structuredTextResult("database project", map[string]any{"action": action, "id": id, "project": res.Project, "revision": res.Revision}), nil
-	case "save_checkpoint":
+	case "save_checkpoint", "verify_checkpoints", "recover_checkpoint":
 		notebook, _ := args["notebook"].(string)
 		id, _ := args["id"].(string)
 		name, _ := args["checkpointName"].(string)
 		revision, _ := args["databaseRevision"].(string)
-		res, err := model.Knowledge(model.KnowledgeRequest{Action: "save_database_checkpoint", Notebook: notebook, Object: "database:" + id, CheckpointName: name, DatabaseRevision: revision}, source)
+		plan, _ := args["plan"].(string)
+		op := map[string]string{"save_checkpoint": "save_database_checkpoint", "verify_checkpoints": "verify_database_checkpoints", "recover_checkpoint": "recover_database_checkpoint"}[action]
+		capture, _ := args["historyCapture"].(string)
+		res, err := model.Knowledge(model.KnowledgeRequest{Action: op, Notebook: notebook, Object: "database:" + id, CheckpointName: name, DatabaseRevision: revision, Plan: plan, HistoryCapture: capture}, source)
 		if err != nil {
 			return errorResult(err.Error()), nil
+		}
+		if res.CheckpointAudit != nil {
+			return structuredTextResult("database checkpoint verification", map[string]any{"action": action, "id": id, "checkpointAudit": res.CheckpointAudit}), nil
 		}
 		res.Checkpoint.Name = redactSensitiveText(res.Checkpoint.Name)
 		return structuredTextResult("database checkpoint", map[string]any{"action": action, "id": id, "checkpoint": res.Checkpoint}), nil
@@ -424,15 +477,15 @@ func databaseHandler(ctx context.Context, args map[string]any) (CallToolResult, 
 			}
 			for i := range db.Views {
 				db.Views[i].Name = redactSensitiveText(db.Views[i].Name)
-				if rules := db.Views[i].ConditionalColors; len(rules) > 0 {
+				for _, rules := range []any{&db.Views[i].ConditionalColors, &db.Views[i].Filters, &db.Views[i].Sorts} {
 					data, err := json.Marshal(rules)
 					var values []any
 					if err != nil || json.Unmarshal(data, &values) != nil {
-						return errorResult("invalid color rules"), nil
+						return errorResult("invalid view rules"), nil
 					}
 					data, err = json.Marshal(redactDatabaseDelta(values))
-					if err != nil || json.Unmarshal(data, &db.Views[i].ConditionalColors) != nil {
-						return errorResult("invalid color rules"), nil
+					if err != nil || json.Unmarshal(data, rules) != nil {
+						return errorResult("invalid view rules"), nil
 					}
 				}
 			}
@@ -931,7 +984,7 @@ func databaseRender(args map[string]any) (CallToolResult, error) {
 	if viewable != nil {
 		viewID = viewable.GetID()
 	}
-	return structuredTextResult(sb.String(), map[string]any{
+	out := map[string]any{
 		"action": action,
 		"spec":   db.Spec, "layout": viewable.GetType(),
 		"id":       id,
@@ -940,7 +993,20 @@ func databaseRender(args map[string]any) (CallToolResult, error) {
 		"page":     page,
 		"pageSize": pageSize,
 		"rows":     rows,
-	}), nil
+	}
+	if table, ok := viewable.(*av.Table); ok && table.GetType() == av.LayoutTypeCalendar {
+		var eligible []string
+		for _, col := range table.Columns {
+			if col != nil && col.BaseInstanceField != nil && av.CalendarDateType(col.Type) {
+				eligible = append(eligible, col.ID)
+			}
+		}
+		if table.Calendar != nil {
+			out["dateKey"] = table.Calendar.DateKeyID
+		}
+		out["effectiveDateKey"] = table.Calendar.EffectiveDateKey(eligible)
+	}
+	return structuredTextResult(sb.String(), out), nil
 }
 
 func databaseKeys(args map[string]any) (CallToolResult, error) {
@@ -1225,6 +1291,16 @@ func databaseRenderedRows(args map[string]any, viewable av.Viewable) []map[strin
 				key := field.GetID()
 				value := values[key]
 				cell := map[string]any{"keyID": key, "valueType": string(field.GetType()), "value": maybeRedactSensitiveText(args, databaseCellDisplay(value)), "typed": databaseTypedValue(args, value)}
+				if value != nil && value.Rollup != nil && value.Rollup.Unavailable {
+					cell["unavailable"] = true
+					cell["typed"] = nil
+				}
+				// Keep the existing formatted strings for older clients.
+				if value != nil && value.Type == av.KeyTypeCreated && value.Created != nil && value.Created.IsNotEmpty {
+					cell["timestamp"] = value.Created.Content
+				} else if value != nil && value.Type == av.KeyTypeUpdated && value.Updated != nil && value.Updated.IsNotEmpty {
+					cell["timestamp"] = value.Updated.Content
+				}
 				if value != nil && value.Computed {
 					cell["computed"] = true
 					if value.FormulaEmpty {

@@ -182,6 +182,10 @@ func databaseDependencies(db *av.AttributeView) []DatabaseDependency {
 }
 
 type DatabaseViewDescription struct {
+	Columns           []string                   `json:"columns"`
+	Hidden            []string                   `json:"hidden"`
+	Filters           []*av.ViewFilter           `json:"filters"`
+	Sorts             []*av.ViewSort             `json:"sorts"`
 	ConditionalColors []*av.ConditionalColorRule `json:"conditionalColors,omitempty"`
 	ID                string                     `json:"id"`
 	Name              string                     `json:"name"`
@@ -189,6 +193,7 @@ type DatabaseViewDescription struct {
 	PageSize          int                        `json:"pageSize"`
 	GroupKey          string                     `json:"groupKey,omitempty"`
 	DateKey           string                     `json:"dateKey,omitempty"`
+	EffectiveDateKey  string                     `json:"effectiveDateKey,omitempty"`
 }
 
 type DatabaseItemLabel struct {
@@ -221,11 +226,15 @@ func describeDatabase(box string, o KnowledgeObject, includeItems bool) (*Databa
 	d.ID, d.Name, d.Revision, d.Spec, d.Anchors, d.CurrentView = db.ID, db.Name, resourceHash(raw), db.Spec, o.Anchors, db.ViewID
 	d.Executions, _ = databaseExecutions(raw)
 	d.Operators = map[string][]av.CalcOperator{}
+	dateFields := map[string]bool{}
 	for _, col := range db.KeyValues {
 		if col == nil || col.Key == nil {
 			return nil, errors.New("database column missing its key")
 		}
 		d.Fields = append(d.Fields, col.Key)
+		if av.CalendarDateType(col.Key.Type) {
+			dateFields[col.Key.ID] = true
+		}
 		if ops := databaseOperators(col.Key.Type); len(ops) > 0 && col.Key.Formula == "" {
 			d.Operators[col.Key.ID] = ops
 		}
@@ -265,12 +274,29 @@ func describeDatabase(box string, o KnowledgeObject, includeItems bool) (*Databa
 			continue
 		}
 		v := DatabaseViewDescription{ID: view.ID, Name: view.Name, Layout: view.LayoutType, PageSize: view.PageSize}
+		v.Columns, v.Hidden = viewColumns(view)
 		v.ConditionalColors = view.ConditionalColors
+		v.Filters, v.Sorts = view.Filters, view.Sorts
+		if viewHasNoFilters(v.Filters) {
+			v.Filters = []*av.ViewFilter{}
+		}
+		if v.Sorts == nil {
+			v.Sorts = []*av.ViewSort{}
+		}
 		if view.Group != nil {
 			v.GroupKey = view.Group.Field
 		}
 		if view.Calendar != nil {
 			v.DateKey = view.Calendar.DateKeyID
+		}
+		if view.LayoutType == av.LayoutTypeCalendar {
+			var eligible []string
+			for _, id := range v.Columns {
+				if dateFields[id] {
+					eligible = append(eligible, id)
+				}
+			}
+			v.EffectiveDateKey = view.Calendar.EffectiveDateKey(eligible)
 		}
 		d.Views = append(d.Views, v)
 	}

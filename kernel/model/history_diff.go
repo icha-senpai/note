@@ -275,6 +275,10 @@ func readCurrentDocVersionData(blockTree *treenode.BlockTree) (ret []byte, err e
 }
 
 func readCurrentDocVersionDataLocked(blockTree *treenode.BlockTree) (ret []byte, err error) {
+	return readDocumentWithOriginal(blockTree, nil)
+}
+
+func readDocumentWithOriginal(blockTree *treenode.BlockTree, original *[]byte) (ret []byte, err error) {
 	relPath, err := filesys.ValidateBoxRelativePath(blockTree.BoxID, blockTree.Path)
 	if err != nil {
 		return nil, err
@@ -282,6 +286,9 @@ func readCurrentDocVersionDataLocked(blockTree *treenode.BlockTree) (ret []byte,
 	encrypted := IsEncryptedBox(blockTree.BoxID)
 	absPath := filepath.Join(util.DataDir, blockTree.BoxID, filepath.FromSlash(relPath))
 	ret, err = filelock.ReadFile(absPath)
+	if original != nil && err == nil {
+		*original = ret
+	}
 	if err != nil || !encrypted {
 		return
 	}
@@ -295,6 +302,11 @@ func readCurrentDocVersionDataLocked(blockTree *treenode.BlockTree) (ret []byte,
 }
 
 func loadHistoryDocVersion(historyPath string) (ret *loadedDocVersion, err error) {
+	return loadHistoryDocVersionScoped(historyPath, "")
+}
+
+// lockedBox is only supplied by callers already holding its lifecycle lock.
+func loadHistoryDocVersionScoped(historyPath, lockedBox string) (ret *loadedDocVersion, err error) {
 	absPath, err := validateHistoryPath(historyPath)
 	if err != nil {
 		return nil, err
@@ -311,6 +323,9 @@ func loadHistoryDocVersion(historyPath string) (ret *loadedDocVersion, err error
 		return nil, errors.New("invalid document history path")
 	}
 	// A linked history folder must not substitute another notebook's files.
+	if lockedBox != "" && lockedBox != parts[1] {
+		return nil, ErrBlockNotFound
+	}
 	resolved, err := filepath.EvalSymlinks(absPath)
 	if err != nil || !strings.EqualFold(resolved, absPath) {
 		return nil, errors.New("invalid document history location")
@@ -324,8 +339,10 @@ func loadHistoryDocVersion(historyPath string) (ret *loadedDocVersion, err error
 		if len(parts) < 3 || !ast.IsNodeIDPattern(parts[1]) || !IsEncryptedBox(parts[1]) {
 			return nil, errors.New("encrypted document history is missing valid notebook context")
 		}
-		HoldBoxReadLock(parts[1])
-		defer ReleaseBoxReadLock(parts[1])
+		if lockedBox == "" {
+			HoldBoxReadLock(parts[1])
+			defer ReleaseBoxReadLock(parts[1])
+		}
 		dek, dekErr := GetDEKIfUnlocked(parts[1])
 		if dekErr != nil {
 			return nil, errors.New(Conf.Language(314))
@@ -1134,6 +1151,7 @@ func setDocDiffBlockAttrs(node *ast.Node, statuses []string) {
 }
 
 func prepareDocDiffTree(tree *parse.Tree) {
+	renderCapturedPassages(tree)
 	ast.Walk(tree.Root, func(n *ast.Node, entering bool) ast.WalkStatus {
 		if entering {
 			n.RemoveIALAttr("heading-fold")

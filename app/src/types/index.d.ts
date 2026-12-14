@@ -320,6 +320,7 @@ interface ICardPackage {
 }
 
 interface ICard {
+    scheduleRevision?: string;
     deckID: string;
     cardID: string;
     blockID: string;
@@ -1039,6 +1040,7 @@ interface IAVCellValue {
     }
     relation?: IAVCellRelationValue
     rollup?: {
+        unavailable?: boolean
         contents?: IAVCellValue[]
     }
     date?: IAVCellDateValue

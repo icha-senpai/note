@@ -22,6 +22,12 @@ import (
 )
 
 func TestStudyBackupRollbackAndLegacySync(t *testing.T) {
+	for _, backend := range []string{"folder", "webdav", "s3"} {
+		t.Run(backend, func(t *testing.T) { checkStudySync(t, syncFixture(t, backend)) })
+	}
+}
+
+func checkStudySync(t *testing.T, provider func() cloud.Cloud) {
 	f := setupFileOperationTest(t)
 	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
 	old, review, skip := Decks, reviewCardCache, skipCardCache
@@ -82,12 +88,10 @@ func TestStudyBackupRollbackAndLegacySync(t *testing.T) {
 	if back := run(req); back.Revision != now.Revision || back.StoredReviews != 1 || Decks[d.ID].GetCard(id).GetReps() != 1 {
 		t.Fatal("lost review on undo")
 	}
-	remote := t.TempDir()
 	ctx := map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToNone}
 	repository := func(data, device string) *dejavu.Repo {
 		base := t.TempDir()
-		provider := cloud.NewLocal(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "main", Local: &cloud.ConfLocal{Endpoint: remote}}})
-		repo, e := dejavu.NewRepo(data, filepath.Join(base, "repo"), filepath.Join(base, "history"), filepath.Join(base, "temp"), device, "test", "windows", bytes.Repeat([]byte{3}, 32), nil, provider)
+		repo, e := dejavu.NewRepo(data, filepath.Join(base, "repo"), filepath.Join(base, "history"), filepath.Join(base, "temp"), device, "test", "windows", bytes.Repeat([]byte{3}, 32), nil, provider())
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -264,6 +268,96 @@ func TestStudyMembershipRollbackAndReset(t *testing.T) {
 	}
 	if _, e := Study(StudyRequest{Action: "inventory"}); e == nil {
 		t.Fatal("reported consistent inventory during conflict")
+	}
+}
+
+func TestCheckedReviewAndCorrection(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Two readers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := ast.NewNodeID(), ast.NewNodeID()
+	d.AddCard(a, f.childID)
+	d.AddCard(b, f.sourceID)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	card := func(id string) *StudyCard {
+		t.Helper()
+		r, e := Study(StudyRequest{Action: "cards", CardID: id})
+		if e != nil || len(r.Cards) != 1 || r.Cards[0].ScheduleRevision == "" {
+			t.Fatal("schedule unavailable", e)
+		}
+		return r.Cards[0]
+	}
+	first, second := card(a), card(b)
+	rate := func(expected string, correction bool) (string, error) {
+		return ReviewCurrentFlashcard(d.ID, a, riff.Good, []string{a, b}, expected, correction)
+	}
+	after, err := rate(first.ScheduleRevision, false)
+	if err != nil || after != card(a).ScheduleRevision {
+		t.Fatal("review did not match persisted schedule", err)
+	}
+	other := StudyRequest{Action: "review", DeckID: d.ID, CardID: b, Rating: 2, ScheduleRevision: second.ScheduleRevision}
+	if _, err = Study(other); err != nil {
+		t.Fatal("unrelated review blocked", err)
+	}
+	_, before, _ := studyFiles()
+	if _, err = rate(first.ScheduleRevision, false); err == nil {
+		t.Fatal("duplicate rating")
+	}
+	if _, err = Study(other); err == nil {
+		t.Fatal("duplicate independent review")
+	}
+	if _, got, e := studyFiles(); e != nil || got != before {
+		t.Fatal("rejected input changed study files", e)
+	}
+	corrected, err := ReviewCurrentFlashcard(d.ID, a, riff.Hard, []string{a, b}, after, true)
+	if err != nil {
+		t.Fatal("correction unavailable", err)
+	}
+	if c := card(a); c.Reps != 1 || c.Reviews != 2 || c.ScheduleRevision != corrected {
+		t.Fatal("correction advanced twice", c)
+	}
+	// Another writer changes only the saved due time, leaving the session cache intact.
+	external := Decks[d.ID]
+	external.GetCard(a).SetDue(time.Now().Add(48 * time.Hour))
+	if err = external.Save(); err != nil {
+		t.Fatal(err)
+	}
+	_, before, _ = studyFiles()
+	if _, err = rate(corrected, true); err == nil {
+		t.Fatal("overwrote another writer's schedule")
+	}
+	if err = ReviewFlashcard(d.ID, a, riff.Easy, []string{a, b}); err == nil {
+		t.Fatal("legacy cached correction overwrote a new schedule")
+	}
+	if _, got, e := studyFiles(); e != nil || got != before {
+		t.Fatal("conflict rewrote study files", e)
+	}
+	latest := card(a)
+	LoadFlashcards()
+	if _, err = rate(latest.ScheduleRevision, true); err == nil {
+		t.Fatal("missing correction became a fresh rating")
+	}
+	if _, err = rate(latest.ScheduleRevision, false); err != nil || card(a).Reps != 2 {
+		t.Fatal("refreshed rating failed", err)
+	}
+	reset := &CardReset{CardID: a, ScheduleRevision: latest.ScheduleRevision}
+	if err = ResetCurrentFlashcard(d.ID, f.childID, reset); err == nil || card(a).Reps != 2 {
+		t.Fatal("stale reset accepted")
+	}
+	reset.ScheduleRevision = card(a).ScheduleRevision
+	if err = ResetCurrentFlashcard(d.ID, f.childID, reset); err != nil || reset.ScheduleRevision != card(a).ScheduleRevision {
+		t.Fatal("reset revision mismatch", err)
+	}
+	if _, err = rate(reset.ScheduleRevision, false); err != nil || card(a).Reps != 1 {
+		t.Fatal("cannot rate after reset", err)
 	}
 }
 

@@ -16,8 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/icha-senpai/note/kernel/av"
+	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 )
 
@@ -41,6 +43,8 @@ type KitDatabase struct {
 }
 
 type KitField struct {
+	Created      *av.Created         `json:"created,omitempty"`
+	Updated      *av.Updated         `json:"updated,omitempty"`
 	NumberFormat av.NumberFormat     `json:"numberFormat,omitempty"`
 	Rollup       *KitRollup          `json:"rollup,omitempty"`
 	ID           string              `json:"id"`
@@ -71,12 +75,17 @@ type KitView struct {
 }
 
 type KitRequest struct {
-	Definition string   `json:"definition,omitempty"`
-	Databases  []string `json:"databases,omitempty"`
-	Starter    string   `json:"starter,omitempty"`
+	ParentID    string   `json:"parentID,omitempty"`
+	NewDocument string   `json:"newDocument,omitempty"`
+	Definition  string   `json:"definition,omitempty"`
+	Databases   []string `json:"databases,omitempty"`
+	Starter     string   `json:"starter,omitempty"`
 }
 
 type KitResult struct {
+	ParentID   string      `json:"parentID,omitempty"`
+	ParentPath string      `json:"parentPath,omitempty"`
+	Document   string      `json:"document,omitempty"`
 	Definition string      `json:"definition,omitempty"`
 	Name       string      `json:"name"`
 	Impact     []KitImpact `json:"impact"`
@@ -86,6 +95,7 @@ type KitResult struct {
 }
 
 type KitImpact struct {
+	Create   bool   `json:"create,omitempty"`
 	Name     string `json:"name"`
 	Database string `json:"database"`
 	Fields   int    `json:"fields"`
@@ -202,6 +212,12 @@ func mapKitFilters(v *KitView, ref func(string) string) error {
 		}
 		val := f.Value
 		f.Value = &av.Value{Type: val.Type, Text: val.Text, Number: val.Number, Checkbox: val.Checkbox, Date: val.Date, MSelect: val.MSelect, URL: val.URL, Email: val.Email, Phone: val.Phone}
+		// Only the comparison belongs to the definition, not a cell's timestamps.
+		if val.Type == av.KeyTypeCreated {
+			f.Value.Created = val.Created
+		} else if val.Type == av.KeyTypeUpdated {
+			f.Value.Updated = val.Updated
+		}
 		if val.Block != nil {
 			f.Value.Block = &av.ValueBlock{Content: val.Block.Content}
 		}
@@ -257,7 +273,7 @@ func kitView(v KitView, ids map[string]string, keys map[string]*av.Key, order []
 	case av.LayoutTypeTable, av.LayoutTypeCalendar:
 		view.Table = av.NewLayoutTable()
 		if v.Type == av.LayoutTypeCalendar {
-			if v.Date != "" && (keys[v.Date] == nil || keys[v.Date].Type != av.KeyTypeDate) {
+			if v.Date != "" && (keys[v.Date] == nil || !av.CalendarDateType(keys[v.Date].Type) || ids[v.Date] == "") {
 				return nil, errors.New("unmapped calendar date")
 			}
 			view.Calendar = &av.CalendarConfig{DateKeyID: ids[v.Date]}
@@ -308,6 +324,16 @@ type kitTarget struct {
 	ids     map[string]string
 	primary string
 	rows    int
+}
+
+func newKitTarget(name string) (*kitTarget, error) {
+	id, primary := ast.NewNodeID(), ast.NewNodeID()
+	db := &av.AttributeView{ID: id, Spec: 5, Name: name, KeyValues: []*av.KeyValues{{Key: av.NewKey(primary, av.GetAttributeViewI18n("key"), "", av.KeyTypeBlock)}}}
+	raw, err := json.Marshal(db)
+	if err != nil {
+		return nil, err
+	}
+	return &kitTarget{id: id, primary: primary, db: db, raw: raw, ids: map[string]string{"primary": primary}}, nil
 }
 
 func (s *knowledgeState) kitTarget(box, id string) (*kitTarget, error) {
@@ -362,6 +388,9 @@ func (t *kitTarget) extend(spec KitDatabase, targets map[string]*kitTarget) ([]b
 		}
 		names[strings.ToLower(f.Name)] = true
 		key := av.NewKey(t.ids[f.ID], f.Name, "", f.Type)
+		if f.Created != nil && f.Type != av.KeyTypeCreated || f.Updated != nil && f.Type != av.KeyTypeUpdated {
+			return nil, nil, errors.New("timestamp settings do not match kit field type")
+		}
 		if f.NumberFormat != "" {
 			if key.Type != av.KeyTypeNumber || !slices.Contains(databaseNumberFormats, f.NumberFormat) {
 				return nil, nil, errors.New("unsupported kit number format")
@@ -369,7 +398,12 @@ func (t *kitTarget) extend(spec KitDatabase, targets map[string]*kitTarget) ([]b
 			key.NumberFormat = f.NumberFormat
 		}
 		key.Validation = f.Validation
-		if f.Type == av.KeyTypeRelation {
+		if f.Type == av.KeyTypeCreated || f.Type == av.KeyTypeUpdated {
+			if f.Formula != "" || f.Validation != nil || f.Relation != nil || f.Rollup != nil || len(f.Options) != 0 {
+				return nil, nil, errors.New("timestamp fields are generated from destination records")
+			}
+			key.Created, key.Updated = f.Created, f.Updated
+		} else if f.Type == av.KeyTypeRelation {
 			if f.Relation == nil || targets[f.Relation.AvID] == nil {
 				return nil, nil, errors.New("include every related database in the kit")
 			}
@@ -450,6 +484,9 @@ func (t *kitTarget) extend(spec KitDatabase, targets map[string]*kitTarget) ([]b
 	}
 	if err := appendRaw("views", views); err != nil {
 		return nil, nil, err
+	}
+	if len(t.db.Views) == 0 && len(views) > 0 {
+		root["viewID"], _ = json.Marshal(views[0].(*av.View).ID)
 	}
 	if len(t.db.KeyIDs) > 0 {
 		var added []any
@@ -535,13 +572,18 @@ func (s *knowledgeState) exportKit(box string, ids []string, out *KitResult) (Wo
 			if k.Type == av.KeyTypeBlock {
 				continue
 			}
-			if !recordScalar(k) && k.Type != av.KeyTypeRelation && k.Type != av.KeyTypeRollup {
+			if !recordScalar(k) && k.Type != av.KeyTypeRelation && k.Type != av.KeyTypeRollup && k.Type != av.KeyTypeCreated && k.Type != av.KeyTypeUpdated {
 				return kit, fmt.Errorf("unsupported kit field: %s (%s)", k.Name, k.Type)
 			}
 			if k.Relation != nil && !slices.Contains(ids, k.Relation.AvID) {
 				return kit, fmt.Errorf("include the database linked by %s", k.Name)
 			}
 			f := KitField{ID: k.ID, Name: k.Name, Type: k.Type, Options: k.Options, Formula: k.Formula, Relation: k.Relation, Validation: k.Validation}
+			if k.Type == av.KeyTypeCreated {
+				f.Created = k.Created
+			} else if k.Type == av.KeyTypeUpdated {
+				f.Updated = k.Updated
+			}
 			if k.Type == av.KeyTypeNumber {
 				f.NumberFormat = k.NumberFormat
 			}
@@ -590,35 +632,12 @@ func (s *knowledgeState) exportKit(box string, ids []string, out *KitResult) (Wo
 					view.Sorts = append(view.Sorts, &av.ViewSort{Column: ref(sort.Column), Order: sort.Order})
 				}
 			}
-			add := func(f *av.BaseField) {
-				if f == nil {
-					return
-				}
-				view.Columns = append(view.Columns, ref(f.ID))
-				if f.Hidden {
-					view.Hidden = append(view.Hidden, ref(f.ID))
-				}
+			view.Columns, view.Hidden = viewColumns(v)
+			for i, id := range view.Columns {
+				view.Columns[i] = ref(id)
 			}
-			if v.Table != nil {
-				for _, f := range v.Table.Columns {
-					if f != nil {
-						add(f.BaseField)
-					}
-				}
-			}
-			if v.Gallery != nil {
-				for _, f := range v.Gallery.CardFields {
-					if f != nil {
-						add(f.BaseField)
-					}
-				}
-			}
-			if v.Kanban != nil {
-				for _, f := range v.Kanban.Fields {
-					if f != nil {
-						add(f.BaseField)
-					}
-				}
+			for i, id := range view.Hidden {
+				view.Hidden[i] = ref(id)
 			}
 			view.Filters, view.Colors = v.Filters, v.ConditionalColors
 			if err := mapKitFilters(&view, ref); err != nil {
@@ -627,6 +646,9 @@ func (s *knowledgeState) exportKit(box string, ids []string, out *KitResult) (Wo
 			d.Views = append(d.Views, view)
 		}
 		for _, a := range s.databaseActions[obj] {
+			if a.Trigger == "schedule" {
+				a.Disabled = true
+			}
 			d.Actions = append(d.Actions, a)
 		}
 		slices.SortFunc(d.Actions, func(a, b DatabaseAction) int { return strings.Compare(a.ID, b.ID) })
@@ -701,6 +723,9 @@ func (s *knowledgeState) kitMetadata(spec KitDatabase, t *kitTarget, fields []*a
 		names[strings.ToLower(a.Name)] = true
 	}
 	for _, a := range spec.Actions {
+		if a.Trigger == "schedule" {
+			a.Disabled = true
+		}
 		if names[strings.ToLower(a.Name)] {
 			return errors.New("duplicate action name")
 		}
@@ -756,6 +781,18 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		return nil, errors.New("provide a current workspace kit request")
 	}
 	out := &KitResult{}
+	var parent *kitParent
+	if q.ParentID != "" {
+		if q.NewDocument == "" || req.Action == "export_kit" {
+			return nil, errors.New("select a parent only when creating a new kit document")
+		}
+		bt, err := reviewedDocumentParent(req.Notebook, q.ParentID)
+		if err != nil {
+			return nil, err
+		}
+		parent = &kitParent{ID: bt.ID, Path: bt.Path, HPath: bt.HPath}
+		out.ParentID, out.ParentPath = parent.ID, parent.HPath
+	}
 	result := &KnowledgeResult{Notebook: req.Notebook, Revision: s.revision, Kit: out}
 	var kit WorkspaceKit
 	var err error
@@ -792,19 +829,28 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 	if req.Action == "export_kit" {
 		return result, nil
 	}
-	if len(q.Databases) != len(kit.Databases) {
+	fresh := q.NewDocument != ""
+	if fresh {
+		if len(q.Databases) != 0 || !validKitTitle(q.NewDocument) {
+			return nil, errors.New("enter a new kit document title without a path or existing destinations")
+		}
+	} else if len(q.Databases) != len(kit.Databases) {
 		return nil, errors.New("select one destination per kit database")
 	}
 	targets := map[string]*kitTarget{}
 	names := map[string]bool{}
 	var revisions []string
 	for i, d := range kit.Databases {
-		id := q.Databases[i]
-		if slices.Contains(q.Databases[:i], id) || d.ID == "" || targets[d.ID] != nil || strings.TrimSpace(d.Name) == "" || names[strings.ToLower(d.Name)] || len(d.Name) > 160 || len(d.Views) == 0 || len(d.Views) > 32 || len(d.Fields) > 128 || len(d.Actions) > 64 || len(d.Widgets) > 12 {
+		if !fresh && slices.Contains(q.Databases[:i], q.Databases[i]) || d.ID == "" || targets[d.ID] != nil || strings.TrimSpace(d.Name) == "" || names[strings.ToLower(d.Name)] || len(d.Name) > 160 || len(d.Views) == 0 || len(d.Views) > 32 || len(d.Fields) > 128 || len(d.Actions) > 64 || len(d.Widgets) > 12 {
 			return nil, errors.New("invalid kit limits, duplicate target or collection name")
 		}
 		names[strings.ToLower(d.Name)] = true
-		t, err := s.kitTarget(req.Notebook, id)
+		var t *kitTarget
+		if fresh {
+			t, err = newKitTarget(d.Name)
+		} else {
+			t, err = s.kitTarget(req.Notebook, q.Databases[i])
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -824,16 +870,35 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 			}
 			t.ids[f.ID] = ast.NewNodeID()
 		}
-		out.Impact[i].Database, out.Impact[i].Records = id, t.rows
-		revisions = append(revisions, resourceHash(t.raw))
+		out.Impact[i].Database, out.Impact[i].Records = t.id, t.rows
+		if fresh {
+			out.Impact[i].Create = true
+			if req.Action == "preview_kit" {
+				out.Impact[i].Database = ""
+			}
+			revisions = append(revisions, "")
+		} else {
+			revisions = append(revisions, resourceHash(t.raw))
+		}
 		targets[d.ID] = t
 	}
 	data, _ := json.Marshal([]any{req.Notebook, s.revision, source, q.Databases, revisions, definition})
+	if fresh {
+		plan := []any{"new-kit-v1", util.WorkspaceEpoch(), req.Notebook, s.revision, source, q.NewDocument, definition}
+		if parent != nil {
+			plan = append(plan, parent)
+		}
+		data, _ = json.Marshal(plan)
+	}
 	out.Plan = resourceHash(data)
 	if req.Action == "apply_kit" && (req.Revision != s.revision || req.Plan != out.Plan) {
 		return nil, errors.New("kit preview changed; review the current destinations")
 	}
-	intent := kitIntent{Box: req.Notebook, Revision: s.revision}
+	intent := kitIntent{Box: req.Notebook, Revision: s.revision, Parent: parent}
+	if fresh {
+		intent.Document = ast.NewNodeID()
+		intent.Title = q.NewDocument
+	}
 	workspace := s.workspace
 	workspace.Widgets = slices.Clone(workspace.Widgets)
 	for i, d := range kit.Databases {
@@ -843,6 +908,9 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 			return nil, err
 		}
 		intent.Files = append(intent.Files, kitFile{ID: t.id, Before: revisions[i], After: resourceHash(next), Data: next})
+		if fresh {
+			intent.Files[i].Block = ast.NewNodeID()
+		}
 		if err = s.kitMetadata(d, t, fields, &workspace, &intent.Events, req.Notebook, source); err != nil {
 			return nil, err
 		}
@@ -899,6 +967,11 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		return nil, err
 	}
 	out.Applied = true
+	out.Document = intent.Document
 	result.Revision = s.revision
 	return result, nil
+}
+
+func validKitTitle(title string) bool {
+	return title != "" && title != "." && title != ".." && len(title) <= 512 && title == normalizeDocTitle(title) && !strings.Contains(title, "\\") && strings.IndexFunc(title, unicode.IsControl) < 0
 }

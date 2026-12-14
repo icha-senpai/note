@@ -12,20 +12,22 @@ import (
 func init() {
 	register(&Tool{
 		Name: "study", Title: "Study history",
-		Description: "Inspect persisted local FSRS decks, schedules and review history without starting a review session. No source text. Inventory counts include unavailable cards and unlinked reviews; details require available non-encrypted sources.",
+		Description: "Inspect local FSRS decks, review history and schedules, submit a checked rating, or manage backups and migration. No source text. Inventory counts include unavailable cards and unlinked reviews; details require available non-encrypted sources.",
 		InputSchema: ToolSchema{Type: "object", Required: []string{"action"}, Properties: map[string]Property{
-			"action":   {Type: "string", Enum: []string{"inventory", "cards", "history", "backup", "backups", "preview_restore", "restore", "preview_reset", "reset", "activity", "preview_migration", "migrate", "preview_rollback", "rollback_migration", "refresh_index"}},
-			"days":     {Type: "integer", Description: "activity: 1-90 days of past reviews and scheduled future workload, including today. Defaults to 14."},
-			"name":     {Type: "string", Description: "backup: local copy name. Supply current inventory revision."},
-			"backupID": {Type: "string", Description: "preview_restore: select from backups, supply current revision. Restore replaces all schedules, deck metadata and history, retaining the previous files locally."},
-			"plan":     {Type: "string", Description: "restore: repeat backupID and revision with the plan from preview_restore. reset: repeat cardID, deckID and revision with the plan from preview_reset. Reset backs up study files and restarts that schedule without unlinking history."},
-			"deckID":   {Type: "string", Description: "Optional deck filter on cards and history."},
-			"cardID":   {Type: "string", Description: "Optional card filter on cards and history."},
-			"page":     {Type: "integer", Description: "1-based, 50 rows per page. Pass nextPage with revision."},
-			"revision": {Type: "string", Description: "Reject changed native files. Use activity revision with preview_migration or preview_rollback, then repeat revision with returned plan for migrate or rollback_migration. refresh_index rebuilds the local index only."},
+			"action":           {Type: "string", Enum: []string{"inventory", "cards", "history", "review", "backup", "backups", "preview_restore", "restore", "preview_reset", "reset", "activity", "preview_migration", "migrate", "preview_rollback", "rollback_migration", "refresh_index"}},
+			"scheduleRevision": {Type: "string", Description: "review: required per-card revision from cards. Send deckID, cardID and rating, not collection revision. Reload cards if changed."},
+			"rating":           {Type: "integer", Description: "review: record the user's rating: 1 Again, 2 Hard, 3 Good, 4 Easy."},
+			"days":             {Type: "integer", Description: "activity: 1-90 days of past reviews and scheduled future workload, including today. Defaults to 14."},
+			"name":             {Type: "string", Description: "backup: local copy name. Supply current inventory revision."},
+			"backupID":         {Type: "string", Description: "preview_restore: select from backups, supply current revision. Restore replaces all schedules, deck metadata and history, retaining the previous files locally."},
+			"plan":             {Type: "string", Description: "restore: repeat backupID and revision with the plan from preview_restore. reset: repeat cardID, deckID and revision with the plan from preview_reset. Reset backs up study files and restarts that schedule without unlinking history."},
+			"deckID":           {Type: "string", Description: "Optional deck filter on cards and history."},
+			"cardID":           {Type: "string", Description: "Optional card filter on cards and history."},
+			"page":             {Type: "integer", Description: "1-based, 50 rows per page. Pass nextPage with revision."},
+			"revision":         {Type: "string", Description: "Reject changed native files. Use activity revision with preview_migration or preview_rollback, then repeat revision with returned plan for migrate or rollback_migration. refresh_index rebuilds the local index only."},
 		}},
 		OutputSchema: structuredOutputSchema(), EffectScope: EffectScopeLocal,
-		ActionEffects: mergeEffectMaps(effectMap(ToolEffects{LocalRead: true}, "inventory", "cards", "history", "backups", "preview_restore", "preview_reset", "activity", "preview_migration", "preview_rollback"), effectMap(ToolEffects{LocalWrite: true}, "backup", "restore", "reset", "migrate", "rollback_migration", "refresh_index")),
+		ActionEffects: mergeEffectMaps(effectMap(ToolEffects{LocalRead: true}, "inventory", "cards", "history", "backups", "preview_restore", "preview_reset", "activity", "preview_migration", "preview_rollback"), effectMap(ToolEffects{LocalWrite: true}, "review", "backup", "restore", "reset", "migrate", "rollback_migration", "refresh_index")),
 		Handler:       studyHandler,
 	})
 }

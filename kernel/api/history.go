@@ -304,7 +304,13 @@ func rollbackNotebookHistory(c *gin.Context) {
 	if !util.ParseJsonArgs(arg, ret, util.BindJsonArg("historyPath", &historyPath, true, true)) {
 		return
 	}
-	err := model.RollbackNotebookHistory(historyPath)
+	var err error
+	if c.FullPath() == "/api/history/previewNotebookRestore" {
+		ret.Data, err = model.PreviewNotebookRestore(historyPath)
+	} else {
+		plan, _ := arg["plan"].(string)
+		ret.Data, err = model.RestoreNotebookHistory(historyPath, plan)
+	}
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()

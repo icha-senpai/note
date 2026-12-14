@@ -63,6 +63,42 @@ func TestBranchStorageAndMigration(t *testing.T) {
 	}
 }
 
+func TestBranchDiscussionStaleSelection(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Editor = conf.NewEditor()
+	tree := treenode.NewTree(f.box.ID, f.sourcePath, "/Source", "Source")
+	n := tree.Root.FirstChild
+	n.AppendChild(&ast.Node{Type: ast.NodeText, Tokens: []byte("original")})
+	b := &documentBranch{Blocks: captureBranch(tree)}
+	r := &EditorialRequest{Operation: "suggest", Hash: b.Blocks[0].Signature, Quote: "original", Text: "new"}
+	req := BranchRequest{Source: "mcp", Block: n.ID, Discussion: r}
+	if err := discussBranch(b, tree, req); err != nil {
+		t.Fatal(err)
+	}
+	n.FirstChild.Tokens = []byte("changed original")
+	rebaseBranch(b, tree)
+	row := reviewBranch(b, tree)[0]
+	if !row.Threads[0].Stale {
+		t.Fatal("rebase silently moved the selection")
+	}
+	r.ID = row.Threads[0].ID
+	r.Operation = "stage"
+	if err := discussBranch(b, tree, req); err == nil {
+		t.Fatal("staged stale text")
+	}
+	r.Operation, r.Hash, r.Start, r.Text = "reanchor", row.CurrentSignature, 8, ""
+	if err := discussBranch(b, tree, req); err != nil {
+		t.Fatal(err)
+	}
+	r.Operation = "stage"
+	if err := discussBranch(b, tree, req); err != nil {
+		t.Fatal(err)
+	}
+	if b.Blocks[0].Proposed != "changed new" || n.FirstChild.TokensStr() != "changed original" {
+		t.Fatal("incorrect proposal or source edit")
+	}
+}
+
 func TestBranchRichReviewAndResolution(t *testing.T) {
 	f := setupFileOperationTest(t)
 	Conf.Editor = conf.NewEditor()

@@ -19,19 +19,20 @@ import (
 )
 
 type ReportRequest struct {
-	selection map[string]bool
-	collect   string
-	DateField string `json:"dateField,omitempty"`
-	From      string `json:"from,omitempty"`
-	Through   string `json:"through,omitempty"`
-	Row       string `json:"row,omitempty"`
-	Column    string `json:"column,omitempty"`
-	Measure   string `json:"measure,omitempty"`
-	Period    string `json:"period,omitempty"`
-	Capture   string `json:"capture,omitempty"`
-	Drill     string `json:"drill,omitempty"`
-	Revision  string `json:"revision,omitempty"`
-	Page      int    `json:"page,omitempty"`
+	ExplainItem string `json:"explainItem,omitempty"`
+	selection   map[string]bool
+	collect     string
+	DateField   string `json:"dateField,omitempty"`
+	From        string `json:"from,omitempty"`
+	Through     string `json:"through,omitempty"`
+	Row         string `json:"row,omitempty"`
+	Column      string `json:"column,omitempty"`
+	Measure     string `json:"measure,omitempty"`
+	Period      string `json:"period,omitempty"`
+	Capture     string `json:"capture,omitempty"`
+	Drill       string `json:"drill,omitempty"`
+	Revision    string `json:"revision,omitempty"`
+	Page        int    `json:"page,omitempty"`
 }
 
 type ReportDimension struct {
@@ -53,11 +54,21 @@ type ReportRecord struct {
 	Error  string `json:"error,omitempty"`
 }
 
+type DatabaseHistoryWindow struct {
+	Capture    string    `json:"capture"`
+	Bytes      int64     `json:"bytes"`
+	EligibleAt time.Time `json:"eligibleAt"`
+	Eligible   bool      `json:"eligible"`
+}
+
 type DatabaseReport struct {
-	Checkpoints            []DatabaseCheckpoint `json:"checkpoints,omitempty"`
-	CheckpointBytes        int64                `json:"checkpointBytes"`
-	UnavailableCheckpoints int                  `json:"unavailableCheckpoints"`
-	HistoryBytes           int64                `json:"historyBytes"`
+	Computed               bool                    `json:"computed,omitempty"`
+	Calculation            []CalculationStep       `json:"calculation,omitempty"`
+	HistoryWindows         []DatabaseHistoryWindow `json:"historyWindows,omitempty"`
+	Checkpoints            []DatabaseCheckpoint    `json:"checkpoints,omitempty"`
+	CheckpointBytes        int64                   `json:"checkpointBytes"`
+	UnavailableCheckpoints int                     `json:"unavailableCheckpoints"`
+	HistoryBytes           int64                   `json:"historyBytes"`
 	selected               map[string]bool
 	Undated                int              `json:"undated"`
 	Revision               string           `json:"revision"`
@@ -80,11 +91,15 @@ func reportCaptures(box, id string, report *DatabaseReport) (string, error) {
 	if IsEncryptedBox(box) {
 		scope = box
 	}
+	if util.IsSymlinkPath(util.HistoryDir) {
+		return "", errors.New("invalid database history location")
+	}
 	entries, err := os.ReadDir(util.HistoryDir)
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
 	var selected string
+	now := time.Now()
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		if !e.IsDir() || len(e.Name()) < 17 {
@@ -111,6 +126,13 @@ func reportCaptures(box, id string, report *DatabaseReport) (string, error) {
 		}
 		report.Captures = append(report.Captures, e.Name())
 		report.HistoryBytes += info.Size()
+		if Conf.Editor != nil {
+			if folder, err := e.Info(); err == nil {
+				// Cleanup compares whole seconds with a strict less-than.
+				at := time.Unix(historyRetentionBase(folder)+1, 0).Add(time.Duration(Conf.Editor.HistoryRetentionDays) * 24 * time.Hour).UTC()
+				report.HistoryWindows = append(report.HistoryWindows, DatabaseHistoryWindow{Capture: e.Name(), Bytes: info.Size(), EligibleAt: at, Eligible: !now.Before(at)})
+			}
+		}
 		if e.Name() == report.Capture {
 			selected = path
 		}
@@ -158,6 +180,25 @@ func reportData(box, id string, report *DatabaseReport) ([]byte, error) {
 	return data, nil
 }
 
+// Generated fields have no stored cells. Use only the membership clocks in
+// this database revision, never the current attributes of a linked block.
+func reportRecordDimension(v, item *av.Value, kind av.KeyType, period string) ReportDimension {
+	if kind == av.KeyTypeCreated || kind == av.KeyTypeUpdated {
+		if item.Block == nil {
+			return ReportDimension{}
+		}
+		ms := item.Block.Created
+		if kind == av.KeyTypeUpdated {
+			ms = item.Block.Updated
+		}
+		if ms <= 0 {
+			return ReportDimension{}
+		}
+		return reportDateDimension(ms, period)
+	}
+	return reportDimension(v, period)
+}
+
 func reportDimension(v *av.Value, period string) ReportDimension {
 	if v == nil || v.FormulaEmpty && v.FormulaError == "" {
 		return ReportDimension{}
@@ -165,25 +206,40 @@ func reportDimension(v *av.Value, period string) ReportDimension {
 	if v.FormulaError != "" {
 		return ReportDimension{Error: true}
 	}
-	value := batchValue(v)
-	if v.Type == av.KeyTypeDate && value != nil {
-		d := time.UnixMilli(v.Date.Content).Local()
-		switch period {
-		case "year":
-			value = d.Format("2006")
-		case "quarter":
-			value = fmt.Sprintf("%04d-Q%d", d.Year(), (d.Month()-1)/3+1)
-		case "month":
-			value = d.Format("2006-01")
-		case "week":
-			y, w := d.ISOWeek()
-			value = fmt.Sprintf("%04d-W%02d", y, w)
-		default:
-			value = d.Format("2006-01-02")
+	var value any
+	if v.Type == av.KeyTypeDate {
+		if v.Date == nil || !v.Date.IsNotEmpty {
+			return ReportDimension{}
 		}
+		return reportDateDimension(v.Date.Content, period)
+	} else if v.Type == av.KeyTypeSelect || v.Type == av.KeyTypeMSelect {
+		for _, option := range v.MSelect {
+			if option != nil {
+				value = option.Content
+				break
+			}
+		}
+	} else {
+		value = batchValue(v)
 	}
-	if names, ok := value.([]any); ok {
-		value = names[0]
+	return ReportDimension{Value: value}
+}
+
+func reportDateDimension(ms int64, period string) ReportDimension {
+	var value string
+	d := time.UnixMilli(ms).Local()
+	switch period {
+	case "year":
+		value = d.Format("2006")
+	case "quarter":
+		value = fmt.Sprintf("%04d-Q%d", d.Year(), (d.Month()-1)/3+1)
+	case "month":
+		value = d.Format("2006-01")
+	case "week":
+		y, w := d.ISOWeek()
+		value = fmt.Sprintf("%04d-W%02d", y, w)
+	default:
+		value = d.Format("2006-01-02")
 	}
 	return ReportDimension{Value: value}
 }
@@ -198,12 +254,26 @@ func databaseReport(box string, obj KnowledgeObject, q *ReportRequest) (*Databas
 		return nil, err
 	}
 	r.Revision = resourceHash(raw)
-	if q.Revision != "" && q.Revision != r.Revision || q.Drill != "" && q.Revision == "" {
+	if q.Revision != "" && q.Revision != r.Revision || (q.Drill != "" || q.ExplainItem != "") && q.Revision == "" {
 		return nil, errors.New("database changed; refresh the report")
 	}
 	db, err := av.DecodeDatabaseForInspection(raw, obj.NativeID)
 	if err != nil {
 		return nil, err
+	}
+	if q.ExplainItem != "" {
+		if q.Measure == "" || q.Drill != "" || q.Page != 0 || q.Row != "" || q.Column != "" || q.DateField != "" || q.From != "" || q.Through != "" || q.Period != "" {
+			return nil, errors.New("explain a single computed field without report groups or filters")
+		}
+		inspect := formulaInspection{item: q.ExplainItem, field: q.Measure}
+		if _, err = projectFormulaRows(db, "", &inspect); err != nil {
+			return nil, err
+		}
+		if inspect.steps == nil {
+			return nil, errors.New("formula or record unavailable in this version")
+		}
+		r.Computed, r.Calculation = true, inspect.steps
+		return r, nil
 	}
 	if err = aggregateReport(db, q, r); err != nil {
 		return nil, err
@@ -230,7 +300,7 @@ func aggregateReport(db *av.AttributeView, q *ReportRequest, r *DatabaseReport) 
 		return errors.New("missing database records")
 	}
 	if q.DateField != "" {
-		if c := cols[q.DateField]; c == nil || c.Key.Type != av.KeyTypeDate {
+		if c := cols[q.DateField]; c == nil || !av.CalendarDateType(c.Key.Type) {
 			return errors.New("select an available date field")
 		}
 	}
@@ -249,6 +319,7 @@ func aggregateReport(db *av.AttributeView, q *ReportRequest, r *DatabaseReport) 
 		return err
 	}
 	index := map[string]map[string]*av.Value{}
+	kinds := map[string]av.KeyType{}
 	for _, id := range []string{q.Row, q.Column, q.Measure, q.DateField} {
 		if id == "" || index[id] != nil {
 			continue
@@ -258,14 +329,18 @@ func aggregateReport(db *av.AttributeView, q *ReportRequest, r *DatabaseReport) 
 			return errors.New("report field unavailable in this version")
 		}
 		switch col.Key.Type {
-		case av.KeyTypeNumber, av.KeyTypeCheckbox, av.KeyTypeText, av.KeyTypeDate, av.KeyTypeSelect, av.KeyTypeEmail, av.KeyTypePhone, av.KeyTypeURL:
+		case av.KeyTypeNumber, av.KeyTypeCheckbox, av.KeyTypeText, av.KeyTypeDate, av.KeyTypeCreated, av.KeyTypeUpdated, av.KeyTypeSelect, av.KeyTypeEmail, av.KeyTypePhone, av.KeyTypeURL:
 		default:
 			return errors.New("unsupported report field")
 		}
 		if id == q.Measure && col.Key.Type != av.KeyTypeNumber && col.Key.Type != av.KeyTypeCheckbox {
 			return errors.New("measure must be numeric or checkbox")
 		}
-		index[id] = map[string]*av.Value{}
+		if id == q.Measure {
+			r.Computed = col.Key.Formula != ""
+		}
+		kinds[id] = col.Key.Type
+		index[id] = make(map[string]*av.Value, len(col.Values))
 		for _, v := range col.Values {
 			if v == nil {
 				continue
@@ -279,7 +354,8 @@ func aggregateReport(db *av.AttributeView, q *ReportRequest, r *DatabaseReport) 
 			index[id][v.BlockID] = v
 		}
 	}
-	seen := map[string]bool{}
+	rowType, columnType, dateType := kinds[q.Row], kinds[q.Column], kinds[q.DateField]
+	seen := make(map[string]bool, len(primary.Values))
 	groups := map[[2]ReportDimension]int{}
 	start := max(0, q.Page-1) * 100
 	o := KnowledgeObject{Properties: map[string]any{}, Errors: map[string]string{}}
@@ -293,7 +369,7 @@ func aggregateReport(db *av.AttributeView, q *ReportRequest, r *DatabaseReport) 
 			continue
 		}
 		if q.From != "" || q.Through != "" {
-			date, ok := reportDimension(index[q.DateField][id], "day").Value.(string)
+			date, ok := reportRecordDimension(index[q.DateField][id], item, dateType, "day").Value.(string)
 			if !ok {
 				r.Undated++
 				continue
@@ -302,7 +378,7 @@ func aggregateReport(db *av.AttributeView, q *ReportRequest, r *DatabaseReport) 
 				continue
 			}
 		}
-		key := [2]ReportDimension{reportDimension(index[q.Row][id], q.Period), reportDimension(index[q.Column][id], q.Period)}
+		key := [2]ReportDimension{reportRecordDimension(index[q.Row][id], item, rowType, q.Period), reportRecordDimension(index[q.Column][id], item, columnType, q.Period)}
 		pos, ok := groups[key]
 		if !ok {
 			if len(groups) >= 10000 {

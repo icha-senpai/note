@@ -4,7 +4,7 @@ import {databaseTransfer, type TransferResult} from "./databaseTransfer";
 import {databaseKits, type KitResult} from "./databaseKits";
 import {databaseProject, type Project, type ProjectTime} from "./databaseProject";
 import {editRecordLayout, openRecordPage} from "./databaseRecord";
-import {databaseReport, type Report, type Widget} from "./databaseReport";
+import {databaseReport, type Checkpoint, type CheckpointAudit, type Report, type Widget} from "./databaseReport";
 import {databaseSpatial, type Spatial} from "./databaseSpatial";
 import {openKnowledge} from "./knowledge";
 import {openNotebookWorkspace} from "./notebookWorkspace";
@@ -145,7 +145,7 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
         el.onclick = run;
         return el;
     };
-    const request = async (action: string, args: object): Promise<{spatial: Spatial; kit: KitResult; objects: Entry[]; fields: Array<{id: string; name: string}>; total: number; database: Description; batch: BatchResult; report: Report; project: Project; timeLog: ProjectTime; revision: string; workspace: {widgets?: Widget[]}}> => {
+    const request = async (action: string, args: object): Promise<{checkpoint: Checkpoint; checkpointAudit: CheckpointAudit; spatial: Spatial; kit: KitResult; objects: Entry[]; fields: Array<{id: string; name: string}>; total: number; database: Description; batch: BatchResult; report: Report; project: Project; timeLog: ProjectTime; revision: string; workspace: {widgets?: Widget[]}}> => {
         const response = await fetchSyncPost(isBrowser() ? "/api/knowledge/call" : "/api/knowledge/desktop", {notebook: box, action, ...args});
         if (response.code) throw new Error(response.msg);
         return response.data;
@@ -904,9 +904,10 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                             dialog.destroy();
                             openNotebookWorkspace(box, source);
                         });
-                    }, async (checkpointName, databaseRevision) => {
-                        await request("save_database_checkpoint", {object: entry.id, checkpointName, databaseRevision});
-                    });
+                    }, async (checkpointName, databaseRevision, plan, historyCapture) => {
+                        const result = await request(plan ? "recover_database_checkpoint" : "save_database_checkpoint", {object: entry.id, checkpointName, databaseRevision, plan, historyCapture});
+                        return result.checkpoint;
+                    }, async () => (await request("verify_database_checkpoints", {object: entry.id})).checkpointAudit);
             });
             if (membership) button(main, lang.databaseObjectProperties, () => openKnowledge(box, source, membership.id));
             node(main, "strong", lang.databasePlacements);
@@ -1000,7 +1001,10 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
             root.querySelector<HTMLButtonElement>("[data-kits]").onclick = () => {
                 const token = ++selection;
                 main.replaceChildren();
-                databaseKits(main, entries.filter(e => !e.unavailable), request, () => token === selection && root.isConnected, load);
+                databaseKits(main, entries.filter(e => !e.unavailable), request, () => token === selection && root.isConnected, load, id => {
+                    dialog.destroy();
+                    window.openFileByURL(`scribli://blocks/${id}?focus=1`);
+                }, source);
             };
             filter();
         } catch (error) {

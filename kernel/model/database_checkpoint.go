@@ -20,13 +20,14 @@ import (
 )
 
 type DatabaseCheckpoint struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Revision string    `json:"revision"`
-	Created  time.Time `json:"created"`
-	Records  int       `json:"records"`
-	Fields   int       `json:"fields"`
-	Bytes    int64     `json:"bytes"`
+	SourceCapture string    `json:"sourceCapture,omitempty"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Revision      string    `json:"revision"`
+	Created       time.Time `json:"created"`
+	Records       int       `json:"records"`
+	Fields        int       `json:"fields"`
+	Bytes         int64     `json:"bytes"`
 }
 
 func checkpointDirectory(box, id string) (string, error) {
@@ -135,6 +136,10 @@ func listCheckpoints(box, id string, r *DatabaseReport) error {
 }
 
 func saveDatabaseCheckpoint(box, id, name, revision string) (DatabaseCheckpoint, error) {
+	return retainDatabaseVersion(box, id, name, revision, "")
+}
+
+func retainDatabaseVersion(box, id, name, revision, capture string) (DatabaseCheckpoint, error) {
 	var cp DatabaseCheckpoint
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 256 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
@@ -144,11 +149,19 @@ func saveDatabaseCheckpoint(box, id, name, revision string) (DatabaseCheckpoint,
 	if err != nil {
 		return cp, err
 	}
-	scope := ""
-	if IsEncryptedBox(box) {
-		scope = box
+	var raw []byte
+	if capture != "" {
+		if strings.HasPrefix(capture, "saved-") {
+			return cp, errors.New("select an ordinary history capture")
+		}
+		raw, err = reportData(box, id, &DatabaseReport{Capture: capture})
+	} else {
+		scope := ""
+		if IsEncryptedBox(box) {
+			scope = box
+		}
+		raw, err = av.ReadAttributeViewDataInBoxLocked(id, scope)
 	}
-	raw, err := av.ReadAttributeViewDataInBoxLocked(id, scope)
 	if err != nil {
 		return cp, err
 	}
@@ -164,6 +177,7 @@ func saveDatabaseCheckpoint(box, id, name, revision string) (DatabaseCheckpoint,
 		return cp, err
 	}
 	cp = DatabaseCheckpoint{ID: checkpointID(box, id, name, revision), Revision: revision, Name: name, Created: time.Now().UTC(), Records: len(primary.Values), Fields: len(db.KeyValues)}
+	cp.SourceCapture = capture
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return cp, err
 	}
@@ -189,10 +203,18 @@ func saveDatabaseCheckpoint(box, id, name, revision string) (DatabaseCheckpoint,
 		return cp, err
 	}
 	cp.Bytes = stat.Size()
+	return publishCheckpoint(box, id, dir, cp)
+}
+
+func publishCheckpoint(box, id, dir string, cp DatabaseCheckpoint) (DatabaseCheckpoint, error) {
 	file := cp.ID + ".json"
-	path = filepath.Join(dir, file)
-	if _, err = os.Lstat(path); err == nil {
-		return readCheckpoint(box, id, dir, file)
+	path := filepath.Join(dir, file)
+	if _, err := os.Lstat(path); err == nil {
+		existing, e := readCheckpoint(box, id, dir, file)
+		if e == nil && existing.SourceCapture != cp.SourceCapture {
+			return DatabaseCheckpoint{}, errors.New("this checkpoint name already identifies another source; choose a new name")
+		}
+		return existing, e
 	} else if !os.IsNotExist(err) {
 		return cp, err
 	}
@@ -209,4 +231,127 @@ func saveDatabaseCheckpoint(box, id, name, revision string) (DatabaseCheckpoint,
 	}
 	IncSync()
 	return cp, nil
+}
+
+type CheckpointAudit struct {
+	Bytes         int64            `json:"bytes"`
+	Verified      int              `json:"verified"`
+	Damaged       int              `json:"damaged"`
+	InvalidLabels int              `json:"invalidLabels"`
+	SharedBytes   int64            `json:"sharedBytes"`
+	Recoverable   int              `json:"recoverable"`
+	Copies        []CheckpointCopy `json:"copies"`
+}
+
+type CheckpointCopy struct {
+	Revision string   `json:"revision"`
+	Bytes    int64    `json:"bytes"`
+	Records  int      `json:"records"`
+	Fields   int      `json:"fields"`
+	Labels   []string `json:"labels"`
+	Verified bool     `json:"verified"`
+	Plan     string   `json:"plan,omitempty"`
+}
+
+// Normal report discovery only stats the payloads. Explicit verification
+// decrypts and inspects each distinct revision once, regardless of alias count.
+func auditCheckpoints(box, id string) (*CheckpointAudit, error) {
+	dir, err := checkpointDirectory(box, id)
+	if err != nil {
+		return nil, err
+	}
+	a := &CheckpointAudit{Copies: []CheckpointCopy{}}
+	files, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return a, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	labels := map[string][]DatabaseCheckpoint{}
+	for _, f := range files {
+		info, e := f.Info()
+		if e != nil {
+			return nil, e
+		}
+		if info.Mode().IsRegular() {
+			a.Bytes += info.Size()
+		}
+		if !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		cp, e := readCheckpoint(box, id, dir, f.Name())
+		if e != nil {
+			a.InvalidLabels++
+			continue
+		}
+		labels[cp.Revision] = append(labels[cp.Revision], cp)
+	}
+	for _, f := range files {
+		rev, ok := strings.CutSuffix(f.Name(), ".data")
+		if !ok {
+			continue
+		}
+		if !validCheckpointHash(rev) {
+			a.Damaged++
+			continue
+		}
+		info, e := f.Info()
+		if e != nil {
+			return nil, e
+		}
+		c := CheckpointCopy{Revision: rev, Bytes: info.Size(), Labels: []string{}}
+		raw, e := checkpointData(box, dir, rev)
+		if e == nil {
+			db, decodeErr := av.DecodeDatabaseForInspection(raw, id)
+			if decodeErr == nil {
+				if primary, _, checkErr := transferColumns(db); checkErr == nil {
+					c.Records, c.Fields, c.Verified = len(primary.Values), len(db.KeyValues), true
+				}
+			}
+		}
+		for _, label := range labels[rev] {
+			if c.Verified && (label.Records != c.Records || label.Fields != c.Fields) {
+				a.InvalidLabels++
+				continue
+			}
+			c.Labels = append(c.Labels, label.ID)
+		}
+		if !c.Verified {
+			a.Damaged++
+		} else {
+			a.Verified++
+			if len(c.Labels) == 0 {
+				a.Recoverable++
+				c.Plan = resourceHash([]byte(strings.Join([]string{"recover-checkpoint", util.WorkspaceEpoch(), box, id, rev}, "\x00")))
+			} else {
+				a.SharedBytes += int64(len(c.Labels)-1) * c.Bytes
+			}
+		}
+		a.Copies = append(a.Copies, c)
+	}
+	return a, nil
+}
+
+func recoverCheckpoint(req KnowledgeRequest, id string, audit *CheckpointAudit) (DatabaseCheckpoint, error) {
+	var cp DatabaseCheckpoint
+	name := strings.TrimSpace(req.CheckpointName)
+	if name == "" || len(name) > 256 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return cp, errors.New("enter a checkpoint name up to 256 bytes")
+	}
+	for _, c := range audit.Copies {
+		if c.Revision != req.DatabaseRevision || c.Plan == "" || c.Plan != req.Plan {
+			continue
+		}
+		dir, err := checkpointDirectory(req.Notebook, id)
+		if err != nil {
+			return cp, err
+		}
+		cp = DatabaseCheckpoint{ID: checkpointID(req.Notebook, id, name, c.Revision), Name: name, Revision: c.Revision, Records: c.Records, Fields: c.Fields, Bytes: c.Bytes, Created: time.Now().UTC()}
+		if _, err = os.Lstat(filepath.Join(dir, cp.ID+".json")); !os.IsNotExist(err) {
+			return DatabaseCheckpoint{}, errors.New("checkpoint label already exists; choose a different name")
+		}
+		return publishCheckpoint(req.Notebook, id, dir, cp)
+	}
+	return cp, errors.New("checkpoint unavailable or already named; verify copies again")
 }

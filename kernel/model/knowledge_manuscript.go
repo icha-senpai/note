@@ -100,6 +100,13 @@ func (s *knowledgeState) sectionContent(box, id string, images map[string]bool) 
 	if err != nil {
 		return "", 0, err
 	}
+	if bt.ID == bt.RootID {
+		expandReusableEmbeds(tree, box)
+	}
+	return renderSectionTree(tree, bt, id, box, images)
+}
+
+func renderSectionTree(tree *parse.Tree, bt *treenode.BlockTree, id, box string, images map[string]bool) (md string, words int, err error) {
 	if bt.ID != bt.RootID {
 		node := treenode.GetNodeInTree(tree, id)
 		if node == nil {

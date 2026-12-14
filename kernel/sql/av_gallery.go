@@ -74,17 +74,7 @@ func RenderAttributeViewGallery(attrView *av.AttributeView, view *av.View, query
 	}
 
 	cardsValues := generateAttrViewItems(attrView, view)
-	filterNotFoundAttrViewItems(cardsValues)
-
-	var ialIDs []string
-	for _, keyValues := range cardsValues {
-		for _, kValues := range keyValues {
-			blockVal := kValues.GetBlockValue()
-			if nil != blockVal && !blockVal.IsDetached {
-				ialIDs = append(ialIDs, blockVal.Block.ID)
-			}
-		}
-	}
+	ialIDs := renderSourceIDs(attrView, cardsValues)
 	boundTrees := filesys.LoadTrees(ialIDs)
 
 	for cardID, cardValues := range cardsValues {

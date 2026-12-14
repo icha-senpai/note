@@ -11,6 +11,60 @@ import (
 	"github.com/icha-senpai/note/kernel/av"
 )
 
+func BenchmarkReportWeeklyPivot(b *testing.B) {
+	for _, size := range []int{1000, 10000, 50000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			primary := &av.KeyValues{Key: &av.Key{ID: "row", Type: av.KeyTypeBlock}}
+			date := &av.KeyValues{Key: &av.Key{ID: "date", Type: av.KeyTypeDate}}
+			done := &av.KeyValues{Key: &av.Key{ID: "done", Type: av.KeyTypeCheckbox}}
+			db := &av.AttributeView{ID: "project", KeyValues: []*av.KeyValues{primary, date, done}}
+			start := time.Date(2025, 1, 1, 12, 0, 0, 0, time.Local)
+			for i := 0; i < size; i++ {
+				id := fmt.Sprintf("20250101120000-%07d", i)
+				primary.Values = append(primary.Values, &av.Value{BlockID: id})
+				date.Values = append(date.Values, &av.Value{BlockID: id, Type: av.KeyTypeDate, Date: &av.ValueDate{IsNotEmpty: true, Content: start.AddDate(0, 0, i%365).UnixMilli()}})
+				done.Values = append(done.Values, &av.Value{BlockID: id, Type: av.KeyTypeCheckbox, Checkbox: &av.ValueCheckbox{Checked: i%2 == 0}})
+			}
+			q := &ReportRequest{Row: "date", Column: "done", Measure: "done", Period: "week"}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r := &DatabaseReport{}
+				if err := aggregateReport(db, q, r); err != nil || r.Total.Count != size || r.Total.Sum != float64(size/2) {
+					b.Fatal("incorrect pivot", r.Total, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReportRecordTimestamps(t *testing.T) {
+	created := time.Date(2020, 12, 31, 23, 59, 0, 0, time.Local).UnixMilli()
+	updated := time.Date(2021, 1, 1, 0, 1, 0, 0, time.Local).UnixMilli()
+	db := &av.AttributeView{ID: "log", KeyValues: []*av.KeyValues{
+		{Key: &av.Key{ID: "title", Type: av.KeyTypeBlock}, Values: []*av.Value{
+			{BlockID: "linked", Block: &av.ValueBlock{ID: "20250201120000-abcdefg", Created: created, Updated: updated}},
+			{BlockID: "missing", Block: &av.ValueBlock{Created: created}, UpdatedAt: updated},
+		}},
+		{Key: &av.Key{ID: "entered", Type: av.KeyTypeCreated}},
+		{Key: &av.Key{ID: "edited", Type: av.KeyTypeUpdated}},
+	}}
+	q := &ReportRequest{Row: "entered", Column: "edited", Period: "quarter", DateField: "edited", From: "2021-01-01", Through: "2021-01-01"}
+	r := &DatabaseReport{}
+	if err := aggregateReport(db, q, r); err != nil || r.Undated != 1 || len(r.Cells) != 1 || r.Cells[0].Row.Value != "2020-Q4" || r.Cells[0].Column.Value != "2021-Q1" {
+		t.Fatal("expected only the stored membership dates", r, err)
+	}
+	q.Drill = r.Cells[0].ID
+	r = &DatabaseReport{}
+	if err := aggregateReport(db, q, r); err != nil || len(r.Records) != 1 || r.Records[0].ItemID != "linked" {
+		t.Fatal("wrong timestamp drill", r, err)
+	}
+	q.Drill, q.Measure = "", "edited"
+	if aggregateReport(db, q, &DatabaseReport{}) == nil {
+		t.Fatal("timestamp accepted as a numeric measure")
+	}
+}
+
 func TestReportPivotDrillAndMissingValues(t *testing.T) {
 	primary := &av.KeyValues{Key: &av.Key{ID: "record", Type: av.KeyTypeBlock}}
 	date := &av.KeyValues{Key: &av.Key{ID: "date", Type: av.KeyTypeDate}}

@@ -1,4 +1,6 @@
 import {Dialog} from "./dialog";
+import {openEditorLayout} from "./editorLayout";
+import {openNotebookTemplates} from "./notebookTemplates";
 import type {Widget} from "./databaseReport";
 import {openBranches} from "./history/branches";
 import {openKnowledge} from "./knowledge";
@@ -84,6 +86,8 @@ export const openNotebookWorkspace = (box: string, documentID = "") => {
             <div class="block__icons"><strong class="fn__flex-1"></strong>
                 <button data-w="home" class="b3-button b3-button--text">${lang.workspaceHome}</button>
                 <button data-w="inbox" class="b3-button b3-button--text">${lang.captureInbox}</button>
+                <button data-w="writing" class="b3-button b3-button--text">${lang.notebookWriting}</button>
+                <button data-w="templates" class="b3-button b3-button--text">${lang.notebookTemplates}</button>
                 <button data-w="tasks" class="b3-button b3-button--text">${lang.workspaceTasks}</button>
                 <button data-w="health" class="b3-button b3-button--text">${lang.workspaceHealth}</button>
                 <button data-w="refresh" class="b3-button b3-button--text">${lang.refresh}</button>
@@ -313,6 +317,12 @@ export const openNotebookWorkspace = (box: string, documentID = "") => {
         void findTasks();
     };
     op("inbox").onclick = () => openNotebookInbox(box, documentID);
+    op("templates").onclick = () => openNotebookTemplates(box, documentID, (before, after) => {
+        if (data?.revision === before) data.revision = after;
+    }, () => dialog.destroy());
+    op("writing").onclick = () => openEditorLayout(box, box, (before, after) => {
+        if (data?.revision === before) data.revision = after;
+    });
     const label = (id: string) => {
         const item = targets.get(id);
         return `${item?.title || id}${item?.unavailable ? ` (${lang.branchUnavailable})` : ""}`;

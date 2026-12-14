@@ -2,6 +2,20 @@
 
 Approved product direction, not a list of shipped features. The [earlier assessment](DATABASE-FEATURE-STATUS.md) records a mixed-document test, not the current capability inventory. D1 starts by checking the implementation against this plan.
 
+## D13 measurements
+
+Windows amd64, i7-14700KF, `go test -tags "fts5 sqlcipher" -p 1 ./model ./av -run "^$" -bench "Benchmark(ReportWeeklyPivot|DatabaseRoundTrip)$" -benchtime=3x -benchmem` from `kernel`. These are short local samples, not performance guarantees. `BenchmarkReportWeeklyPivot` aggregates a year of dates by ISO week and checkbox state, checking record count and sum on each pass. It excludes file loading, cross-client transport and rendering.
+
+| Rows | Pivot before | Pivot after | Allocated bytes/op before | Allocated bytes/op after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 0.76 ms | 0.51 ms | 807,658 | 300,930 |
+| 10,000 | 7.15 ms | 4.91 ms | 6,487,021 | 1,735,864 |
+| 50,000 | 42.32 ms | 32.32 ms | 29,393,349 | 6,950,560 |
+
+Separate `BenchmarkDatabaseRoundTrip` sample for a native two-column table (parse, edit last text cell, save): 6.14 ms at 100 records, 10.31 ms at 1,000 and 41.77 ms at 10,000. This is not a benchmark of encrypted sync, relationships, formulas or interactive scrolling.
+
+`go test -tags "fts5 sqlcipher" ./av -run "^TestRollup" -bench "^BenchmarkLinkedTotals$" -benchtime=3x -benchmem` compares numeric sums with three references per source record against an equally sized target column. On the same machine the linear lookup took 8.68 ms at 1,000 rows and 497.62 ms at 10,000; building and using a per-pass index took 5.83 ms and 56.79 ms. The 10,000-row index increased allocations from 27.38 to 27.82 MB per pass. It is discarded between passes, not stored in the database. This measures calculation, not end-to-end render time or computed template lookup.
+
 ## Product decisions
 
 1. Build a complete local-first structured knowledge platform, not just the upstream chart and calendar improvements. Core workflows must work offline without an account, AI provider or hosted service.

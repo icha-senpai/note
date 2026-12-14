@@ -2604,19 +2604,22 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 			return items[i].GetValue(group.Field).Number.Content < items[j].GetValue(group.Field).Number.Content
 		})
 	case av.GroupMethodDateDay, av.GroupMethodDateWeek, av.GroupMethodDateMonth, av.GroupMethodDateYear, av.GroupMethodDateRelative:
-		if av.KeyTypeCreated == groupKey.Type {
-			sort.SliceStable(items, func(i, j int) bool {
-				return items[i].GetValue(group.Field).Created.Content < items[j].GetValue(group.Field).Created.Content
-			})
-		} else if av.KeyTypeUpdated == groupKey.Type {
-			sort.SliceStable(items, func(i, j int) bool {
-				return items[i].GetValue(group.Field).Updated.Content < items[j].GetValue(group.Field).Updated.Content
-			})
-		} else if av.KeyTypeDate == groupKey.Type {
-			sort.SliceStable(items, func(i, j int) bool {
-				return items[i].GetValue(group.Field).Date.Content < items[j].GetValue(group.Field).Date.Content
-			})
+		date := func(item av.Item) int64 {
+			v := item.GetValue(group.Field)
+			if v.IsBlank() {
+				return 0
+			}
+			switch v.Type {
+			case av.KeyTypeCreated:
+				return v.Created.Content
+			case av.KeyTypeUpdated:
+				return v.Updated.Content
+			case av.KeyTypeDate:
+				return v.Date.Content
+			}
+			return 0
 		}
+		sort.SliceStable(items, func(i, j int) bool { return date(items[i]) < date(items[j]) })
 	}
 
 	todayStart := time.Now()
@@ -2624,11 +2627,7 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 
 	var relationDestAv *av.AttributeView
 	if av.KeyTypeRelation == groupKey.Type && nil != groupKey.Relation {
-		if attrView.ID == groupKey.Relation.AvID {
-			relationDestAv = attrView
-		} else {
-			relationDestAv, _ = av.ParseAttributeView(groupKey.Relation.AvID)
-		}
+		relationDestAv = attrView.RelatedDatabase(groupKey.Relation.AvID, nil)
 	}
 
 	groupItemsMap := map[string][]av.Item{}

@@ -6,6 +6,7 @@ import {genBreadcrumb, improveBreadcrumbAppearance} from "../wysiwyg/renderBackl
 import {avRender} from "./av/render";
 import {genRenderFrame} from "./util";
 import {isEncryptedBox} from "../../util/pathName";
+import {renderReusableEmbed} from "./reusableEmbed";
 
 /**
  */
@@ -32,6 +33,10 @@ export const blockRender = (protyle: IProtyle, element: Element, top?: number, o
             }
         }
         const content = Lute.UnEscapeHTMLStr(item.getAttribute("data-content"));
+        if (content.startsWith("/*scribli-embed-v1*/")) {
+            renderReusableEmbed(protyle, item, onEmbedRender);
+            return;
+        }
         let breadcrumb: boolean | string = item.getAttribute("breadcrumb");
         if (breadcrumb) {
             breadcrumb = breadcrumb === "true";

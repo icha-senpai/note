@@ -14,6 +14,65 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 )
 
+func TestDatabaseTransferSnapshots(t *testing.T) {
+	f := setupFileOperationTest(t)
+	id, a, b, other := ast.NewNodeID(), ast.NewNodeID(), ast.NewNodeID(), ast.NewNodeID()
+	primary := &av.KeyValues{Key: av.NewKey(ast.NewNodeID(), "Title", "", av.KeyTypeBlock)}
+	input := &av.KeyValues{Key: av.NewKey(ast.NewNodeID(), "Units", "", av.KeyTypeNumber)}
+	for i, row := range []string{a, b} {
+		primary.Values = append(primary.Values, &av.Value{BlockID: row, Type: av.KeyTypeBlock, Block: &av.ValueBlock{Content: "Note"}})
+		input.Values = append(input.Values, &av.Value{BlockID: row, Type: av.KeyTypeNumber, Number: av.NewFormattedValueNumber(float64(i), av.NumberFormatNone)})
+	}
+	cost := &av.KeyValues{Key: av.NewKey(ast.NewNodeID(), "Cost", "", av.KeyTypeNumber)}
+	cost.Key.Formula = `12 / field("` + input.Key.ID + `")`
+	links := &av.KeyValues{Key: av.NewKey(ast.NewNodeID(), "References", "", av.KeyTypeRelation)}
+	links.Key.Relation = &av.Relation{AvID: other}
+	links.Values = []*av.Value{{BlockID: b, Type: av.KeyTypeRelation, Relation: &av.ValueRelation{BlockIDs: []string{a, b}, Contents: []*av.Value{{Text: &av.ValueText{Content: "Private target"}}}}}}
+	db := av.AttributeView{ID: id, Spec: av.CurrentSpec, KeyValues: []*av.KeyValues{primary, input, cost, links}}
+	raw, _ := json.Marshal(db)
+	path := av.GetAttributeViewDataPath(id)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"csv", "tsv"} {
+		q := DatabaseTransfer{Mode: "export", Format: format}
+		batch := DatabaseBatch{Revision: resourceHash(raw), Transfer: &q}
+		run := func() *TransferResult {
+			t.Helper()
+			res, err := editDatabaseCells(f.box.ID, id, &batch, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Transfer
+		}
+		if len(run().Headers) != 3 {
+			t.Fatal("default included snapshots")
+		}
+		q.IncludeFormulas, q.IncludeRelations = true, true
+		out := run()
+		if strings.Contains(out.Data, "Private target") {
+			t.Fatal("exported cached target text")
+		}
+		q = DatabaseTransfer{Mode: "inspect", Format: format, Data: out.Data}
+		rows, err := q.parse()
+		if err != nil || len(rows) != 3 || len(rows[0]) != 6 || rows[1][3] != "" || !strings.Contains(rows[1][4], "division by zero") || rows[1][5] != "[]" || rows[2][3] != "12" || rows[2][4] != "" || rows[2][5] != `["record:`+other+`:`+a+`","record:`+other+`:`+b+`"]` {
+			t.Fatal(rows, err)
+		}
+		q.Fields = run().Fields
+		if strings.Join(q.Fields[3:], "") != "" {
+			t.Fatal("mapped snapshots")
+		}
+		q.Mode, q.Match = "update", "itemID"
+		q.Fields[2], q.Fields[3] = "", input.Key.ID
+		if _, err = editDatabaseCells(f.box.ID, id, &batch, false); err == nil || !strings.Contains(err.Error(), "read-only snapshot") {
+			t.Fatal("remapped snapshot", err)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, got) {
+		t.Fatal("database changed", err)
+	}
+}
+
 func TestTransferInputPrecision(t *testing.T) {
 	key := &av.Key{Type: av.KeyTypeNumber}
 	for _, s := range []string{"0001", "0.123456789012345678901", "1e-999", "9007199254740993"} {

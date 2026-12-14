@@ -346,7 +346,10 @@ func TreeSize(tree *parse.Tree) (size uint64) {
 }
 
 type WriteTreeOptions struct {
-	Atomic bool
+	CreateOnly bool
+	Atomic     bool
+	// Compare physical bytes under the replacement lock, including ciphertext.
+	ExpectedDisk []byte
 }
 
 var treeWriteFailures atomic.Uint64
@@ -361,7 +364,7 @@ func WriteTree(tree *parse.Tree, options ...WriteTreeOptions) (size uint64, err 
 			treeWriteFailures.Add(1)
 		}
 	}()
-	atomic := len(options) > 0 && options[0].Atomic
+	atomic := len(options) > 0 && (options[0].Atomic || options[0].ExpectedDisk != nil || options[0].CreateOnly)
 	data, filePath, err := prepareWriteTree(tree, atomic)
 	if err != nil {
 		return
@@ -375,7 +378,7 @@ func WriteTree(tree *parse.Tree, options ...WriteTreeOptions) (size uint64, err 
 
 	if atomic {
 		dejavu.MarkFileChanged(filePath)
-		if err = writeTreeAtomically(filePath, encData); err != nil {
+		if err = writeTreeAtomically(filePath, encData, options[0]); err != nil {
 			return
 		}
 		dejavu.MarkFileChanged(filePath)
@@ -425,14 +428,32 @@ func StageTree(tree *parse.Tree) (data []byte, err error) {
 	return encryptData(tree.Box, tree.Path, data)
 }
 
-func writeTreeAtomically(filePath string, data []byte) error {
+func writeTreeAtomically(filePath string, data []byte, options WriteTreeOptions) error {
 	filelock.Lock(filePath)
 	defer filelock.Unlock(filePath)
-	return ReplaceLockedFile(filePath, data)
+	if expected := options.ExpectedDisk; expected != nil {
+		current, err := os.ReadFile(filePath)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, expected) {
+			return errors.New("destination changed; preview again")
+		}
+	}
+	return installLockedFile(filePath, data, options.CreateOnly)
+}
+
+// CreateFile publishes a complete file without replacing a competing writer.
+func CreateFile(path string, data []byte) error {
+	return writeTreeAtomically(path, data, WriteTreeOptions{CreateOnly: true})
 }
 
 // ReplaceLockedFile requires the caller to hold filelock for filePath.
 func ReplaceLockedFile(filePath string, data []byte) error {
+	return installLockedFile(filePath, data, false)
+}
+
+func installLockedFile(filePath string, data []byte, createOnly bool) error {
 	f, err := os.CreateTemp(filepath.Dir(filePath), ".scribli-restore-*.tmp")
 	if err != nil {
 		return err
@@ -450,6 +471,9 @@ func ReplaceLockedFile(filePath string, data []byte) error {
 	}
 	if err = f.Close(); err != nil {
 		return err
+	}
+	if createOnly {
+		return publishNewFile(f.Name(), filePath)
 	}
 	return os.Rename(f.Name(), filePath)
 }

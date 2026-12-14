@@ -32,13 +32,31 @@ func init() {
 		Name:        "knowledge",
 		Description: "Notebook-scoped properties and directional relationships. Get returns object, fields, effective values, origins, incoming/outgoing links and latest revision. Define reusable fields, set or clear explicit values, link or unlink by field ID. Mutations require revision. Query filters by document, kind, title/ID, field, exact value or outgoing target; 100 per page. History returns newest first. At replays metadata, not old document content.",
 		InputSchema: ToolSchema{Type: "object", Required: []string{"action", "notebook"}, Properties: map[string]Property{
+			"captureParent":  {Type: "string", Description: "Optional same-notebook parent document ID for preview_capture and file_capture. Omit for root. Review captureDocument.parentPath and repeat the same parent when applying or resuming."},
+			"embedVersions":  {Type: "boolean", Description: "List retained source document versions for an embed, 32 date groups per page."},
+			"embedVersion":   {Type: "string", Description: "Pin a retained version by ID. Repeat page with preview_embed and apply_embed; inspect selectedMarkdown before applying. Read embed.pinnedVersion for the saved version ID and creation time in Unix seconds."},
 			"includeSources": {Type: "boolean", Description: "Current record queries only. Include separate boundSource properties on each visible record. Use its ID to edit the source explicitly."},
-			"action":         {Type: "string", Enum: []string{"preview_change", "apply_change", "provenance", "dashboard_copies", "preview_dashboard", "save_dashboard", "export_kit", "preview_kit", "apply_kit", "resume_kit", "time_log", "time_change", "dashboard", "tasks", "set_task", "get", "query", "history", "define", "set", "clear", "set_local", "clear_local", "link", "unlink", "schema", "preview_type", "assign", "preview_formula", "collection", "rule", "preview_run", "run", "runs", "workspace", "save_workspace", "home", "health", "capture", "manuscripts", "save_manuscript", "editorial"}},
+			"action":         {Type: "string", Description: "preview_capture: pass saved inbox object ID. Review captureDocument including resume. file_capture: repeat object with revision and plan to create a plain text document and file the capture, or finish an interrupted filing.", Enum: []string{"preview_capture", "file_capture", "templates", "save_template", "preview_template", "create_from_template", "editor_layout", "save_editor_layout", "embed_sources", "embed", "preview_embed", "apply_embed", "preview_change", "apply_change", "provenance", "dashboard_copies", "preview_dashboard", "save_dashboard", "export_kit", "preview_kit", "apply_kit", "resume_kit", "time_log", "time_change", "dashboard", "tasks", "set_task", "get", "query", "history", "define", "set", "clear", "set_local", "clear_local", "link", "unlink", "schema", "preview_type", "assign", "preview_formula", "collection", "rule", "preview_run", "run", "runs", "workspace", "save_workspace", "home", "health", "capture", "manuscripts", "save_manuscript", "editorial"}},
+			"template": {Type: "object", Description: "save_template: full definition and current revision. Omit id to create. templates optionally accepts document to read source Markdown.", Properties: map[string]Property{
+				"id": {Type: "string"}, "name": {Type: "string"}, "markdown": {Type: "string", Description: "Ordinary Markdown with optional {{title}} and {{date}}."}, "default": {Type: "boolean"}, "archived": {Type: "boolean"},
+			}},
+			"templateID":     {Type: "string", Description: "preview_template with templateTitle. For create_from_template repeat both with revision, plan and document set to templateDocument.id."},
+			"templateTitle":  {Type: "string", Description: "New document title without a path."},
+			"templateParent": {Type: "string", Description: "Optional parent document ID in this notebook. Omit for notebook root. Review templateDocument.parentPath and repeat the parent ID on create_from_template."},
+			"editorLayout": {Type: "object", Description: "editor_layout: object is document ID or omit for notebook. save_editor_layout replaces this scope with revision; empty settings inherit and default uses app settings.", Properties: map[string]Property{
+				"width":   {Type: "string", Enum: []string{"", "default", "narrow", "standard", "wide"}},
+				"font":    {Type: "string", Enum: []string{"", "default", "serif", "sans", "mono"}},
+				"spacing": {Type: "string", Enum: []string{"", "default", "compact", "relaxed", "double"}},
+			}},
+			"embedMode":      {Type: "string", Enum: []string{"live", "pinned"}, Description: "preview_embed: document plus target source block to append, or object placement ID to update. Repeat with plan and revision for apply_embed. Read with embed, document and object."},
 			"operation":      {Type: "string", Enum: []string{"set", "clear", "set_local", "clear_local", "link", "unlink", "assign"}, Description: "preview_change: supply normal operation arguments; review impact on the selected object. Repeat with apply_change, revision and plan in this channel."},
-			"pageSize":       {Type: "integer", Description: "provenance: notebook, object, field.id and optional collectionID. Newest effective changes first, 1-100 per page (default 25). Pass nextPage as page and revision as at to continue."},
+			"pageSize":       {Type: "integer", Description: "history and provenance: 1-100 entries, newest first. Pass nextPage as page, revision as at, and repeat pageSize. History without either paging argument returns all events; kind=capture selects capture edits only. Provenance requires field.id and accepts collectionID. Default page size 25."},
 			"checkpointName": {Type: "string", Description: "Preview the current layout, filtered reports and document excerpts with preview_dashboard. Repeat name and dashboard controls with the returned plan for save_dashboard (manage)."},
+			"explain":        {Type: "boolean", Description: "provenance only: return calculation steps for one computed field at the specified revision instead of change history. Omit paging. Inputs are actual reads, including outgoing relation counts."},
 			"kit": {Type: "object", Description: "Export definitions only. Preview with ordered destination database IDs and starter or exported JSON. Apply with identical kit and returned revision and plan. Resume only a previously reviewed interrupted install.", Properties: map[string]Property{
-				"databases": {Type: "array", Items: &Property{Type: "string"}}, "starter": {Type: "string", Enum: []string{"projects", "reading"}}, "definition": {Type: "string"},
+				"newDocument": {Type: "string", Description: "Instead of databases, give a new document title to create all destinations. Apply returns kit.document and kit.impact[].database IDs."},
+				"parentID":    {Type: "string", Description: "Optional same-notebook parent document ID with newDocument. Omit for notebook root. Review kit.parentPath and repeat parentID when applying."},
+				"databases":   {Type: "array", Items: &Property{Type: "string"}}, "starter": {Type: "string", Enum: []string{"projects", "reading"}}, "definition": {Type: "string"},
 			}},
 			"timeChange": {Type: "object", Required: []string{"operation"}, Description: "time_change with notebook and revision from time_log. Start/log by record:databaseID:itemID. Stop/void by entry id. Totals in milliseconds exclude running and voided entries.", Properties: map[string]Property{
 				"operation": {Type: "string", Enum: []string{"start", "stop", "log", "void"}}, "record": {Type: "string"}, "id": {Type: "string"}, "minutes": {Type: "integer"},
@@ -131,7 +149,7 @@ func init() {
 			"healthScan": {Type: "string", Description: "health: repeat health.scan when filtering or requesting nextPage. Changed findings require a fresh scan. Search matches resource labels or IDs."},
 		}},
 		OutputSchema: structuredOutputSchema(), EffectScope: EffectScopeLocal,
-		ActionEffects:  mergeEffectMaps(effectMap(ToolEffects{LocalRead: true}, "preview_change", "provenance", "dashboard_copies", "preview_dashboard", "export_kit", "preview_kit", "time_log", "dashboard", "tasks", "get", "query", "history", "preview_type", "preview_formula", "runs", "preview_run", "workspace", "home", "health", "manuscripts"), effectMap(ToolEffects{LocalWrite: true}, "apply_change", "save_dashboard", "apply_kit", "resume_kit", "time_change", "set_task", "define", "set", "clear", "set_local", "clear_local", "link", "unlink", "schema", "assign", "collection", "rule", "run", "save_workspace", "capture", "save_manuscript", "editorial")),
+		ActionEffects:  mergeEffectMaps(effectMap(ToolEffects{LocalRead: true}, "preview_capture", "templates", "preview_template", "editor_layout", "embed_sources", "embed", "preview_embed", "preview_change", "provenance", "dashboard_copies", "preview_dashboard", "export_kit", "preview_kit", "time_log", "dashboard", "tasks", "get", "query", "history", "preview_type", "preview_formula", "runs", "preview_run", "workspace", "home", "health", "manuscripts"), effectMap(ToolEffects{LocalWrite: true}, "file_capture", "save_template", "create_from_template", "save_editor_layout", "apply_embed", "apply_change", "save_dashboard", "apply_kit", "resume_kit", "time_change", "set_task", "define", "set", "clear", "set_local", "clear_local", "link", "unlink", "schema", "assign", "collection", "rule", "run", "save_workspace", "capture", "save_manuscript", "editorial")),
 		ContextHandler: knowledgeHandler,
 	})
 }
@@ -185,6 +203,16 @@ func redactSchema(s *model.KnowledgeSchema) {
 	}
 }
 
+func redactCalculation(steps []model.CalculationStep) {
+	for i := range steps {
+		step := &steps[i]
+		step.Name = redactSensitiveText(step.Name)
+		step.Formula = redactSensitiveText(step.Formula)
+		step.State.Value = redactDatabaseDelta(step.State.Value)
+		step.State.Error = redactSensitiveText(step.State.Error)
+	}
+}
+
 func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult, error) {
 	raw, err := json.Marshal(args)
 	var req model.KnowledgeRequest
@@ -197,6 +225,39 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 	result, err := model.Knowledge(req, invocationSource(ctx))
 	if err != nil {
 		return errorResult(err.Error()), nil
+	}
+	if d := result.CaptureDocument; d != nil {
+		d.Title, d.Text = redactSensitiveText(d.Title), redactSensitiveText(d.Text)
+		for i := range result.Objects {
+			redactKnowledgeObject(&result.Objects[i])
+		}
+		return structuredTextResult("knowledge "+req.Action, map[string]any{"notebook": result.Notebook, "revision": result.Revision, "captureDocument": d, "plan": result.Plan, "objects": result.Objects}), nil
+	}
+	if result.Templates != nil || result.TemplateDocument != nil {
+		for i := range result.Templates {
+			t := &result.Templates[i]
+			t.Name, t.Markdown = redactSensitiveText(t.Name), redactSensitiveText(t.Markdown)
+		}
+		if d := result.TemplateDocument; d != nil {
+			d.Title, d.Markdown = redactSensitiveText(d.Title), redactSensitiveText(d.Markdown)
+		}
+		return structuredTextResult("knowledge "+req.Action, map[string]any{"notebook": result.Notebook, "revision": result.Revision, "templates": result.Templates, "templateSource": redactSensitiveText(result.TemplateSource), "templateDocument": result.TemplateDocument, "plan": result.Plan}), nil
+	}
+	if result.EditorLayout != nil {
+		return structuredTextResult("knowledge "+req.Action, map[string]any{"notebook": result.Notebook, "revision": result.Revision, "editorLayout": result.EditorLayout}), nil
+	}
+	if req.Action == "embed_sources" {
+		for i := range result.Objects {
+			redactKnowledgeObject(&result.Objects[i])
+		}
+		return structuredTextResult("knowledge embed_sources", map[string]any{"objects": result.Objects, "nextPage": result.NextPage, "notebook": result.Notebook}), nil
+	}
+	if e := result.Embed; e != nil {
+		e.Markdown = redactSensitiveText(e.Markdown)
+		e.LiveMarkdown = redactSensitiveText(e.LiveMarkdown)
+		e.SelectedMarkdown = redactSensitiveText(e.SelectedMarkdown)
+		e.HTML = ""
+		return structuredTextResult("knowledge "+req.Action, map[string]any{"notebook": result.Notebook, "revision": result.Revision, "plan": result.Plan, "embed": e}), nil
 	}
 	if impact := result.Impact; impact != nil {
 		for i := range impact.Values {
@@ -322,6 +383,10 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 		redactKnowledgeObject(&result.Objects[i])
 	}
 	if req.Action == "provenance" {
+		if req.Explain {
+			redactCalculation(result.Calculation)
+			return structuredTextResult("property calculation", map[string]any{"notebook": result.Notebook, "revision": result.Revision, "total": result.Total, "calculation": result.Calculation}), nil
+		}
 		for i := range result.Provenance {
 			e := &result.Provenance[i]
 			e.Before.Value = redactDatabaseDelta(e.Before.Value)
@@ -333,6 +398,9 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 	}
 	for i := range result.History {
 		event := &result.History[i]
+		if t := event.Template; t != nil {
+			t.Name, t.Markdown = redactSensitiveText(t.Name), redactSensitiveText(t.Markdown)
+		}
 		redactLayout(event.RecordLayout)
 		redactDatabaseAction(event.DatabaseAction)
 		if event.Workspace != nil {
@@ -355,7 +423,7 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 			event.Value = redactSensitiveText(text)
 		}
 	}
-	return structuredTextResult("knowledge "+req.Action, map[string]any{"notebook": result.Notebook, "revision": result.Revision, "objects": result.Objects, "fields": result.Fields, "schemas": result.Schemas, "total": result.Total, "history": result.History, "previewID": result.PreviewID, "collections": result.Collections, "summary": result.Summary, "groups": result.Groups, "rules": result.Rules, "runs": result.Runs, "plan": result.Plan, "access": result.Access, "client": result.Client, "workspace": result.Workspace, "destinations": result.Destinations, "health": result.Health, "manuscripts": result.Manuscripts, "draft": result.Draft}), nil
+	return structuredTextResult("knowledge "+req.Action, map[string]any{"notebook": result.Notebook, "revision": result.Revision, "objects": result.Objects, "fields": result.Fields, "schemas": result.Schemas, "total": result.Total, "nextPage": result.NextPage, "history": result.History, "previewID": result.PreviewID, "collections": result.Collections, "summary": result.Summary, "groups": result.Groups, "rules": result.Rules, "runs": result.Runs, "plan": result.Plan, "access": result.Access, "client": result.Client, "workspace": result.Workspace, "destinations": result.Destinations, "health": result.Health, "manuscripts": result.Manuscripts, "draft": result.Draft}), nil
 }
 
 func redactKnowledgeObject(obj *model.KnowledgeObject) {

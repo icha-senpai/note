@@ -3,7 +3,7 @@ import {fetchPost} from "../../../util/fetch";
 import {addCol, getColIconByType} from "./col";
 import {escapeAriaLabel, escapeAttr, escapeHtml} from "../../../util/escape";
 import * as dayjs from "dayjs";
-import {popTextCell, updateCellsValue} from "./cell";
+import {popTextCell, relationRowID, renderUnavailableRollup, updateCellsValue} from "./cell";
 import {hasClosestBlock, hasClosestByAttribute, hasClosestByClassName} from "../../util/hasClosest";
 import {openEmojiPanel, unicode2Emoji} from "../../../emoji";
 import {transaction} from "../../wysiwyg/transaction";
@@ -145,7 +145,7 @@ export const genAVValueHTML = (value: IAVCellValue) => {
         case "relation":
             value?.relation?.contents?.forEach((item, index) => {
                 if (item && item.block) {
-                    const rowID = value.relation.blockIDs[index];
+                    const rowID = relationRowID(value.relation, item, index);
                     if (item?.isDetached) {
                         html += `<span data-row-id="${rowID}" class="av__cell--relation"><span><svg style="height: 26px"><use xlink:href="#iconLine"></use></svg><span class="fn__space--5"></span></span><span class="av__celltext">${Lute.EscapeHTMLStr(item.block.content || window.scribli.languages.untitled)}</span></span>`;
                     } else {
@@ -158,6 +158,9 @@ export const genAVValueHTML = (value: IAVCellValue) => {
             }
             break;
         case "rollup":
+            if (value.rollup?.unavailable) {
+                return renderUnavailableRollup();
+            }
             value?.rollup?.contents?.forEach((item) => {
                 const rollupText = ["template", "select", "mSelect", "mAsset", "checkbox", "relation"].includes(item.type) ? genAVValueHTML(item) : genAVRollupHTML(item);
                 if (rollupText) {

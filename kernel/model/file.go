@@ -1173,9 +1173,9 @@ func loadNodesByMode(node *ast.Node, inputIndex, mode, size int, isDoc, isHeadin
 	return
 }
 
-func writeTreeUpsertQueue(tree *parse.Tree) (err error) {
+func writeTreeUpsertQueue(tree *parse.Tree, options ...filesys.WriteTreeOptions) (err error) {
 	isNew := !filelock.IsExist(filepath.Join(util.DataDir, tree.Box, tree.Path))
-	size, err := filesys.WriteTree(tree)
+	size, err := filesys.WriteTree(tree, options...)
 	if err != nil {
 		return
 	}

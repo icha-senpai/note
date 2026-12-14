@@ -100,7 +100,15 @@ remote.initialize();
 // Store Electron data under `Scribli-Electron`.
 // app.getPath("userData") creates an empty Scribli directory, so use app.getPath("appData") instead.
 // 
-app.setPath("userData", path.join(app.getPath("appData"), app.getName() + "-Electron"));
+// Windows can resolve the roaming folder independently of a child process's
+// APPDATA. Keep isolated desktop tests out of the installed app's profile.
+const testProfile = process.env.SCRIBLI_TEST_PROFILE;
+if (testProfile && path.isAbsolute(testProfile) && process.env.SCRIBLI_CONFIG_DIR && process.env.SCRIBLI_WORKSPACE_PATH) {
+    app.setPath("userData", testProfile);
+    app.setPath("sessionData", testProfile);
+} else {
+    app.setPath("userData", path.join(app.getPath("appData"), app.getName() + "-Electron"));
+}
 
 if (process.platform === "win32") {
     // Windows needs AppUserModelId to show the app name and icon correctly.
@@ -134,8 +142,10 @@ const normalizeIncomingProtocolURL = (url) => {
     return normalizeAppProtocolURL(url);
 };
 
-registerDefaultProtocolClient(PRIMARY_PROTOCOL);
-writeLog("registered primary protocol [" + PRIMARY_PROTOCOL + "://]");
+if (process.env.SCRIBLI_SKIP_PROTOCOL_REGISTRATION !== "1") {
+    registerDefaultProtocolClient(PRIMARY_PROTOCOL);
+    writeLog("registered primary protocol [" + PRIMARY_PROTOCOL + "://]");
+}
 
 app.commandLine.appendSwitch("disable-web-security");
 app.commandLine.appendSwitch("auto-detect", "false");

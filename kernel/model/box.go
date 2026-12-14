@@ -141,12 +141,8 @@ func ListNotebooks() (ret []*Box, err error) {
 			}
 			if readErr = gulu.JSON.UnmarshalJSON(data, boxConf); nil != readErr {
 				logging.LogErrorf("parse box conf [%s] failed: %s", boxConfPath, readErr)
-
-				backup, backupErr := readNotebookCryptBackup(id)
-				if backupErr == nil && backup != nil {
-					continue
-				}
-				filelock.Remove(boxConfPath)
+				// Keep the original for recovery. Removing it makes the next
+				// discovery pass silently replace it with an unrelated default.
 				continue
 			}
 		}
@@ -179,6 +175,10 @@ func ListNotebooks() (ret []*Box, err error) {
 		ret = append(ret, box)
 	}
 
+	// Startup checks encrypted notebooks before applying missing UI defaults.
+	if Conf.FileTree == nil {
+		return ret, nil
+	}
 	switch Conf.FileTree.Sort {
 	case util.SortModeNameASC:
 		sort.Slice(ret, func(i, j int) bool {

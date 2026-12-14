@@ -20,6 +20,8 @@ import {openKnowledge} from "../../knowledge";
 import {openNotebookWorkspace} from "../../notebookWorkspace";
 import {openNotebookInbox} from "../../notebookInbox";
 import {openManuscripts} from "../../manuscripts";
+import {openEditorLayout} from "../../editorLayout";
+import {editReusableEmbed} from "../render/reusableEmbed";
 import {openDatabaseCatalog} from "../../databaseCatalog";
 import {openNewWindowById} from "../../window/openNewWindow";
 import {transferBlockRef} from "../../menus/block";
@@ -307,6 +309,18 @@ export const openTitleMenu = (protyle: IProtyle, position: IPosition, from: stri
             click: () => openManuscripts(protyle.notebookId, protyle.block.rootID)
         }).element);
         if (!protyle.disabled) {
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "documentWriting",
+                label: window.scribli.languages.documentWriting,
+                icon: "iconFullWidth",
+                click: () => openEditorLayout(protyle.notebookId, protyle.block.rootID)
+            }).element);
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "reusableEmbed",
+                label: window.scribli.languages.reusableEmbed,
+                icon: "iconLink",
+                click: () => editReusableEmbed(protyle)
+            }).element);
             window.scribli.menus.menu.append(new MenuItem({
                 id: "documentBranches",
                 label: window.scribli.languages.documentBranches,

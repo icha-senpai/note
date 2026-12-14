@@ -39,6 +39,8 @@ import (
 
 type AttributeView struct {
 	projection        bool
+	capturedClocks    map[string]recordClock
+	historicalLookup  func(string) *AttributeView
 	origin            *databaseOrigin
 	Spec              int                `json:"spec"`
 	ID                string             `json:"id"`
@@ -711,6 +713,70 @@ func parseAttributeViewByPathInBox(avJSONPath, boxID string) (ret *AttributeView
 // Renderers may normalize old layouts, regroup rows or repair missing fields.
 // Those changes must never leave a historical or read-only projection.
 func (av *AttributeView) MakeProjection() { av.projection = true }
+
+func (av *AttributeView) IsHistoricalProjection() bool { return av.capturedClocks != nil }
+
+// RelatedDatabase is scoped to the originating render. A partial capture
+// must never substitute a live database, even during a separate filter pass.
+func (db *AttributeView) RelatedDatabase(id string, cache map[string]*AttributeView) *AttributeView {
+	if id == db.ID {
+		return db
+	}
+	if db.IsHistoricalProjection() {
+		if db.historicalLookup == nil {
+			return nil
+		}
+		return db.historicalLookup(id)
+	}
+	if dest := cache[id]; dest != nil {
+		return dest
+	}
+	dest, _ := ParseAttributeView(id)
+	if dest != nil && cache != nil {
+		cache[id] = dest
+	}
+	return dest
+}
+
+func (db *AttributeView) SetHistoricalLookup(lookup func(string) *AttributeView) {
+	db.MakeHistoricalProjection()
+	db.historicalLookup = lookup
+}
+
+type recordClock struct{ created, updated int64 }
+
+// Capture before legacy layout repairs can populate missing dates. A live
+// read-only preview is also a projection, but still follows source blocks.
+func (av *AttributeView) MakeHistoricalProjection() {
+	av.MakeProjection()
+	av.capturedClocks = make(map[string]recordClock)
+	for _, col := range av.KeyValues {
+		if col == nil || col.Key == nil || col.Key.Type != KeyTypeBlock {
+			continue
+		}
+		for _, row := range col.Values {
+			if row != nil && row.Block != nil {
+				av.capturedClocks[row.BlockID] = recordClock{row.Block.Created, row.Block.Updated}
+			}
+		}
+	}
+}
+
+func (av *AttributeView) CapturedClock(itemID string) (created, updated int64, historical bool) {
+	clock := av.capturedClocks[itemID]
+	return clock.created, clock.updated, av.capturedClocks != nil
+}
+
+// Check the captured primary rows, not the sparse column being aggregated.
+// A row without a value is different from a row missing from the capture.
+func (db *AttributeView) HasCapturedRows(ids []string) bool {
+	for _, id := range ids {
+		if _, ok := db.capturedClocks[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
 
 // Historical and unsaved projections have no live file origin.
 func (av *AttributeView) FormulaRevision() string {

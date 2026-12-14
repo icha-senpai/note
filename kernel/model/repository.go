@@ -556,6 +556,7 @@ func OpenRepoSnapshotFile(fileID string) (title, content string, displayInText b
 			return
 		}
 		title = snapshotTree.Root.IALAttr("title")
+		renderCapturedPassages(snapshotTree)
 
 		if !displayInText {
 			renderTree := &parse.Tree{Root: &ast.Node{Type: ast.NodeDocument}}

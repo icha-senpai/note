@@ -22,15 +22,17 @@ import (
 )
 
 type StudyRequest struct {
-	Days     int    `json:"days"`
-	Name     string `json:"name"`
-	BackupID string `json:"backupID"`
-	Plan     string `json:"plan"`
-	Action   string `json:"action"`
-	Revision string `json:"revision"`
-	DeckID   string `json:"deckID"`
-	CardID   string `json:"cardID"`
-	Page     int    `json:"page"`
+	ScheduleRevision string `json:"scheduleRevision"`
+	Rating           int    `json:"rating"`
+	Days             int    `json:"days"`
+	Name             string `json:"name"`
+	BackupID         string `json:"backupID"`
+	Plan             string `json:"plan"`
+	Action           string `json:"action"`
+	Revision         string `json:"revision"`
+	DeckID           string `json:"deckID"`
+	CardID           string `json:"cardID"`
+	Page             int    `json:"page"`
 }
 
 type StudyDeck struct {
@@ -42,14 +44,15 @@ type StudyDeck struct {
 }
 
 type StudyCard struct {
-	ID      string     `json:"id"`
-	DeckID  string     `json:"deckID"`
-	BlockID string     `json:"blockID"`
-	Due     time.Time  `json:"due"`
-	State   riff.State `json:"state"`
-	Reps    int        `json:"reps"`
-	Lapses  int        `json:"lapses"`
-	Reviews int        `json:"reviews"`
+	ScheduleRevision string     `json:"scheduleRevision,omitempty" msgpack:"-"`
+	ID               string     `json:"id"`
+	DeckID           string     `json:"deckID"`
+	BlockID          string     `json:"blockID"`
+	Due              time.Time  `json:"due"`
+	State            riff.State `json:"state"`
+	Reps             int        `json:"reps"`
+	Lapses           int        `json:"lapses"`
+	Reviews          int        `json:"reviews"`
 }
 
 type StudyReview struct {
@@ -65,6 +68,7 @@ type StudyReview struct {
 }
 
 type StudyResult struct {
+	ScheduleRevision string            `json:"scheduleRevision,omitempty"`
 	Index            *StudyIndexStatus `json:"index,omitempty"`
 	Activity         *StudyActivity    `json:"activity,omitempty"`
 	Backups          []StudyBackup     `json:"backups,omitempty"`
@@ -140,10 +144,20 @@ func studyDecode(data []byte, target any) bool {
 }
 
 func (req StudyRequest) Writes() bool {
-	return slices.Contains([]string{"backup", "restore", "reset", "migrate", "rollback_migration", "refresh_index"}, req.Action)
+	return slices.Contains([]string{"review", "backup", "restore", "reset", "migrate", "rollback_migration", "refresh_index"}, req.Action)
 }
 
 func Study(req StudyRequest) (*StudyResult, error) {
+	if req.Action == "review" {
+		if req.Rating < 1 || req.Rating > 4 || req.Revision != "" || !ast.IsNodeIDPattern(req.DeckID) || !ast.IsNodeIDPattern(req.CardID) {
+			return nil, errors.New("supply deckID, cardID, scheduleRevision and rating 1-4; omit collection revision")
+		}
+		after, err := ReviewCurrentFlashcard(req.DeckID, req.CardID, riff.Rating(req.Rating), nil, req.ScheduleRevision, false)
+		if err != nil {
+			return nil, err
+		}
+		return &StudyResult{ChangedSchedules: 1, ScheduleRevision: after}, nil
+	}
 	if req.Action == "preview_reset" || req.Action == "reset" {
 		return studyReset(req)
 	}
@@ -227,6 +241,9 @@ func inspectStudyInto(req StudyRequest, files map[string][]byte, revision string
 					return nil, errors.New("invalid or ambiguous study card")
 				}
 				cards[key] = &StudyCard{ID: key, DeckID: id, BlockID: c.BlockID(), Due: c.C.Due, Reps: c.GetReps(), Lapses: c.GetLapses(), State: c.GetState()}
+				if req.Action == "cards" {
+					cards[key].ScheduleRevision = scheduleRevision(id, c)
+				}
 			}
 		case ".msgpack":
 			var month []*riff.Log

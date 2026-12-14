@@ -1,3 +1,4 @@
+import {openBranches} from "../../history/branches";
 import {
     hasClosestBlock,
     hasClosestByAttribute,
@@ -1577,6 +1578,15 @@ export class Gutter {
                         flashcard: false,
                     });
                 }
+            }).element);
+        }
+        if (!isEmbedMenu && !protyle.disabled && ["NodeParagraph", "NodeHeading"].includes(type)) {
+            const block = nodeElement.getAttribute("data-node-id");
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "branchDiscuss",
+                icon: "iconEdit",
+                label: window.scribli.languages.writingDiscussion,
+                click: () => openBranches(protyle.block.rootID, protyle.notebookId, "", block)
             }).element);
         }
         this.appendAddToDatabaseMenu(protyle, nodeElement);

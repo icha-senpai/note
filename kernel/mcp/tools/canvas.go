@@ -36,6 +36,10 @@ var CanvasTool = &Tool{
 		Properties: map[string]Property{
 			"action":   {Type: "string", Description: "Operation", Enum: []string{"create", "create_and_embed", "list", "get", "update", "delete", "add_node", "add_scribli_node", "add_edge", "style"}},
 			"revision": {Type: "string", Description: "Revision from get. Required for style; optional compare-and-save for update and additions."},
+			"search":   {Type: "string", Description: "list: case-insensitive title or board ID substring."},
+			"page":     {Type: "integer", Description: "list: 1-based page. Use nextPage with the returned scan and same search and pageSize."},
+			"pageSize": {Type: "integer", Description: "list: 1-100 boards. Paging defaults to 25; omit both page and pageSize for all matches."},
+			"scan":     {Type: "string", Description: "list: required after page one. Restart from page one without scan if the library changes."},
 			"style": {Type: "object", Description: "Patch one node or connector by ID. Omitted properties are preserved.", Properties: map[string]Property{
 				"node": {Type: "string"}, "edge": {Type: "string"}, "shape": {Type: "string", Enum: []string{"card", "round", "ellipse", "diamond"}},
 				"label": {Type: "string"}, "fromEnd": {Type: "string", Enum: []string{"none", "arrow"}}, "toEnd": {Type: "string", Enum: []string{"none", "arrow"}},
@@ -181,7 +185,7 @@ func canvasHandler(args map[string]any) (result CallToolResult, callErr error) {
 	case "create":
 		return canvasCreate(args, scope)
 	case "list":
-		return canvasList(scope)
+		return canvasList(scope, args)
 	case "get":
 		return canvasGet(args, scope)
 	case "update":
@@ -298,16 +302,34 @@ func canvasCreateAndEmbed(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasList(scope model.CanvasStorage) (CallToolResult, error) {
+func canvasList(scope model.CanvasStorage, args map[string]any) (CallToolResult, error) {
+	var q struct {
+		Search   string
+		Scan     string
+		Page     int
+		PageSize int
+	}
+	raw, err := json.Marshal(args)
+	if err != nil || json.Unmarshal(raw, &q) != nil || len(q.Search) > 512 || q.Page < 0 || q.Page > 1000000 || q.PageSize < 0 || q.PageSize > 100 {
+		return errorResult("invalid Canvas search or page size"), nil
+	}
+	if q.Page > 1 && q.Scan == "" {
+		return errorResult("continue with the Canvas library scan from page one"), nil
+	}
+	paged := q.Page != 0 || q.PageSize != 0
+	if paged && q.PageSize == 0 {
+		q.PageSize = 25
+	}
+	q.Page = max(q.Page, 1)
+	query := strings.ToLower(strings.TrimSpace(q.Search))
+	digest := sha256.New()
+	fmt.Fprintf(digest, "%q:%d:%q", scope, q.PageSize, query)
 	dir, err := scope.Directory()
 	if err != nil {
 		return errorResult("list canvas error: " + err.Error()), nil
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return structuredTextResult("no canvases found", map[string]any{"action": "list", "count": 0, "items": []map[string]any{}}), nil
-		}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errorResult("list canvas error: " + err.Error()), nil
 	}
 
@@ -317,12 +339,39 @@ func canvasList(scope model.CanvasStorage) (CallToolResult, error) {
 			continue
 		}
 		id := strings.TrimSuffix(entry.Name(), ".canvas")
-		canvas, readErr := readCanvas(scope, id)
-		if readErr != nil {
-			items = append(items, map[string]any{"id": id, "error": readErr.Error()})
+		data, readErr := scope.Read(id)
+		var summary *struct {
+			Scribli struct {
+				Title   string
+				Updated string
+			}
+			Nodes []struct{}
+			Edges []struct{}
+		}
+		if readErr == nil {
+			readErr = json.Unmarshal(data, &summary)
+		}
+		if summary == nil {
+			readErr = errors.New("invalid Canvas data")
+		}
+		if !strings.Contains(strings.ToLower(id), query) && (readErr != nil || !strings.Contains(strings.ToLower(summary.Scribli.Title), query)) {
 			continue
 		}
-		items = append(items, canvasSummary(id, canvas))
+		// Directory order is stable. Include board bytes, not just timestamps:
+		// multiple edits can have the same second, title and item counts.
+		fmt.Fprintf(digest, "%q:%x:%t", id, sha256.Sum256(data), readErr == nil)
+		if readErr != nil {
+			items = append(items, map[string]any{"id": id, "error": "unavailable Canvas data"})
+			continue
+		}
+		items = append(items, map[string]any{"id": id, "title": summary.Scribli.Title, "updated": summary.Scribli.Updated, "nodes": len(summary.Nodes), "edges": len(summary.Edges)})
+	}
+	if _, err = scope.Directory(); err != nil {
+		return errorResult(err.Error()), nil
+	}
+	scan := fmt.Sprintf("%x", digest.Sum(nil))
+	if q.Scan != "" && q.Scan != scan {
+		return errorResult("Canvas library changed; refresh from page one"), nil
 	}
 	sort.Slice(items, func(i, j int) bool {
 		left := fmt.Sprintf("%v", items[i]["updated"])
@@ -333,12 +382,25 @@ func canvasList(scope model.CanvasStorage) (CallToolResult, error) {
 		if right == "" || right == "<nil>" {
 			right = fmt.Sprintf("%v", items[j]["id"])
 		}
+		if left == right {
+			return items[i]["id"].(string) < items[j]["id"].(string)
+		}
 		return left > right
 	})
+	total, nextPage := len(items), 0
+	if paged {
+		start := min(total, (q.Page-1)*q.PageSize)
+		end := min(total, start+q.PageSize)
+		if end < total {
+			nextPage = q.Page + 1
+		}
+		items = items[start:end]
+	}
 	return structuredTextResult(fmt.Sprintf("%d canvas(es) found", len(items)), map[string]any{
 		"action": "list",
-		"count":  len(items),
-		"items":  items,
+		"scan":   scan, "total": total, "nextPage": nextPage,
+		"count": len(items),
+		"items": items,
 	}), nil
 }
 
@@ -867,17 +929,6 @@ func mergeScribliCanvasMetadata(raw any, updates map[string]any) map[string]any 
 		next[k] = v
 	}
 	return next
-}
-
-func canvasSummary(id string, canvas map[string]any) map[string]any {
-	metadata, _ := canvas["scribli"].(map[string]any)
-	return map[string]any{
-		"id":      id,
-		"title":   metadata["title"],
-		"updated": metadata["updated"],
-		"nodes":   len(canvasArray(canvas["nodes"])),
-		"edges":   len(canvasArray(canvas["edges"])),
-	}
 }
 
 func cloneJSONMap(m map[string]any) map[string]any {

@@ -30,6 +30,7 @@ type DatabaseBatch struct {
 	action         DatabaseAction
 	source         string
 	journal        string
+	slot           string
 	recordRevision string
 	Schema         *DatabaseFieldEdit `json:"schema,omitempty"`
 	manage         bool
@@ -73,6 +74,69 @@ type databaseRecovery struct {
 	Changes          []DatabaseDelta    `json:"changes"`
 }
 
+// A receipt-only run advances the file revision without changing any cells.
+// Keep both sides of the pending replacement valid so a crash before the
+// native write cannot strand the previous undo. Never follow a chain.
+type receiptRecovery struct {
+	Database string `json:"database"`
+	Before   string `json:"before"`
+	After    string `json:"after"`
+	Base     string `json:"base"`
+	Digest   string `json:"digest"`
+}
+
+func (ref receiptRecovery) digest() string {
+	return resourceHash([]byte(ref.Database + ":" + ref.Before + ":" + ref.After + ":" + ref.Base))
+}
+
+func recoveryRevision(dir, box, id, revision string) (string, error) {
+	path := filepath.Join(dir, revision+".json")
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return revision, err
+	}
+	path = filepath.Join(dir, "receipts-"+id+".json")
+	if util.IsSymlinkPath(path) {
+		return "", errors.New("invalid receipt recovery path")
+	}
+	data, err := readKnowledgeData(path, box)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var ref receiptRecovery
+	if json.Unmarshal(data, &ref) != nil || ref.Database != id || !validCheckpointHash(ref.Base) || ref.Digest != ref.digest() {
+		return "", errors.New("invalid receipt recovery data")
+	}
+	if revision != ref.Before && revision != ref.After {
+		return "", nil
+	}
+	return ref.Base, nil
+}
+
+func carryReceiptRecovery(dir, box, id, before, after string) error {
+	base, err := recoveryRevision(dir, box, id, before)
+	if err != nil || base == "" {
+		return err
+	}
+	path := filepath.Join(dir, "receipts-"+id+".json")
+	if util.IsSymlinkPath(path) {
+		return errors.New("invalid receipt recovery path")
+	}
+	ref := receiptRecovery{Database: id, Before: before, After: after, Base: base}
+	ref.Digest = ref.digest()
+	data, err := json.Marshal(ref)
+	if err != nil {
+		return err
+	}
+	data, err = knowledgeCrypt(box, data, true)
+	if err != nil {
+		return err
+	}
+	return gulu.File.WriteFileSafer(path, data, 0600)
+}
+
 func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseBatchResult, error) {
 	scope := ""
 	if IsEncryptedBox(box) {
@@ -105,17 +169,26 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		if b.action.ID != b.ActionID || b.Schema != nil || b.Undo || len(b.Changes) != 0 || b.recordRevision != "" {
 			return nil, errors.New("review database actions separately")
 		}
+		if b.action.Trigger == "schedule" {
+			if apply && (b.slot == "" || b.action.Disabled) {
+				return nil, errors.New("scheduled actions run only on the notebook clock")
+			}
+			copyBatch := *b
+			copyBatch.action.Disabled = false
+			b = &copyBatch
+		}
 		changes, err := b.action.changes(raw, id, b.ItemID)
 		if err != nil {
 			return nil, err
 		}
-		if len(changes) == 0 {
+		if len(changes) == 0 && b.action.Trigger != "schedule" {
 			return &DatabaseBatchResult{Revision: b.Revision, Changes: []DatabaseDelta{}}, nil
 		}
 		copyBatch := *b
 		b = &copyBatch
 		b.Changes = changes
 		execution = &DatabaseExecution{ID: ast.NewNodeID(), ActionID: b.ActionID, Time: time.Now().UTC(), Trigger: b.action.Trigger, Source: b.source, Count: len(changes)}
+		execution.Slot = b.slot
 	}
 	if b.Schema != nil {
 		if b.Undo || len(b.Changes) > 0 {
@@ -148,7 +221,14 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		if len(b.Changes) != 0 {
 			return nil, errors.New("undo must not contain changes")
 		}
-		path := filepath.Join(dir, b.Revision+".json")
+		base, err := recoveryRevision(dir, box, id, b.Revision)
+		if err != nil {
+			return nil, err
+		}
+		if base == "" {
+			return nil, errors.New("no batch to undo at this revision")
+		}
+		path := filepath.Join(dir, base+".json")
 		if util.IsSymlinkPath(path) {
 			return nil, errors.New("invalid recovery file")
 		}
@@ -161,7 +241,7 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 			return nil, err
 		}
 		var prior databaseRecovery
-		if json.Unmarshal(data, &prior) != nil || prior.Database != id || prior.Revision != b.Revision || resourceHash(prior.Original) != prior.OriginalRevision {
+		if json.Unmarshal(data, &prior) != nil || prior.Database != id || prior.Revision != base || resourceHash(prior.Original) != prior.OriginalRevision {
 			return nil, errors.New("invalid database recovery data")
 		}
 		next = prior.Original
@@ -170,12 +250,19 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 				return nil, errors.New("automation undo requires manage access")
 			}
 			execution = &DatabaseExecution{ID: ast.NewNodeID(), ActionID: prior.Execution.ActionID, Time: time.Now().UTC(), Trigger: "undo", Source: b.source, Count: len(prior.Changes), UndoOf: prior.Execution.ID}
+		} else if base != b.Revision {
+			next, err = keepExecutionHistory(next, raw)
+			if err != nil {
+				return nil, err
+			}
 		}
 		res.FieldID = prior.FieldID
 		res.Plan = resourceHash(append(planData, data...))
 		for _, d := range prior.Changes {
 			res.Changes = append(res.Changes, DatabaseDelta{d.ItemID, d.KeyID, d.After, d.Before})
 		}
+	} else if execution != nil && len(b.Changes) == 0 {
+		next = raw
 	} else if b.Transfer != nil {
 		next, res.Changes, err = prepareTransfer(raw, db, b.Transfer, apply)
 		if err != nil {
@@ -222,7 +309,7 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 	if apply && b.Plan != res.Plan {
 		return nil, errors.New("preview this exact batch before applying")
 	}
-	if !apply || len(res.Changes) == 0 {
+	if !apply || len(res.Changes) == 0 && b.slot == "" {
 		return res, nil
 	}
 	if execution != nil {
@@ -232,7 +319,12 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		}
 	}
 	revision := resourceHash(next)
-	if !b.Undo {
+	if b.slot != "" && len(res.Changes) == 0 {
+		if err = carryReceiptRecovery(dir, box, id, b.Revision, revision); err != nil {
+			return nil, err
+		}
+	}
+	if !b.Undo && len(res.Changes) > 0 {
 		data, err := json.Marshal(databaseRecovery{Execution: execution, FieldID: res.FieldID, OriginalRevision: b.Revision, Database: id, Revision: revision, Original: raw, Changes: res.Changes})
 		if err != nil {
 			return nil, err
@@ -433,7 +525,7 @@ func batchOptions(key *av.Key, old json.RawMessage, names []any) (json.RawMessag
 	return json.Marshal(next)
 }
 
-// Patch only selected scalar payloads. Keep unrelated native JSON, including
+// Patch selected scalar payloads and their record clocks. Keep unrelated native JSON, including
 // future field types and exact numeric IDs, out of the typed re-encoder.
 func prepareDatabaseCells(raw []byte, db *av.AttributeView, changes []DatabaseCellChange) ([]byte, []DatabaseDelta, error) {
 	if len(changes) == 0 || len(changes) > 10000 {
@@ -574,6 +666,46 @@ func prepareDatabaseCells(raw []byte, db *av.AttributeView, changes []DatabaseCe
 			}
 		}
 		columns[i]["values"], _ = json.Marshal(kept)
+	}
+	if len(deltas) == 0 {
+		return raw, deltas, nil
+	}
+	// Native edits advance both the membership clock and the block timestamp
+	// used by detached calendars. Bound documents keep their own source clock.
+	touched := make(map[string]bool, len(deltas))
+	for _, delta := range deltas {
+		touched[delta.ItemID] = true
+	}
+	stamp, _ := json.Marshal(now)
+	for i, col := range db.KeyValues {
+		if col.Key.Type != av.KeyTypeBlock {
+			continue
+		}
+		var values []json.RawMessage
+		if json.Unmarshal(columns[i]["values"], &values) != nil || len(values) != len(col.Values) {
+			return nil, nil, errors.New("invalid record timestamps")
+		}
+		for j, row := range col.Values {
+			if !touched[row.BlockID] {
+				continue
+			}
+			var entry, block object
+			if err := json.Unmarshal(values[j], &entry); err != nil {
+				return nil, nil, err
+			}
+			clock := av.Value{CreatedAt: row.CreatedAt}
+			clock.SetUpdatedAt(now)
+			entry["updatedAt"], _ = json.Marshal(clock.UpdatedAt)
+			if row.Block != nil {
+				if err := json.Unmarshal(entry["block"], &block); err != nil {
+					return nil, nil, err
+				}
+				block["updated"] = stamp
+				entry["block"], _ = json.Marshal(block)
+			}
+			values[j], _ = json.Marshal(entry)
+		}
+		columns[i]["values"], _ = json.Marshal(values)
 	}
 	root["keyValues"], _ = json.Marshal(columns)
 	next, err := json.Marshal(root)

@@ -346,6 +346,11 @@ export const getPadding = (protyle: IProtyle) => {
     }
     if (!isMobile()) {
         let isFullWidth = protyle.wysiwyg.element.getAttribute(Constants.CUSTOM_SY_FULLWIDTH);
+        const width = ({narrow: 560, standard: 760, wide: 1080} as Record<string, number>)[protyle.element.dataset.writingWidth];
+        if (!isFullWidth && width) {
+            const margin = Math.ceil((protyle.element.clientWidth - width) / 2);
+            return {left: Math.max(24, margin), right: Math.max(16, margin), bottom, top: 16};
+        }
         if (!isFullWidth) {
             isFullWidth = window.scribli.config.editor.fullWidth ? "true" : "false";
         }

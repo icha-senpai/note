@@ -17,6 +17,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -123,6 +124,22 @@ func SetFlashcardsDueTime(cardDues []*SetFlashcardDueTime) (err error) {
 }
 
 func ResetFlashcards(typ, id, deckID string, blockIDs []string) error {
+	return resetFlashcards(typ, id, deckID, blockIDs, nil)
+}
+
+type CardReset struct {
+	CardID           string
+	ScheduleRevision string
+}
+
+func ResetCurrentFlashcard(deckID, blockID string, reset *CardReset) error {
+	if reset == nil || reset.ScheduleRevision == "" || !ast.IsNodeIDPattern(reset.CardID) || !ast.IsNodeIDPattern(deckID) || !ast.IsNodeIDPattern(blockID) {
+		return errors.New("select one card and its current schedule")
+	}
+	return resetFlashcards("", "", deckID, []string{blockID}, reset)
+}
+
+func resetFlashcards(typ, id, deckID string, blockIDs []string, reset *CardReset) error {
 	FlushTxQueue()
 	release, err := util.TryWorkspaceWrite()
 	if err != nil {
@@ -182,11 +199,18 @@ func ResetFlashcards(typ, id, deckID string, blockIDs []string) error {
 		if len(selected) == 0 {
 			selected = d.GetBlockIDs()
 		}
-		for _, card := range d.GetCardsByBlockIDs(selected) {
+		cards := d.GetCardsByBlockIDs(selected)
+		if reset != nil && (len(cards) != 1 || cards[0].ID() != reset.CardID || scheduleRevision(key, cards[0]) != reset.ScheduleRevision) {
+			return errors.New("study card changed; refresh before resetting")
+		}
+		for _, card := range cards {
 			if _, e = studyBlockRoots([]string{card.BlockID()}); e != nil {
 				return e
 			}
 			tx.study.reset(key, card)
+			if reset != nil {
+				reset.ScheduleRevision = scheduleRevision(key, card)
+			}
 		}
 	}
 	if err = tx.study.install(); err != nil {
@@ -468,7 +492,43 @@ var (
 	skipCardCache = map[string]riff.Card{}
 )
 
-func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs []string) (err error) {
+// NextDues are volatile UI predictions, not part of the persisted schedule.
+func scheduleRevision(deckID string, card riff.Card) string {
+	schedule := *card.Impl().(*fsrs.Card)
+	schedule.Due = schedule.Due.UTC()
+	schedule.LastReview = schedule.LastReview.UTC()
+	data, err := json.Marshal([]any{deckID, card.ID(), card.BlockID(), schedule})
+	if err != nil {
+		return ""
+	}
+	return resourceHash(data)
+}
+
+type reviewedSchedule struct {
+	riff.Card
+	after string
+}
+
+func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs []string) error {
+	return reviewFlashcard(deckID, cardID, rating, reviewedCardIDs, "", false, nil)
+}
+
+func ReviewCurrentFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs []string, expected string, correction bool) (string, error) {
+	if expected == "" {
+		return "", errors.New("refresh the card schedule before rating")
+	}
+	var after string
+	err := reviewFlashcard(deckID, cardID, rating, reviewedCardIDs, expected, correction, &after)
+	if err != nil {
+		return "", err
+	}
+	return after, nil
+}
+
+func reviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs []string, expected string, correction bool, after *string) (err error) {
+	if util.ReadOnly {
+		return errors.New("workspace is read-only")
+	}
 	if rating < riff.Again || rating > riff.Easy {
 		return errors.New("invalid deck or review rating")
 	}
@@ -498,11 +558,17 @@ func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs 
 		return errors.New("study source unavailable")
 	}
 
-	original := reviewCardCache[cardID]
-	if original != nil {
-		if original.BlockID() != card.BlockID() {
-			return errors.New("study card changed")
+	current := scheduleRevision(deckID, card)
+	cached, _ := reviewCardCache[cardID].(*reviewedSchedule)
+	if current == "" || expected != "" && current != expected {
+		return errors.New("study card changed; refresh before rating")
+	}
+	var original riff.Card
+	if correction || expected == "" && cached != nil {
+		if cached == nil || cached.after != current {
+			return errors.New("study card changed; reopen the review session")
 		}
+		original = cached.Card
 		copy := original.Clone()
 		if copy == nil {
 			return errors.New("cannot stage study review")
@@ -517,6 +583,10 @@ func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs 
 	if err = tx.study.appendReview(deck.Review(cardID, rating)); err != nil {
 		return err
 	}
+	next := scheduleRevision(deckID, deck.GetCard(cardID))
+	if next == "" {
+		return errors.New("invalid resulting study schedule")
+	}
 	tx.study.dirty[deckID] = true
 	if err = tx.study.install(); err != nil {
 		return err
@@ -528,8 +598,21 @@ func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs 
 	defer syncLock.Unlock()
 	defer deckLock.Unlock()
 	IncSync()
-	reviewCardCache[cardID] = original
+	if after != nil {
+		*after = next
+	}
 	delete(skipCardCache, cardID)
+	if expected != "" && reviewedCardIDs == nil {
+		// An independent review must not reset another session's correction cache.
+		delete(reviewCardCache, cardID)
+		return nil
+	}
+	reviewCardCache[cardID] = &reviewedSchedule{Card: original, after: next}
+	if expected != "" {
+		// A back-step within the displayed batch can still correct the
+		// previous answer even when every other due card is already on screen.
+		return nil
+	}
 
 	// Only session counts are needed here; do not format every pending
 	// card's intervals after the review has already committed.
@@ -561,14 +644,15 @@ func SkipReviewFlashcard(deckID, cardID string) (err error) {
 }
 
 type Flashcard struct {
-	DeckID     string                 `json:"deckID"`
-	CardID     string                 `json:"cardID"`
-	BlockID    string                 `json:"blockID"`
-	Lapses     int                    `json:"lapses"`
-	Reps       int                    `json:"reps"`
-	State      riff.State             `json:"state"`
-	LastReview int64                  `json:"lastReview"`
-	NextDues   map[riff.Rating]string `json:"nextDues"`
+	ScheduleRevision string                 `json:"scheduleRevision"`
+	DeckID           string                 `json:"deckID"`
+	CardID           string                 `json:"cardID"`
+	BlockID          string                 `json:"blockID"`
+	Lapses           int                    `json:"lapses"`
+	Reps             int                    `json:"reps"`
+	State            riff.State             `json:"state"`
+	LastReview       int64                  `json:"lastReview"`
+	NextDues         map[riff.Rating]string `json:"nextDues"`
 }
 
 func newFlashcard(card riff.Card, deckID string, now time.Time) *Flashcard {
@@ -578,14 +662,15 @@ func newFlashcard(card riff.Card, deckID string, now time.Time) *Flashcard {
 	}
 
 	return &Flashcard{
-		DeckID:     deckID,
-		CardID:     card.ID(),
-		BlockID:    card.BlockID(),
-		Lapses:     card.GetLapses(),
-		Reps:       card.GetReps(),
-		State:      card.GetState(),
-		LastReview: card.GetLastReview().UnixMilli(),
-		NextDues:   nextDues,
+		ScheduleRevision: scheduleRevision(deckID, card),
+		DeckID:           deckID,
+		CardID:           card.ID(),
+		BlockID:          card.BlockID(),
+		Lapses:           card.GetLapses(),
+		Reps:             card.GetReps(),
+		State:            card.GetState(),
+		LastReview:       card.GetLastReview().UnixMilli(),
+		NextDues:         nextDues,
 	}
 }
 

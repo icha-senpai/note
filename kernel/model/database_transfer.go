@@ -21,13 +21,15 @@ import (
 )
 
 type DatabaseTransfer struct {
-	Mode       string   `json:"mode"`
-	Format     string   `json:"format"`
-	Data       string   `json:"data,omitempty"`
-	Match      string   `json:"match,omitempty"`
-	Fields     []string `json:"fields,omitempty"`
-	ClearBlank bool     `json:"clearBlank,omitempty"`
-	Encoded    bool     `json:"encoded,omitempty"`
+	IncludeFormulas  bool     `json:"includeFormulas,omitempty"`
+	IncludeRelations bool     `json:"includeRelations,omitempty"`
+	Mode             string   `json:"mode"`
+	Format           string   `json:"format"`
+	Data             string   `json:"data,omitempty"`
+	Match            string   `json:"match,omitempty"`
+	Fields           []string `json:"fields,omitempty"`
+	ClearBlank       bool     `json:"clearBlank,omitempty"`
+	Encoded          bool     `json:"encoded,omitempty"`
 }
 
 type TransferResult struct {
@@ -50,6 +52,9 @@ func (q *DatabaseTransfer) delimiter() (rune, error) {
 }
 
 func (q *DatabaseTransfer) parse() ([][]string, error) {
+	if q.IncludeFormulas || q.IncludeRelations {
+		return nil, errors.New("formula and relationship snapshots are export only")
+	}
 	comma, err := q.delimiter()
 	if err != nil {
 		return nil, err
@@ -172,6 +177,38 @@ func transferColumns(db *av.AttributeView) (*av.KeyValues, map[string]*av.KeyVal
 	return primary, cols, nil
 }
 
+func snapshotHeader(header string) bool {
+	parts := strings.SplitN(header, ":", 4)
+	return len(parts) == 4 && parts[0] == "scribli" && (parts[1] == "formula" || parts[1] == "error" || parts[1] == "links") && ast.IsNodeIDPattern(parts[2])
+}
+
+func transferHeader(name string) string {
+	if snapshotHeader(name) {
+		raw, _ := json.Marshal(name)
+		return "'" + string(raw)
+	}
+	return transferText(name)
+}
+
+// Export stored destinations, not cached display values or linked notebook contents.
+func transferLinks(key *av.Key, v *av.Value) (string, error) {
+	if v.Relation == nil || len(v.Relation.BlockIDs) == 0 {
+		return "[]", nil
+	}
+	if key.Relation == nil || !ast.IsNodeIDPattern(key.Relation.AvID) {
+		return "", errors.New("missing relationship database ID")
+	}
+	links := make([]string, 0, len(v.Relation.BlockIDs))
+	for _, id := range v.Relation.BlockIDs {
+		if !ast.IsNodeIDPattern(id) {
+			return "", errors.New("invalid linked record ID")
+		}
+		links = append(links, "record:"+key.Relation.AvID+":"+id)
+	}
+	data, err := json.Marshal(links)
+	return string(data), err
+}
+
 func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResult, error) {
 	q := b.Transfer
 	comma, err := q.delimiter()
@@ -191,6 +228,10 @@ func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResu
 		}
 		t.Headers, t.Rows = rows[0], len(rows)-1
 		for _, name := range t.Headers {
+			if snapshotHeader(name) {
+				t.Fields = append(t.Fields, "")
+				continue
+			}
 			var ids []string
 			if name == "itemID" {
 				ids = append(ids, "itemID")
@@ -199,7 +240,7 @@ func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResu
 				ids = append(ids, "title")
 			}
 			for _, c := range db.KeyValues {
-				if recordScalar(c.Key) && c.Key.Formula == "" && (transferText(c.Key.Name) == name || c.Key.ID == name) {
+				if recordScalar(c.Key) && c.Key.Formula == "" && (transferHeader(c.Key.Name) == name || c.Key.ID == name) {
 					ids = append(ids, c.Key.ID)
 				}
 			}
@@ -211,16 +252,35 @@ func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResu
 		}
 		return result, nil
 	}
+	if q.IncludeFormulas {
+		if _, err = projectDatabaseFormulas(db, ""); err != nil {
+			return nil, err
+		}
+	}
 	t.Rows = len(primary.Values)
 	t.Headers = []string{"itemID", "title"}
 	t.Fields = []string{"itemID", "title"}
-	var values []map[string]string
+	type column struct {
+		cells   map[string]string
+		missing string
+	}
+	var values []column
 	for _, col := range db.KeyValues {
-		if !recordScalar(col.Key) || col.Key.Formula != "" {
+		formula := col.Key.Formula != ""
+		relation := col.Key.Type == av.KeyTypeRelation
+		header, field, missing := transferHeader(col.Key.Name), col.Key.ID, ""
+		var failures map[string]string
+		switch {
+		case formula && q.IncludeFormulas:
+			header, field = "scribli:formula:"+field+":"+header, ""
+			failures = map[string]string{}
+		case relation && q.IncludeRelations:
+			header, field, missing = "scribli:links:"+field+":"+header, "", "[]"
+		case formula || !recordScalar(col.Key):
 			continue
 		}
-		t.Headers = append(t.Headers, transferText(col.Key.Name))
-		t.Fields = append(t.Fields, col.Key.ID)
+		t.Headers = append(t.Headers, header)
+		t.Fields = append(t.Fields, field)
 		cells := map[string]string{}
 		for _, v := range col.Values {
 			if v == nil || v.Type != col.Key.Type {
@@ -228,6 +288,18 @@ func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResu
 			}
 			if _, ok := cells[v.BlockID]; ok {
 				return nil, errors.New("ambiguous database cell")
+			}
+			if relation {
+				cells[v.BlockID], err = transferLinks(col.Key, v)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if formula && v.FormulaError != "" {
+				failures[v.BlockID] = transferText(v.FormulaError)
+				cells[v.BlockID] = ""
+				continue
 			}
 			val := batchValue(v)
 			switch x := val.(type) {
@@ -243,7 +315,12 @@ func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResu
 				cells[v.BlockID] = string(data)
 			}
 		}
-		values = append(values, cells)
+		values = append(values, column{cells, missing})
+		if formula {
+			t.Headers = append(t.Headers, "scribli:error:"+col.Key.ID+":"+transferText(col.Key.Name))
+			t.Fields = append(t.Fields, "")
+			values = append(values, column{cells: failures})
+		}
 	}
 	var buf strings.Builder
 	w := csv.NewWriter(&buf)
@@ -254,7 +331,11 @@ func inspectTransfer(db *av.AttributeView, b *DatabaseBatch) (*DatabaseBatchResu
 	for _, row := range primary.Values {
 		line := []string{row.BlockID, transferText(row.Block.Content)}
 		for _, col := range values {
-			line = append(line, col[row.BlockID])
+			value, ok := col.cells[row.BlockID]
+			if !ok {
+				value = col.missing
+			}
+			line = append(line, value)
 		}
 		if err = w.Write(line); err != nil {
 			return nil, err
@@ -291,6 +372,9 @@ func prepareTransfer(raw []byte, db *av.AttributeView, q *DatabaseTransfer, appl
 	for i, id := range q.Fields {
 		if id == "" {
 			continue
+		}
+		if snapshotHeader(rows[0][i]) {
+			return nil, nil, errors.New("ignore read-only snapshot columns when importing")
 		}
 		if _, ok := positions[id]; ok {
 			return nil, nil, errors.New("duplicate mapped field")

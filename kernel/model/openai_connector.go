@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 
 // Grants belong to this running workspace only, never to the synced journal.
 type OpenAIGrant struct {
+	Document  string    `json:"document,omitempty"`
 	Notebook  string    `json:"notebook"`
 	Expires   time.Time `json:"expires"`
 	workspace string
@@ -62,12 +64,23 @@ func connectorControl(req KnowledgeRequest, access KnowledgeAccess) (*KnowledgeR
 		delete(connectorGrants.byBox, box)
 		return res, nil
 	}
-	if req.Action == "openai_grant" {
+	if req.Action == "openai_grant" || req.Action == "openai_grant_document" {
 		if !access.allows("mcp", "get") {
 			return nil, errors.New("enable notebook MCP read access first")
 		}
+		if req.Action == "openai_grant_document" {
+			if !ast.IsNodeIDPattern(req.Document) {
+				return nil, ErrInvalidID
+			}
+			bt := treenode.GetBlockTreeInBox(req.Document, box)
+			if bt == nil || bt.BoxID != box || bt.RootID != req.Document || bt.ID != req.Document {
+				return nil, ErrBlockNotFound
+			}
+		} else if req.Document != "" {
+			return nil, errors.New("use document-only consent for a single document")
+		}
 		token := "scribli_local_" + rand.Text() + rand.Text()
-		connectorGrants.byBox[box] = OpenAIGrant{Notebook: box, workspace: util.DataDir, epoch: util.WorkspaceEpoch(), Expires: time.Now().UTC().Add(time.Hour), digest: sha256.Sum256([]byte(token))}
+		connectorGrants.byBox[box] = OpenAIGrant{Notebook: box, Document: req.Document, workspace: util.DataDir, epoch: util.WorkspaceEpoch(), Expires: time.Now().UTC().Add(time.Hour), digest: sha256.Sum256([]byte(token))}
 		res.ConnectorToken = token
 	}
 	if grant := connectorGrants.byBox[box]; grant.active() {
@@ -84,6 +97,32 @@ type ConnectorDocument struct {
 }
 
 var errConnectorUnavailable = errors.New("notebook connection unavailable")
+
+// Render a private parse without expanding live or pinned passages. A
+// document grant must never read another document to complete its export.
+func connectorDocumentText(bt *treenode.BlockTree) (string, error) {
+	raw, err := readCurrentDocVersionDataLocked(bt)
+	if err != nil {
+		return "", err
+	}
+	tree, err := parseDocVersionTree(raw, "")
+	if err != nil || tree.Root.ID != bt.ID {
+		return "", errConnectorUnavailable
+	}
+	var embeds []*ast.Node
+	ast.Walk(tree.Root, func(n *ast.Node, enter bool) ast.WalkStatus {
+		if enter && n.Type == ast.NodeBlockQueryEmbed {
+			embeds = append(embeds, n)
+			return ast.WalkSkipChildren
+		}
+		return ast.WalkContinue
+	})
+	for _, n := range embeds {
+		n.Unlink()
+	}
+	text, _, err := renderSectionTree(tree, bt, bt.ID, bt.BoxID, nil)
+	return text, err
+}
 
 // Read under the same lifecycle and journal locks as desktop knowledge reads.
 // The notebook is selected solely by the grant, never by a tool argument.
@@ -109,11 +148,11 @@ func (g OpenAIGrant) Documents(query, id string) ([]ConnectorDocument, error) {
 	if !valid() {
 		return nil, errConnectorUnavailable
 	}
-	path, err := knowledgePath(box)
+	journalPath, err := knowledgePath(box)
 	if err != nil || IsEncryptedBox(box) && !IsBoxUnlocked(box) {
 		return nil, errConnectorUnavailable
 	}
-	j, err := readKnowledge(path, box)
+	j, err := readKnowledge(journalPath, box)
 	if err != nil {
 		return nil, errConnectorUnavailable
 	}
@@ -122,10 +161,14 @@ func (g OpenAIGrant) Documents(query, id string) ([]ConnectorDocument, error) {
 		return nil, errConnectorUnavailable
 	}
 	doc := func(bt *treenode.BlockTree) ConnectorDocument {
-		return ConnectorDocument{ID: bt.ID, Title: bt.HPath, URL: "scribli://blocks/" + bt.ID}
+		title := bt.HPath
+		if g.Document != "" {
+			title = path.Base(title)
+		}
+		return ConnectorDocument{ID: bt.ID, Title: title, URL: "scribli://blocks/" + bt.ID}
 	}
 	if id != "" {
-		if !ast.IsNodeIDPattern(id) {
+		if !ast.IsNodeIDPattern(id) || g.Document != "" && id != g.Document {
 			return nil, ErrBlockNotFound
 		}
 		bt := treenode.GetBlockTreeInBox(id, box)
@@ -133,7 +176,11 @@ func (g OpenAIGrant) Documents(query, id string) ([]ConnectorDocument, error) {
 			return nil, ErrBlockNotFound
 		}
 		d := doc(bt)
-		d.Text, _, err = (&knowledgeState{}).sectionSource(box, id)
+		if g.Document != "" {
+			d.Text, err = connectorDocumentText(bt)
+		} else {
+			d.Text, _, err = (&knowledgeState{}).sectionSource(box, id)
+		}
 		if err != nil || !valid() {
 			return nil, errConnectorUnavailable
 		}
@@ -147,6 +194,17 @@ func (g OpenAIGrant) Documents(query, id string) ([]ConnectorDocument, error) {
 		return nil, errors.New("enter a document title or path")
 	}
 	results := []ConnectorDocument{}
+	if g.Document != "" {
+		bt := treenode.GetBlockTreeInBox(g.Document, box)
+		if bt == nil || bt.BoxID != box || bt.ID != g.Document || bt.RootID != g.Document || !valid() {
+			return nil, errConnectorUnavailable
+		}
+		d := doc(bt)
+		if strings.Contains(strings.ToLower(d.Title), query) {
+			results = append(results, d)
+		}
+		return results, nil
+	}
 	seen := map[string]bool{}
 	for _, bt := range treenode.GetBlockTreesByBoxID(box) {
 		if bt.BoxID == box && bt.ID == bt.RootID && !seen[bt.ID] && strings.Contains(strings.ToLower(bt.HPath), query) {

@@ -78,9 +78,9 @@ func preserveDatabaseFields(before, after []byte, compact bool) ([]byte, error) 
 	return json.MarshalIndent(current, "", "\t")
 }
 
-// Keep unrecognized properties attached to their rule IDs when the
-// editor changes priority or replaces a known filter.
-func MergeColorRules(before any, rules []*ConditionalColorRule) (any, error) {
+// Keep unrecognized properties attached to their rule IDs, columns or
+// nested conditions when a saved view is edited.
+func MergeViewRules[T ConditionalColorRule | ViewFilter | ViewSort](before any, rules []*T) (any, error) {
 	data, err := json.Marshal(rules)
 	if err != nil {
 		return nil, err

@@ -1419,24 +1419,59 @@ const renderCanvasLibrary = async (surfaceElement: HTMLElement, blockElement?: H
     if (!bodyElement) {
         return;
     }
-    const response = await canvasCall(blockElement, {action: "list"});
-    if (response.code !== 0 || response.data?.isError) {
-        bodyElement.innerHTML = `<div class="scribli-canvas__status ft__error">${escapeHtml(response.msg || lang("canvasLoadFailed", "Canvas load failed"))}</div>`;
-        return;
-    }
-    const items = [...(response.data?.structuredContent?.items || [])].sort((left: Record<string, any>, right: Record<string, any>) => {
-        const leftKey = String(left.updated || left.id || "");
-        const rightKey = String(right.updated || right.id || "");
-        return rightKey.localeCompare(leftKey);
-    });
-    if (items.length === 0) {
-        bodyElement.innerHTML = `<div class="scribli-canvas__status">${escapeHtml(lang("canvasLibraryEmpty", "No canvases found"))}</div>`;
-        return;
-    }
-    bodyElement.innerHTML = items.map((item: Record<string, any>) => `<button class="b3-list-item b3-list-item--two" data-type="canvas-open-library" data-id="${escapeAttr(String(item.id || ""))}">
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "b3-text-field fn__block";
+    search.placeholder = lang("canvasLibrarySearch", "Find a board by title or ID");
+    search.setAttribute("aria-label", search.placeholder);
+    const controls = document.createElement("div");
+    const status = document.createElement("div");
+    status.setAttribute("role", "status");
+    const list = document.createElement("div");
+    bodyElement.replaceChildren(search, controls, status, list);
+    let generation = 0;
+    const action = (label: string, run: () => void) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "b3-button b3-button--text";
+        button.textContent = label;
+        button.onclick = run;
+        controls.append(button);
+    };
+    const load = async (page = 1, scan = "", query = search.value) => {
+        const token = ++generation;
+        list.replaceChildren();
+        controls.replaceChildren();
+        status.textContent = lang("loading", "Loading...");
+        action(lang("search", "Search"), () => load());
+        try {
+            const response = await canvasCall(blockElement, {action: "list", search: query, page, pageSize: 25, scan});
+            if (!list.isConnected || token !== generation) return;
+            if (response.code !== 0 || response.data?.isError) {
+                throw new Error(response.msg || lang("canvasLoadFailed", "Canvas load failed"));
+            }
+            const data = response.data.structuredContent;
+            status.textContent = data.total ? `${(page - 1) * 25 + 1}-${(page - 1) * 25 + data.count} / ${data.total}` :
+                lang("canvasLibraryEmpty", "No canvases found");
+            if (page > 1) action(lang("previous", "Previous"), () => load(page - 1, data.scan, query));
+            if (data.nextPage) action(lang("next", "Next"), () => load(data.nextPage, data.scan, query));
+            list.innerHTML = data.items.map((item: Record<string, any>) => `<button class="b3-list-item b3-list-item--two" data-type="canvas-open-library" ${item.error ? "disabled" : ""} data-id="${escapeAttr(String(item.id || ""))}">
     <div class="b3-list-item__first"><svg class="b3-list-item__graphic"><use xlink:href="#iconBoth"></use></svg><span class="b3-list-item__text">${escapeHtml(String(item.title || item.id || ""))}</span></div>
-    <span class="b3-list-item__meta">${escapeHtml(`${item.nodes || 0}/${item.edges || 0}`)}</span>
+    <span class="b3-list-item__meta">${escapeHtml(item.error ? lang("canvasLoadFailed", "Canvas load failed") : `${item.nodes || 0}/${item.edges || 0}`)}</span>
 </button>`).join("");
+        } catch (error) {
+            if (list.isConnected && token === generation) status.textContent = error.message;
+        }
+    };
+    search.onkeydown = event => {
+        event.stopPropagation();
+        if (event.key === "Enter" && !event.isComposing) {
+            event.preventDefault();
+            void load();
+        }
+    };
+    search.oninput = event => event.stopPropagation();
+    await load();
 };
 
 const openCanvasFromLibrary = async (surfaceElement: HTMLElement, id: string) => {

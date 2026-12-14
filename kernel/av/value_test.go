@@ -16,7 +16,69 @@
 
 package av
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
+
+func TestRollupIndexPreservesProjectionAndOrder(t *testing.T) {
+	key := &Key{ID: "amount", Type: KeyTypeNumber}
+	cell := func(id string, n float64) *Value {
+		return &Value{BlockID: id, Type: KeyTypeNumber, Number: NewFormattedValueNumber(n, NumberFormatNone)}
+	}
+	live := &KeyValues{Key: key, Values: []*Value{cell("a", 2), cell("b", 5), cell("a", 99)}}
+	past := &KeyValues{Key: key, Values: []*Value{cell("a", 0), cell("b", 4)}}
+	links := &Value{Relation: &ValueRelation{BlockIDs: []string{"b", "missing", "a", "b"}}}
+	index := RollupIndex{}
+	for _, col := range []*KeyValues{live, past} {
+		var got, want ValueRollup
+		got.BuildIndexed(index, col, key, links, nil, nil)
+		want.BuildContents([]*KeyValues{col}, key, links, nil, nil)
+		if len(got.Contents) != 3 || len(want.Contents) != 3 {
+			t.Fatal("missing or repeated links lost")
+		}
+		for i, v := range got.Contents {
+			if v.Number.Content != want.Contents[i].Number.Content || v.BlockID != want.Contents[i].BlockID {
+				t.Fatal("rollup order or source changed")
+			}
+		}
+		got.Contents[0].Number.Content = 100
+		if col.Values[1].Number.Content == 100 {
+			t.Fatal("rollup mutated source")
+		}
+	}
+}
+
+func BenchmarkLinkedTotals(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		key := &Key{ID: "cost", Type: KeyTypeNumber}
+		col := &KeyValues{Key: key}
+		links := make([]*Value, size)
+		id := func(i int) string { return fmt.Sprintf("20251212120000-%07d", i%size) }
+		for i := 0; i < size; i++ {
+			col.Values = append(col.Values, &Value{BlockID: id(i), Type: KeyTypeNumber, Number: NewFormattedValueNumber(1, NumberFormatNone)})
+			links[i] = &Value{Relation: &ValueRelation{BlockIDs: []string{id(i), id(i + 1), id(i + 2)}}}
+		}
+		for _, indexed := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%d/indexed=%t", size, indexed), func(b *testing.B) {
+				b.ReportAllocs()
+				for n := 0; n < b.N; n++ {
+					var idx RollupIndex
+					if indexed {
+						idx = RollupIndex{}
+					}
+					for _, rel := range links {
+						var result ValueRollup
+						result.BuildIndexed(idx, col, key, rel, &RollupCalc{Operator: CalcOperatorSum}, nil)
+						if len(result.Contents) != 1 || result.Contents[0].Number.Content != 3 {
+							b.Fatal("incorrect total")
+						}
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestRollupEmptyAndZero(t *testing.T) {
 	key := &Key{ID: "cost", Type: KeyTypeNumber}

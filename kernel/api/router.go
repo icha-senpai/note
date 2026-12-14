@@ -225,6 +225,7 @@ func ServeAPI(engine *gin.Engine) {
 
 	ginServer.Handle("POST", "/api/history/rollbackAttributeViewHistory", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, rollbackAttributeViewHistory)
 	ginServer.Handle("POST", "/api/history/getNotebookHistory", model.CheckAuth, model.CheckAdminRole, getNotebookHistory)
+	ginServer.Handle("POST", "/api/history/previewNotebookRestore", model.CheckAuth, model.CheckAdminRole, rollbackNotebookHistory)
 	ginServer.Handle("POST", "/api/history/rollbackNotebookHistory", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, rollbackNotebookHistory)
 	ginServer.Handle("POST", "/api/history/rollbackAssetsHistory", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, rollbackAssetsHistory)
 	ginServer.Handle("POST", "/api/history/getDocHistoryContent", model.CheckAuth, model.CheckAdminRole, getDocHistoryContent)
@@ -233,6 +234,7 @@ func ServeAPI(engine *gin.Engine) {
 	ginServer.Handle("POST", "/api/history/getBranch", model.CheckAuth, model.CheckAdminRole, documentBranches("get"))
 	ginServer.Handle("POST", "/api/history/createBranch", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, documentBranches("create"))
 	ginServer.Handle("POST", "/api/history/saveBranch", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, documentBranches("save"))
+	ginServer.Handle("POST", "/api/history/discussBranch", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, documentBranches("discuss"))
 	ginServer.Handle("POST", "/api/history/mergeBranch", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, documentBranches("request"))
 	ginServer.Handle("POST", "/api/history/approveBranch", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, documentBranches("merge"))
 	ginServer.Handle("POST", "/api/history/rejectBranch", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, documentBranches("reject"))

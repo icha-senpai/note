@@ -149,14 +149,12 @@ const getCellValueContent = (value: IAVCellValue): string => {
     if (["mSelect", "select"].includes(value.type)) {
         return value.mSelect[0].content;
     }
-    if (value.type === "rollup") {
-        return getCellValueContent(value.relation.contents[0]);
+    if (value.type === "rollup" || value.type === "relation") {
+        const first = value[value.type]?.contents?.[0];
+        return first ? getCellValueContent(first) : "";
     }
     if (value.type === "checkbox") {
         return value.checkbox.checked ? "true" : "false";
-    }
-    if (value.type === "relation") {
-        return getCellValueContent(value.relation.contents[0]);
     }
     if (["date", "created", "updated"].includes(value.type)) {
         return dayjs(value[value.type as "date"].content).format("YYYY-MM-DD HH:mm");
@@ -924,6 +922,15 @@ export const renderCellAttr = (cellElement: Element, value: IAVCellValue) => {
     }
 };
 
+export const renderUnavailableRollup = () => {
+    const lang = window.scribli.languages;
+    return `<span class="av__celltext ft__on-surface" title="${escapeAttr(lang.databaseRollupUnavailableHint)}">${escapeHtml(lang.databaseRollupUnavailable)}</span>`;
+};
+
+// Unresolved references stay in blockIDs but are omitted from contents.
+export const relationRowID = (relation: IAVCellRelationValue, item: IAVCellValue, index: number) =>
+    escapeAttr(item.blockID || (relation.contents.length === relation.blockIDs.length ? relation.blockIDs[index] : ""));
+
 export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = true, type: TAVView = "table") => {
     if (cellValue.computed && cellValue.formulaEmpty) {
         return `<span class="av__celltext" data-computed="true">${Lute.EscapeHTMLStr(cellValue.formulaError || "")}</span>`;
@@ -987,6 +994,9 @@ export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = tru
         }
         text += "</div>";
     } else if (cellValue.type === "rollup") {
+        if (cellValue.rollup?.unavailable) {
+            return renderUnavailableRollup();
+        }
         let rollupType;
         cellValue?.rollup?.contents?.forEach((item) => {
             const rollupText = ["template", "select", "mSelect", "mAsset", "relation"].includes(item.type) ? renderCell(item, rowIndex, showIcon, type) : renderRollup(item, showIcon);
@@ -1005,7 +1015,7 @@ export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = tru
     } else if (cellValue.type === "relation") {
         cellValue?.relation?.contents?.forEach((item, index) => {
             if (item && item.block) {
-                const rowID = cellValue.relation.blockIDs[index];
+                const rowID = relationRowID(cellValue.relation, item, index);
                 if (item?.isDetached) {
                     text += `<span data-row-id="${rowID}" class="av__cell--relation"><span${showIcon ? "" : ' class="fn__none"'}><svg><use xlink:href="#iconLine"></use></svg><span class="fn__space--5"></span></span><span class="av__celltext">${Lute.EscapeHTMLStr(item.block.content || window.scribli.languages.untitled)}</span></span>`;
                 } else {
@@ -1236,7 +1246,7 @@ export const cellValueIsEmpty = (value: IAVCellValue) => {
         return true;
     }
     if (value.type === "rollup") {
-        if (value.rollup?.contents && value.rollup.contents.length > 0) {
+        if (value.rollup?.unavailable || value.rollup?.contents?.length > 0) {
             return false;
         }
         return true;

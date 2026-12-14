@@ -1,3 +1,4 @@
+import {type CalculationStep, showCalculation} from "./calculation";
 import {Dialog} from "./dialog";
 import {confirmDialog} from "./dialog/confirmDialog";
 import {automationPanel, type AutomationResult} from "./knowledgeAutomation";
@@ -57,12 +58,13 @@ interface PropertyState {
 }
 
 interface Result extends AutomationResult {
-    connector?: {notebook: string; expires: string};
+    connector?: {notebook: string; document?: string; expires: string};
     connectorToken?: string;
     impact?: {object: string; target?: string; field?: string; operation: string; rules?: string[];
         previousType?: string; typeID?: string; collectionID?: string;
         values: Array<{field: string; before: PropertyState; after: PropertyState}>};
     nextPage?: number;
+    calculation?: CalculationStep[];
     provenance?: Array<{revision: string; time: string; action: string; source: string; before: PropertyState; after: PropertyState;
         link?: KnowledgeLink; runs?: Array<{id: string; rule: string; trigger: string; undoOf?: string}>}>;
     client: string;
@@ -184,7 +186,8 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
                     <code></code>
                     <p aria-live="polite"></p>
                     <div class="block__icons">
-                        <button class="b3-button" data-op="grant">${lang.connectorGrant}</button>
+                        <button class="b3-button" data-op="grantDocument" hidden>${lang.connectorGrantDocument}</button>
+                        <button class="b3-button b3-button--outline" data-op="grant">${lang.connectorGrant}</button>
                         <button class="b3-button b3-button--text" data-op="copyToken" hidden>${lang.connectorCopy}</button>
                         <button class="b3-button b3-button--text" data-op="revoke" hidden>${lang.connectorRevoke}</button>
                     </div>
@@ -287,13 +290,14 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
         op("copyToken").hidden = op("revoke").hidden = true;
         grantStatus.textContent = lang.connectorOff;
     };
-    const connection = (action: string) => run(async () => {
-        const data = await request(action);
+    const connection = (action: string, args: object = {}) => run(async () => {
+        const data = await request(action, args);
         clearGrant();
-        if (!data.connector) return;
+        if (closed || !data.connector) return;
         const expiry = new Date(data.connector.expires);
         expiryTimer = window.setTimeout(clearGrant, Math.max(0, expiry.getTime() - Date.now()));
-        const active = `${lang.connectorUntil} ${expiry.toLocaleString()}`;
+        const scope = data.connector.document ? `${lang.connectorDocumentOnly}: ${data.connector.document}` : lang.connectorNotebook;
+        const active = `${scope} / ${lang.connectorUntil} ${expiry.toLocaleString()}`;
         grantStatus.textContent = active;
         op("revoke").hidden = false;
         if (data.connectorToken) {
@@ -324,12 +328,33 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
             heading.tabIndex = -1;
             heading.textContent = `${lang.knowledgeTrace}: ${field.name} (${data.total})`;
             history.replaceChildren(heading);
+            const explain = (revision: string, label = lang.knowledgeExplain) => {
+                const output = document.createElement("div");
+                const toggle = button(label, () => run(async () => {
+                    if (output.childElementCount) {
+                        output.replaceChildren();
+                        toggle.setAttribute("aria-expanded", "false");
+                        window.requestAnimationFrame(() => toggle.focus());
+                        return;
+                    }
+                    const result = await request("provenance", {field: {id: field.id}, collectionID, at: revision, explain: true});
+                    if (closed || !output.isConnected) return;
+                    showCalculation(output, result.calculation, result.revision);
+                    toggle.setAttribute("aria-expanded", "true");
+                }));
+                toggle.setAttribute("aria-expanded", "false");
+                history.append(toggle, output);
+            };
+            if (field.formula && number === 1 && data.provenance?.[0]?.revision !== data.revision) {
+                explain(data.revision, lang.knowledgeExplainSelected);
+            }
             for (const change of data.provenance || []) {
                 const parts = [new Date(change.time).toLocaleString(), change.source, change.action,
                     `${describe(change.before)} → ${describe(change.after)}`];
                 if (change.link) parts.push(`${change.link.from} → ${change.link.to}`);
                 for (const item of change.runs || []) parts.push(`${item.trigger}: ${item.rule} / ${item.id}`);
                 history.append(button(parts.join(" · "), () => inspectRevision(change.revision, collectionID)));
+                if (field.formula) explain(change.revision);
             }
             if (number > 1) history.append(button(lang.previous, () => show(number - 1, data.revision)));
             if (data.nextPage) history.append(button(lang.next, () => show(data.nextPage, data.revision)));
@@ -516,6 +541,18 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
         review.parentElement.hidden = !editable;
         const permissions = root.querySelector<HTMLElement>(".knowledge__access");
         connector.hidden = !desktop || past;
+        const grantDocument = op("grantDocument");
+        grantDocument.hidden = obj.kind !== "document";
+        grantDocument.disabled = !manage || result.access.mcp === "off";
+        grantDocument.onclick = () => {
+            const label = document.createElement("strong");
+            label.textContent = `${obj.title} / ${obj.id}`;
+            confirmDialog(lang.connectorTitle, `${label.innerHTML}<br>${lang.connectorDocumentConsent}`, () => {
+                if (current === obj.id && !grantDocument.disabled && !connector.hidden && connector.open) {
+                    void connection("openai_grant_document", {document: obj.id});
+                }
+            });
+        };
         op("grant").disabled = !manage || result.access.mcp === "off";
         if (connector.hidden || result.access.mcp === "off") clearGrant();
         permissions.hidden = !desktop || !manage;
@@ -786,13 +823,21 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
         if (collectionID && result.collections?.some(item => item.id === collectionID)) queries.openCollection(collectionID);
         await browse();
     });
-    op("history").onclick = () => run(async () => {
-        const data = await request("history");
-        history.replaceChildren(...(data.history || []).map(event => button(
+    const showHistory = (number: number, snapshot: string) => run(async () => {
+        const data = await request("history", {at: snapshot, page: number, pageSize: 20});
+        if (closed) return;
+        const heading = document.createElement("h3");
+        heading.tabIndex = -1;
+        heading.textContent = `${lang.history} (${data.total})`;
+        history.replaceChildren(heading, ...(data.history || []).map(event => button(
             `${new Date(event.time).toLocaleString()} · ${event.source} · ${event.action} ${event.schema?.name || event.collection?.name || event.field.name} ${event.target ?? event.value ?? event.typeID ?? ""}`,
             () => inspectRevision(event.revision, event.collectionID || event.collection?.id))));
-        if (!history.childElementCount) history.textContent = lang.emptyContent;
+        if (!data.total) history.append(lang.emptyContent);
+        if (number > 1) history.append(button(lang.previous, () => showHistory(number - 1, data.revision)));
+        if (data.nextPage) history.append(button(lang.next, () => showHistory(data.nextPage, data.revision)));
+        window.requestAnimationFrame(() => heading.focus());
     });
+    op("history").onclick = () => showHistory(1, at);
     if (rootID === notebook) root.querySelector<HTMLSelectElement>("aside select").value = "all";
     void select(initialObject);
 };

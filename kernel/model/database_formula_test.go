@@ -74,6 +74,21 @@ func TestIncrementalDatabaseFormulas(t *testing.T) {
 		revision = applied.Revision
 	}
 	check(6, 5, 10)
+	explain := func(item, key string) []CalculationStep {
+		t.Helper()
+		q := ReportRequest{ExplainItem: item, Measure: key, Revision: revision}
+		report, err := databaseReport(fixture.box.ID, KnowledgeObject{Kind: "database", NativeID: id}, &q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report.Calculation
+	}
+	if steps := explain(b, cost.Key.ID); len(steps) != 3 || steps[0].State.Value != float64(10) || steps[1].Field != total.Key.ID || steps[2].State.Value != float64(2) || steps[2].State.Origin != b {
+		t.Fatal("wrong record or nested input", steps)
+	}
+	if steps := explain(a, other.Key.ID); len(steps) != 2 || steps[1].State.Value != "Task" {
+		t.Fatal("missing primary field", steps)
+	}
 	check(0, 5, 10)
 	edit(1.1, false)
 	check(1, 5, 10)
@@ -81,6 +96,9 @@ func TestIncrementalDatabaseFormulas(t *testing.T) {
 	check(2, 15, 10)
 	edit(nil, false)
 	check(2, 0, 10)
+	if steps := explain(a, cost.Key.ID); len(steps) != 3 || steps[0].State.Value != float64(0) || steps[2].State.Value != nil {
+		t.Fatal("missing input conflated with zero", steps)
+	}
 	edit(7.0, false)
 	check(2, 35, 10)
 	edit(nil, true)

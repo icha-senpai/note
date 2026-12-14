@@ -19,6 +19,7 @@ import (
 )
 
 type BranchRequest struct {
+	Discussion  *EditorialRequest  `json:"discussion"`
 	Block       string             `json:"block"`
 	Resource    BranchResourceRef  `json:"resource"`
 	Checkpoint  string             `json:"checkpoint"`
@@ -71,14 +72,15 @@ type branchBlock struct {
 }
 
 type documentBranch struct {
-	Resources map[string]branchCopies `json:"resources,omitempty"`
-	Activity  []BranchEvent           `json:"activity,omitempty"`
-	ID        string                  `json:"id"`
-	Name      string                  `json:"name"`
-	Revision  string                  `json:"revision"`
-	Blocks    []branchBlock           `json:"blocks"`
-	Archived  bool                    `json:"archived,omitempty"`
-	Requested []string                `json:"requested,omitempty"`
+	Threads   map[string][]BranchThread `json:"threads,omitempty"`
+	Resources map[string]branchCopies   `json:"resources,omitempty"`
+	Activity  []BranchEvent             `json:"activity,omitempty"`
+	ID        string                    `json:"id"`
+	Name      string                    `json:"name"`
+	Revision  string                    `json:"revision"`
+	Blocks    []branchBlock             `json:"blocks"`
+	Archived  bool                      `json:"archived,omitempty"`
+	Requested []string                  `json:"requested,omitempty"`
 }
 
 type BranchEvent struct {
@@ -97,6 +99,8 @@ func (b *documentBranch) record(action string, req BranchRequest) {
 	}
 	event := BranchEvent{At: time.Now().UTC(), Source: source, Action: action, Revision: b.Revision}
 	switch action {
+	case "discuss":
+		event.Blocks = []string{req.Block}
 	case "duplicate":
 		event.From = req.Branch
 	case "recover":
@@ -118,6 +122,7 @@ func (b *documentBranch) record(action string, req BranchRequest) {
 }
 
 type BranchReview struct {
+	Threads []BranchThread `json:"threads,omitempty"`
 	branchBlock
 	Resources        []BranchResourceRef `json:"resources,omitempty"`
 	Fork             *BranchResourceRef  `json:"fork,omitempty"`
@@ -243,6 +248,12 @@ func reviewBranch(b *documentBranch, tree *parse.Tree) []BranchReview {
 			state = "pending"
 		}
 		row := BranchReview{branchBlock: block, Current: current, State: state, CurrentFormat: live.Format, CurrentPrevious: live.Previous, CurrentParent: live.Parent, CurrentSignature: live.Signature, Resources: refs[block.ID]}
+		row.Threads = slices.Clone(b.Threads[block.ID])
+		for i := range row.Threads {
+			t := &row.Threads[i]
+			_, _, valid := editorialRange(current, t.EditorialThread)
+			t.Stale = !valid || t.Signature != live.Signature
+		}
 		if block.Action == "resource" {
 			row.reviewCopies(tree.Box, b.Resources[block.ID], changed)
 		}
@@ -489,9 +500,15 @@ func DocumentBranches(action string, req BranchRequest) (*BranchResult, error) {
 		if err != nil {
 			return nil, err
 		}
-	case "create", "recover", "rename", "duplicate", "save", "resolve", "archive", "restore", "request", "reject", "rebase":
-		b.Requested = nil
+	case "create", "recover", "rename", "duplicate", "save", "resolve", "archive", "restore", "request", "reject", "rebase", "discuss":
+		if action != "discuss" {
+			b.Requested = nil
+		}
 		switch action {
+		case "discuss":
+			if err = discussBranch(b, version.tree, req); err != nil {
+				return nil, err
+			}
 		case "rebase":
 			rebaseBranch(b, version.tree)
 		case "save":

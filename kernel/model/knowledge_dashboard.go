@@ -76,7 +76,7 @@ func validateWidgets(widgets []DashboardWidget) error {
 			if q == nil {
 				continue
 			}
-			if q.Revision != "" || q.Page != 0 || q.Drill != "" || q.Row != w.Report.Row || q.Column != w.Report.Column || q.Measure != w.Report.Measure || q.Period != w.Report.Period || q.DateField != w.Report.DateField {
+			if q.ExplainItem != "" || q.Revision != "" || q.Page != 0 || q.Drill != "" || q.Row != w.Report.Row || q.Column != w.Report.Column || q.Measure != w.Report.Measure || q.Period != w.Report.Period || q.DateField != w.Report.DateField {
 				return errors.New("save matching report definitions without transient drill selections")
 			}
 		}

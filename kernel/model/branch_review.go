@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/icha-senpai/note/kernel/treenode"
@@ -159,6 +160,10 @@ func rebaseBranch(b *documentBranch, tree *parse.Tree) {
 	}
 	for _, draft := range b.Blocks {
 		if _, ok := outstanding[draft.ID]; ok {
+			next = append(next, draft)
+		} else if len(b.Threads[draft.ID]) > 0 && !slices.ContainsFunc(next, func(row branchBlock) bool { return row.ID == draft.ID }) {
+			// Keep discussion on a removed source, never recreate it on rebase.
+			draft.Action, draft.Proposed, draft.Format = "", draft.Base, draft.BaseFormat
 			next = append(next, draft)
 		}
 	}

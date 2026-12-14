@@ -217,7 +217,7 @@ func (e *TxErr) Code() int {
 }
 
 func performTx(tx *Transaction) (ret *TxErr) {
-	if 1 > len(tx.DoOperations) && tx.taskWrite == nil {
+	if 1 > len(tx.DoOperations) && tx.taskWrite == nil && tx.embedWrite == nil {
 		return
 	}
 
@@ -249,6 +249,12 @@ func performTx(tx *Transaction) (ret *TxErr) {
 		}
 	}()
 
+	if tx.embedWrite != nil {
+		if err := tx.applyReusableEmbed(tx.embedWrite); err != nil {
+			tx.rollback()
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+		}
+	}
 	if tx.taskWrite != nil {
 		if err := tx.applyTaskWrite(tx.taskWrite); err != nil {
 			tx.rollback()
@@ -1949,6 +1955,11 @@ func (tx *Transaction) doCreate(operation *Operation) (ret *TxErr) {
 	tree := operation.Data.(*parse.Tree)
 
 	degradeCrossBoundaryBlockRefs(tree.Root, tree.Box)
+	if tx.createOnly {
+		// Publish the block index and reference activity only after installation.
+		tx.trees[tree.ID] = tree
+		return
+	}
 	tx.writeTree(tree)
 
 	TouchRefUsed(getRefDefIDs(tree.Root))
@@ -2063,6 +2074,8 @@ type Operation struct {
 }
 
 type Transaction struct {
+	createOnly     bool
+	embedWrite     *embedWrite
 	study          *studyMutation
 	taskWrite      *taskWrite
 	branchMerge    *branchMerge
@@ -2150,8 +2163,25 @@ func (tx *Transaction) commit() (err error) {
 		if tx.study != nil && tx.study.docs[tree.ID] != nil {
 			continue
 		}
-		if err = writeTreeUpsertQueue(tree); err != nil {
+		options := filesys.WriteTreeOptions{CreateOnly: tx.createOnly}
+		// A queued move or rename may have completed after destination review.
+		if dir := path.Dir(tree.Path); tx.createOnly && dir != "/" {
+			parent, lookupErr := reviewedDocumentParent(tree.Box, path.Base(dir))
+			if lookupErr != nil || parent.Path != dir+".sy" || tree.HPath != parent.HPath+"/"+tree.Root.IALAttr("title") {
+				return errors.New("document destination changed; preview again")
+			}
+		}
+		if tx.embedWrite != nil {
+			options.ExpectedDisk = tx.embedWrite.original
+		}
+		if err = writeTreeUpsertQueue(tree, options); err != nil {
 			return
+		}
+		if tx.createOnly {
+			TouchRefUsed(getRefDefIDs(tree.Root))
+		}
+		if tx.embedWrite != nil || tx.createOnly {
+			treenode.UpsertBlockTree(tree)
 		}
 
 		var sources []any

@@ -196,6 +196,15 @@ type FormulaSample struct {
 }
 
 func projectDatabaseFormulas(db *av.AttributeView, preview string) ([]FormulaSample, error) {
+	return projectFormulaRows(db, preview, nil)
+}
+
+type formulaInspection struct {
+	item, field string
+	steps       []CalculationStep
+}
+
+func projectFormulaRows(db *av.AttributeView, preview string, inspect *formulaInspection) ([]FormulaSample, error) {
 	if !slices.ContainsFunc(db.KeyValues, func(c *av.KeyValues) bool { return c != nil && c.Key != nil && c.Key.Formula != "" }) {
 		return nil, nil
 	}
@@ -208,7 +217,7 @@ func projectDatabaseFormulas(db *av.AttributeView, preview string) ([]FormulaSam
 		return nil, errors.New("missing database records")
 	}
 	revision := db.FormulaRevision()
-	if preview != "" {
+	if preview != "" || inspect != nil {
 		revision = ""
 	}
 	var snapshot *formulaSnapshot
@@ -255,6 +264,14 @@ func projectDatabaseFormulas(db *av.AttributeView, preview string) ([]FormulaSam
 	for _, item := range primary.Values {
 		if item == nil {
 			return nil, errors.New("missing database row")
+		}
+		if inspect != nil {
+			if item.BlockID != inspect.item {
+				continue
+			}
+			if inspect.steps != nil {
+				return nil, errors.New("ambiguous database record")
+			}
 		}
 		row := KnowledgeObject{ID: item.BlockID, Properties: map[string]any{}, Errors: map[string]string{}}
 		previous := snapshot.results[row.ID]
@@ -334,6 +351,9 @@ func projectDatabaseFormulas(db *av.AttributeView, preview string) ([]FormulaSam
 				row.Errors[k.ID] = result.message
 			}
 			row.Properties[k.ID] = value
+			if inspect != nil {
+				continue
+			}
 			if preview == k.ID && len(samples) < 20 {
 				samples = append(samples, FormulaSample{row.ID, value, row.Errors[k.ID]})
 			}
@@ -347,6 +367,31 @@ func projectDatabaseFormulas(db *av.AttributeView, preview string) ([]FormulaSam
 				cell.Text = &av.ValueText{Content: x}
 			}
 			f.column.Values = append(f.column.Values, cell)
+		}
+		if inspect != nil {
+			// Use the exact typed inputs and errors from this uncached row,
+			// including local dates and stored outgoing relation IDs.
+			state := knowledgeState{fields: map[string]KnowledgeField{}, formulas: map[string]*knowledgeFormula{}}
+			row.Origins = map[string]string{}
+			for _, col := range db.KeyValues {
+				k := col.Key
+				state.fields[k.ID] = KnowledgeField{ID: k.ID, Name: k.Name, Formula: k.Formula}
+				if row.Properties[k.ID] != nil {
+					row.Origins[k.ID] = item.BlockID
+				}
+			}
+			for _, f := range ordered {
+				key := f.column.Key.ID
+				state.formulas[key] = f.expression
+				row.Origins[key] = "formula"
+			}
+			if state.formulas[inspect.field] == nil {
+				return nil, errors.New("select a computed database field in this version")
+			}
+			inspect.steps, err = state.calculationSteps(inspect.field, row)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if revision != "" && len(primary.Values)*(len(ordered)+len(inputs)) <= 250000 && snapshot.size <= 8<<20 {

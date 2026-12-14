@@ -1,4 +1,6 @@
 export interface KitResult {
+    parentPath?: string;
+    document?: string;
     definition: string;
     name: string;
     plan: string;
@@ -8,7 +10,7 @@ export interface KitResult {
 
 export const databaseKits = (parent: HTMLElement, entries: Array<{id: string; title: string}>,
                              request: (action: string, args: object) => Promise<{kit: KitResult; revision: string}>,
-                             active: () => boolean, reload: () => void) => {
+                             active: () => boolean, reload: () => void, openDocument: (id: string) => void, source = "") => {
     const lang = window.scribli.languages;
     const add = <T extends keyof HTMLElementTagNameMap>(host: HTMLElement, tag: T, text = "") => {
         const el = document.createElement(tag);
@@ -85,9 +87,28 @@ export const databaseKits = (parent: HTMLElement, entries: Array<{id: string; ti
         const input = JSON.parse(definition.value);
         if (!Array.isArray(input.databases) || !input.databases.length || input.databases.length > 12) throw new Error(lang.kitInvalid);
         add(targets, "h3", lang.kitTargets);
+        const fresh = add(add(targets, "label", lang.kitNewDatabases), "input");
+        fresh.type = "checkbox";
+        fresh.checked = !entries.length;
+        const title = add(add(targets, "label", lang.kitNewDocument), "input");
+        title.className = "b3-text-field fn__block";
+        title.value = input.name || "";
+        title.oninput = () => impact.replaceChildren();
+        const child = add(add(targets, "label", lang.templateChild), "input");
+        child.type = "checkbox";
+        child.onchange = () => impact.replaceChildren();
+        const existing = add(targets, "div");
+        const toggle = () => {
+            impact.replaceChildren();
+            title.parentElement.hidden = !fresh.checked;
+            child.parentElement.hidden = !fresh.checked || !source;
+            existing.hidden = fresh.checked;
+        };
+        fresh.onchange = toggle;
+        toggle();
         const selectors: HTMLSelectElement[] = [];
         for (const db of input.databases) {
-            const picker = add(add(targets, "label", db.name), "select");
+            const picker = add(add(existing, "label", db.name), "select");
             picker.className = "b3-select fn__block";
             picker.setAttribute("aria-label", `${lang.kitDestination}: ${db.name}`);
             picker.add(new Option("--", ""));
@@ -97,24 +118,32 @@ export const databaseKits = (parent: HTMLElement, entries: Array<{id: string; ti
         }
         button(targets, lang.kitPreview, () => work(async () => {
             impact.replaceChildren();
-            const kit = {definition: definition.value, databases: selectors.map(el => el.value)};
+            if (fresh.checked && !title.value.trim()) throw new Error(lang.kitNewDocument);
+            const kit = {definition: definition.value, ...(fresh.checked ? {
+                newDocument: title.value.trim(), parentID: child.checked ? source : undefined
+            } : {databases: selectors.map(el => el.value)})};
             const {kit: preview, revision} = await request("preview_kit", {kit});
             if (!active()) return;
             for (const [i, d] of preview.impact.entries()) {
-                add(impact, "h3", `${d.name} -> ${selectors[i].selectedOptions[0].text}`);
+                const destination = "newDocument" in kit ? `${preview.parentPath ? preview.parentPath + "/" : ""}${kit.newDocument}` : selectors[i].selectedOptions[0].text;
+                add(impact, "h3", `${d.name} -> ${destination}`);
                 add(impact, "div", `${lang.databaseRecords}: ${d.records} / ${lang.databaseFields}: +${d.fields} / ${lang.databaseViews}: +${d.views}`);
                 add(impact, "div", `${lang.databaseActions}: +${d.actions} / ${lang.workspaceDashboard}: +${d.widgets}`);
             }
             for (const warning of preview.warnings || []) add(impact, "div", warning);
             if (!window.scribli.config.readonly) button(impact, lang.kitApply, () => work(async () => {
-                await request("apply_kit", {revision, kit, plan: preview.plan});
-                if (active()) reload();
+                const result = await request("apply_kit", {revision, kit, plan: preview.plan});
+                if (!active()) return;
+                if (result.kit.document) openDocument(result.kit.document);
+                else reload();
             }));
         }));
     };
     button(root, lang.kitMap, () => work(async () => map()));
     if (!window.scribli.config.readonly) button(root, lang.kitResume, () => work(async () => {
-        await request("resume_kit", {});
-        if (active()) reload();
+        const result = await request("resume_kit", {});
+        if (!active()) return;
+        if (result.kit.document) openDocument(result.kit.document);
+        else reload();
     }));
 };

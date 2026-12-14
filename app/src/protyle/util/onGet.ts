@@ -1,4 +1,5 @@
 import {Constants} from "../../constants";
+import {refreshEditorLayout} from "../../editorLayout";
 import {hideElements} from "../ui/hideElements";
 import {fetchPost} from "../../util/fetch";
 import {processRender} from "./processCode";
@@ -102,6 +103,7 @@ export const onGet = (options: {
         return;
     }
 
+    void refreshEditorLayout(options.protyle);
     const docInfoParam: IObject = {
         id: options.protyle.block.rootID
     };

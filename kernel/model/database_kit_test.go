@@ -14,9 +14,93 @@ import (
 
 	"github.com/icha-senpai/note/kernel/av"
 	"github.com/icha-senpai/note/kernel/conf"
+	"github.com/icha-senpai/note/kernel/filesys"
+	"github.com/icha-senpai/note/kernel/treenode"
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 )
+
+func TestNewKitInterruptedAfterDocument(t *testing.T) {
+	t.Run("root", func(t *testing.T) { interruptedKitDocument(t, false) })
+	t.Run("child", func(t *testing.T) { interruptedKitDocument(t, true) })
+}
+
+func interruptedKitDocument(t *testing.T, nested bool) {
+	f := setupFileOperationTest(t)
+	Conf.Sync, Conf.Editor = conf.NewSync(), conf.NewEditor()
+	box, id, doc, block := f.box.ID, ast.NewNodeID(), ast.NewNodeID(), ast.NewNodeID()
+	dir := filepath.Join(util.DataDir, "storage", "av")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db := av.AttributeView{ID: id, Name: "Kit data", Spec: 5, KeyValues: []*av.KeyValues{{Key: &av.Key{ID: ast.NewNodeID(), Type: av.KeyTypeBlock}}}}
+	data, _ := json.Marshal(db)
+	file := filepath.Join(dir, id+".json")
+	if err := filesys.CreateFile(file, data); err != nil {
+		t.Fatal(err)
+	}
+	p := kitIntent{Box: box, Revision: "initial", Document: doc, Title: "Review & planning",
+		Files:  []kitFile{{ID: id, Block: block, Data: data, After: resourceHash(data)}},
+		Events: []KnowledgeEvent{{Time: time.Now(), Revision: "kit-created", Action: "collection", Object: box, Source: "local-ui", Collection: &KnowledgeCollection{ID: ast.NewNodeID(), Name: "Kit data", Query: KnowledgeQuery{Kind: "record", DatabaseID: id}}}}}
+	docPath, label := "/"+doc+".sy", "/"+p.Title
+	if nested {
+		p.Parent = &kitParent{ID: f.sourceID, Path: f.sourcePath, HPath: "/Source"}
+		docPath, label = "/"+f.sourceID+docPath, "/Source"+label
+	}
+	pending, _ := json.Marshal(p)
+	if err := os.WriteFile(kitPath(box), pending, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tree := treenode.NewTree(box, docPath, label, p.Title)
+	tree.Root.SetIALAttr("custom-scribli-kit", p.Events[0].Revision)
+	tree.Root.FirstChild.Unlink()
+	n := treenode.NewParagraph(block)
+	n.Type, n.AttributeViewID, n.AttributeViewType = ast.NodeAttributeView, id, "table"
+	tree.Root.AppendChild(n)
+	if _, err := filesys.WriteTree(tree); err != nil {
+		t.Fatal(err)
+	}
+	treenode.UpsertBlockTree(tree)
+	path := filepath.Join(util.DataDir, box, docPath)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := func() (*KnowledgeResult, error) {
+		return Knowledge(KnowledgeRequest{Notebook: box, Action: "resume_kit"}, "local-ui")
+	}
+	changed := append(bytes.Clone(data), ' ')
+	if err = os.WriteFile(file, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resume(); !errors.Is(err, av.ErrDatabaseChanged) {
+		t.Fatal("accepted changed destination", err)
+	}
+	if got, e := os.ReadFile(file); e != nil || !bytes.Equal(got, changed) {
+		t.Fatal("replaced competing edit", e)
+	}
+	if err = os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := resume()
+	if err != nil || result.Kit.Document != doc || result.Revision != "kit-created" {
+		t.Fatal("failed to resume kit", err)
+	}
+	if got, e := os.ReadFile(path); e != nil || !bytes.Equal(got, before) {
+		t.Fatal("replaced published kit document", e)
+	}
+	if nested {
+		if result.Kit.ParentID != f.sourceID || result.Kit.ParentPath != "/Source" {
+			t.Fatal("lost kit destination")
+		}
+		if _, err := os.Stat(filepath.Join(util.DataDir, box, doc+".sy")); !os.IsNotExist(err) {
+			t.Fatal("unexpected root copy")
+		}
+	}
+	if _, err = resume(); err == nil {
+		t.Fatal("repeated completed installation")
+	}
+}
 
 func TestKitFormulaReferences(t *testing.T) {
 	result, err := kitFormula(`choose(field("flag"), "flag", field("title"))`, map[string]string{"flag": "new", "title": "other"})

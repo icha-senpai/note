@@ -13,6 +13,26 @@ import (
 type CalendarConfig struct {
 	DateKeyID string `json:"dateKeyID"`
 }
+
+func CalendarDateType(t KeyType) bool {
+	return t == KeyTypeDate || t == KeyTypeCreated || t == KeyTypeUpdated
+}
+
+// Match the desktop calendar when the saved selection is absent or stale.
+func (c *CalendarConfig) EffectiveDateKey(eligible []string) string {
+	if c != nil {
+		for _, id := range eligible {
+			if id == c.DateKeyID {
+				return id
+			}
+		}
+	}
+	if len(eligible) == 0 {
+		return ""
+	}
+	return eligible[0]
+}
+
 type ConditionalColorRule struct {
 	ID      string      `json:"id"`
 	Enabled bool        `json:"enabled"`
@@ -109,6 +129,7 @@ func ValidateScalarFilter(view *AttributeView, filter *ViewFilter) error {
 func ConditionalItemColors(viewable Viewable, attrView *AttributeView, rules []*ConditionalColorRule,
 	rollups map[string]Collection, cached map[string]*AttributeView) map[string]string {
 	colors := map[string]string{}
+	lookup := RollupIndex{}
 	collection := viewable.(Collection)
 	for _, rule := range rules {
 		if rule == nil || !rule.Enabled || !conditionalColorPattern.MatchString(rule.Color) {
@@ -140,7 +161,7 @@ func ConditionalItemColors(viewable Viewable, attrView *AttributeView, rules []*
 					values[index] = nil
 				}
 			}
-			if evalNode(rule.Filter, values, indexes, attrView, item.GetID(), rollups, cached) {
+			if lookup.evalNode(rule.Filter, values, indexes, attrView, item.GetID(), rollups, cached) {
 				colors[item.GetID()] = rule.Color
 			}
 		}

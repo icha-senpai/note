@@ -21,6 +21,9 @@ interface Entry {
 }
 
 interface Response {
+    nextPage?: number;
+    captureDocument?: {id: string; title: string; text: string; resume: boolean; parentPath?: string};
+    plan?: string;
     revision: string;
     access: {http: string};
     objects: Entry[];
@@ -36,6 +39,7 @@ export const openNotebookInbox = (box: string, origin = "") => {
     let selected: Entry;
     let dirty = false;
     let editable = false;
+    let canCreate = false;
     const close = (event: CustomEvent<string>) => { if (event.detail === box) dialog.destroy(); };
     const dialog = new Dialog({
         title: lang.captureInbox, width: "min(900px, 96vw)", height: "min(680px, 90vh)",
@@ -68,12 +72,15 @@ export const openNotebookInbox = (box: string, origin = "") => {
                     <button class="b3-button b3-button--text" data-i="properties">${lang.knowledge}</button>
                     <button class="b3-button b3-button--text" data-i="history">${lang.history}</button>
                     <button class="b3-button b3-button--text" data-i="compare">${lang.captureCompare}</button>
+                    <button class="b3-button b3-button--outline" data-i="preview">${lang.capturePreviewDocument}</button>
+                    <button class="b3-button b3-button--text" data-i="open">${lang.captureOpenDocument}</button>
                 </div>
                 <div data-filing>
                     <input type="search" class="b3-text-field" placeholder="${lang.captureFindDoc}">
                     <button class="b3-button b3-button--text" data-i="find">${lang.search}</button>
                     <select class="b3-select" aria-label="${lang.captureDocument}"></select>
                     <button class="b3-button b3-button--outline" data-i="file">${lang.captureFile}</button>
+                    <button class="b3-button b3-button--outline" data-i="child">${lang.capturePreviewChild}</button>
                 </div>
                 <section></section>
             </main>
@@ -124,6 +131,12 @@ export const openNotebookInbox = (box: string, origin = "") => {
         op("history").hidden = op("properties").hidden = !selected;
         op("reset").hidden = !dirty;
         op("properties").disabled = dirty;
+        op("preview").hidden = selected?.capture.state !== "inbox";
+        op("preview").disabled = dirty;
+        op("child").hidden = op("preview").hidden;
+        op("child").disabled = dirty || !destination.value;
+        op("open").hidden = !selected?.capture.filedUnder;
+        op("open").disabled = dirty;
         root.querySelector<HTMLElement>("[data-filing]").hidden = !editable;
         op("file").disabled = !destination.value || !text.value.trim();
         for (const b of Array.from(list.querySelectorAll("button"))) {
@@ -152,6 +165,7 @@ export const openNotebookInbox = (box: string, origin = "") => {
         const data = await request("query", {page, query: {kind: "capture", captureState: view.value, search: search.value}});
         if (!revision) revision = data.revision;
         editable = !window.scribli.config.readonly && (!isBrowser() || ["edit", "manage"].includes(data.access.http));
+        canCreate = editable && (!isBrowser() || data.access.http === "manage");
         list.replaceChildren(...data.objects.map(item => {
             const entry = button(item.title, () => {
                 if (dirty) return;
@@ -168,6 +182,7 @@ export const openNotebookInbox = (box: string, origin = "") => {
     };
     const documents = async () => {
         const data = await request("query", {kind: "document", search: find.value});
+        history.querySelector("[data-capture-preview]")?.remove();
         destination.replaceChildren(new Option(lang.captureDocument, ""), ...data.objects.filter(o => o.id !== box)
             .map(o => new Option(`${o.title} · ${o.id.slice(-7)}`, o.id)));
         if (data.objects.some(o => o.id === origin)) destination.value = origin;
@@ -185,7 +200,11 @@ export const openNotebookInbox = (box: string, origin = "") => {
         edit(data.objects[0]);
         await browse();
     });
-    title.oninput = text.oninput = () => { dirty = true; update(); };
+    title.oninput = text.oninput = () => {
+        dirty = true;
+        history.querySelector("[data-capture-preview]")?.remove();
+        update();
+    };
     text.onkeydown = event => {
         if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
@@ -198,9 +217,52 @@ export const openNotebookInbox = (box: string, origin = "") => {
     op("archive").onclick = () => save("archived");
     op("restore").onclick = () => save("inbox");
     op("file").onclick = () => save("filed", destination.value);
+    op("open").onclick = () => {
+        const id = selected.capture.filedUnder;
+        dialog.destroy();
+        window.openFileByURL(`scribli://blocks/${id}?focus=1`);
+    };
+    const previewDocument = (captureParent?: string) => run(async () => {
+        const object = selected.id;
+        history.replaceChildren();
+        const preview = await request("preview_capture", {object, revision, captureParent});
+        const doc = preview.captureDocument;
+        const panel = document.createElement("div");
+        panel.dataset.capturePreview = doc.id;
+        const heading = document.createElement("strong");
+        heading.textContent = `${doc.parentPath || ""}/${doc.title}`;
+        const note = document.createElement("div");
+        note.textContent = doc.resume ? lang.captureResumeNote : captureParent ? lang.captureChildNote : lang.captureCreateNote;
+        const body = document.createElement("pre");
+        body.textContent = doc.text;
+        panel.append(heading, note, body);
+        if (canCreate) {
+            const apply = button(doc.resume ? lang.captureResume : lang.captureCreate, () => run(async () => {
+                if (dirty || selected?.id !== object) return;
+                const data = await request("file_capture", {object, revision: preview.revision, plan: preview.plan, captureParent});
+                revision = data.revision;
+                view.value = "filed";
+                page = 1;
+                search.value = "";
+                edit(data.objects[0]);
+                await browse();
+                await documents();
+                op("open").focus();
+            }));
+            apply.className = "b3-button";
+            panel.append(apply);
+        }
+        history.replaceChildren(panel);
+        panel.scrollIntoView({block: "nearest"});
+    });
+    op("preview").onclick = () => previewDocument();
+    op("child").onclick = () => previewDocument(destination.value);
     op("find").onclick = () => run(documents);
     find.onkeydown = e => { if (e.key === "Enter") void run(documents); };
-    destination.onchange = update;
+    destination.onchange = () => {
+        history.querySelector("[data-capture-preview]")?.remove();
+        update();
+    };
     op("previous").onclick = () => { page--; void run(browse); };
     op("next").onclick = () => { page++; void run(browse); };
     const refresh = () => { page = 1; void run(browse); };
@@ -232,9 +294,12 @@ export const openNotebookInbox = (box: string, origin = "") => {
             update();
         }));
     });
-    op("history").onclick = () => run(async () => {
-        const data = await request("history", {object: selected.id});
-        history.replaceChildren();
+    const showHistory = (number: number, at = "") => run(async () => {
+        const data = await request("history", {object: selected.id, kind: "capture", page: number, pageSize: 10, at});
+        const heading = document.createElement("h3");
+        heading.tabIndex = -1;
+        heading.textContent = `${lang.history} (${data.total})`;
+        history.replaceChildren(heading);
         for (const event of data.history || []) {
             if (!event.capture) continue;
             const row = document.createElement("details");
@@ -252,7 +317,11 @@ export const openNotebookInbox = (box: string, origin = "") => {
             }));
             history.append(row);
         }
+        if (number > 1) history.append(button(lang.previous, () => showHistory(number - 1, data.revision)));
+        if (data.nextPage) history.append(button(lang.next, () => showHistory(data.nextPage, data.revision)));
+        window.requestAnimationFrame(() => heading.focus());
     });
+    op("history").onclick = () => showHistory(1);
     void run(async () => {
         await browse();
         edit();

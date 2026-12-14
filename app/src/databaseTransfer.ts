@@ -55,8 +55,11 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
     const controls = add(root, "div");
     controls.className = "database-report__controls";
     const format = select(controls, lang.transferFormat, [["csv", "CSV"], ["tsv", "TSV"]]);
+    const formulas = db.fields.some(f => f.scribliFormula) && check(controls, lang.transferFormulas);
+    const relations = db.fields.some(f => f.type === "relation") && check(controls, lang.transferRelations);
     button(controls, lang.export, async () => {
-        const {transfer} = await preview({mode: "export", format: format.value});
+        const {transfer} = await preview({mode: "export", format: format.value,
+            includeFormulas: formulas && formulas.checked, includeRelations: relations && relations.checked});
         if (!active()) return;
         const link = document.createElement("a");
         link.download = `${db.id}.${format.value}`;
@@ -113,6 +116,7 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
                 append ? ["title", lang.transferTitle] : ["itemID", lang.transferID], ...fields.map(f => [f.id, `${f.name} (${f.type})`])]);
             el.value = transfer.fields[index];
             if (el.selectedIndex < 0) el.selectedIndex = 0;
+            if (/^scribli:(formula|error|links):\d{14}-[a-z0-9]{7}:/.test(header)) el.disabled = true;
             return el;
         });
         mapping.onchange = () => review.replaceChildren();

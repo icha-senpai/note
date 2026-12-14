@@ -16,8 +16,15 @@ func init() {
 			Type:     "object",
 			Required: []string{"action", "document", "notebook"},
 			Properties: map[string]Property{
-				"action": {Type: "string", Enum: []string{"list", "create", "get", "save", "merge", "reject", "rename", "duplicate", "archive", "restore", "resolve", "rebase", "checkpoint", "checkpoints", "recover", "resource"}},
-				"block":  {Type: "string", Description: "Containing block for resource read"},
+				"action": {Type: "string", Enum: []string{"list", "create", "get", "save", "merge", "reject", "rename", "duplicate", "archive", "restore", "resolve", "rebase", "checkpoint", "checkpoints", "recover", "resource", "discuss"}},
+				"block":  {Type: "string", Description: "Containing block for resource read or discussion"},
+				"discussion": {Type: "object", Required: []string{"operation"}, Properties: map[string]Property{
+					"operation": {Type: "string", Enum: []string{"comment", "suggest", "reply", "resolve", "reject", "reopen", "reanchor", "stage"}, Description: "discuss requires block, branch, revision. Stage creates a proposal only."},
+					"id":        {Type: "string", Description: "Existing thread ID for follow-ups"},
+					"hash":      {Type: "string", Description: "Block currentSignature for comment, suggest or reanchor"},
+					"start":     {Type: "integer", Description: "Zero-based Unicode code point offset in current"},
+					"quote":     {Type: "string"}, "text": {Type: "string", Description: "Message or replacement text"},
+				}},
 				"resource": {Type: "object", Required: []string{"kind", "source"}, Properties: map[string]Property{
 					"kind": {Type: "string", Enum: []string{"asset", "canvas", "database"}}, "source": {Type: "string", Description: "Exact reference from the block resources list"},
 				}},
@@ -49,7 +56,7 @@ func init() {
 		},
 		OutputSchema:   structuredOutputSchema(),
 		EffectScope:    EffectScopeLocal,
-		ActionEffects:  mergeEffectMaps(effectMap(ToolEffects{LocalRead: true}, "get", "list", "checkpoints", "resource"), effectMap(ToolEffects{LocalWrite: true}, "create", "save", "merge", "reject", "resolve", "archive", "restore", "duplicate", "rename", "rebase", "checkpoint", "recover")),
+		ActionEffects:  mergeEffectMaps(effectMap(ToolEffects{LocalRead: true}, "get", "list", "checkpoints", "resource"), effectMap(ToolEffects{LocalWrite: true}, "discuss", "create", "save", "merge", "reject", "resolve", "archive", "restore", "duplicate", "rename", "rebase", "checkpoint", "recover")),
 		ContextHandler: documentBranchHandler,
 	})
 }
@@ -84,6 +91,13 @@ func documentBranchHandler(ctx context.Context, args map[string]any) (CallToolRe
 	}
 	for i := range result.Blocks {
 		r := &result.Blocks[i]
+		for j := range r.Threads {
+			t := &r.Threads[j]
+			t.Quote, t.Replacement = redactSensitiveText(t.Quote), redactSensitiveText(t.Replacement)
+			for k := range t.Messages {
+				t.Messages[k].Text = redactSensitiveText(t.Messages[k].Text)
+			}
+		}
 		r.Base, r.Current, r.Proposed = redactSensitiveText(r.Base), redactSensitiveText(r.Current), redactSensitiveText(r.Proposed)
 	}
 	message := "document branch " + action

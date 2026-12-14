@@ -1,4 +1,5 @@
 import {Constants} from "../constants";
+import {refreshEditorLayout} from "../editorLayout";
 import {Hint} from "./hint";
 import {getLute} from "./render/setLute";
 import {Preview} from "./preview";
@@ -132,6 +133,11 @@ export class Protyle {
                 type: "protyle",
                 msgCallback: (data) => {
                     switch (data.cmd) {
+                        case "editorLayout":
+                            if (data.data === this.protyle.block.rootID || data.data === this.protyle.notebookId) {
+                                void refreshEditorLayout(this.protyle);
+                            }
+                            break;
                         case "reload":
                             if (data.data === this.protyle.block.rootID) {
                                 reloadProtyle(this.protyle, false);
@@ -177,6 +183,8 @@ export class Protyle {
                             setFoldById(data.data, this.protyle);
                             break;
                         case "transactions":
+                            this.protyle.wysiwyg.element.querySelectorAll(".reusable-placement").forEach(el =>
+                                el.dispatchEvent(new CustomEvent("scribli:embedChange")));
                             document.querySelectorAll("[data-dashboard-live]").forEach(el =>
                                 el.dispatchEvent(new CustomEvent("scribli:dashboardChange")));
                             this.onTransaction(data);

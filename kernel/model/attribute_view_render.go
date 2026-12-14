@@ -715,6 +715,57 @@ func projectDatabase(db *av.AttributeView, avID, viewID, query string, page, pag
 	return view, db, err
 }
 
+// Share one source and cache (including misses) across nested views, filters
+// and grouping. The reader is confined to the original capture's AV directory.
+func bindCapturedDatabases(root *av.AttributeView, box string, read func(string) ([]byte, error)) {
+	cache := map[string]*av.AttributeView{root.ID: root}
+	var lookup func(string) *av.AttributeView
+	lookup = func(id string) *av.AttributeView {
+		if db, ok := cache[id]; ok {
+			return db
+		}
+		if !ast.IsNodeIDPattern(id) {
+			return nil
+		}
+		cache[id] = nil
+		raw, err := read(id)
+		if err != nil {
+			return nil
+		}
+		if box != "" {
+			raw, err = av.DecryptAVData(box, id, raw)
+			if err != nil {
+				return nil
+			}
+		}
+		db, err := av.DecodeDatabaseForInspection(raw, id)
+		if err != nil || len(db.Views) == 0 || db.Views[0] == nil {
+			return nil
+		}
+		for _, col := range db.KeyValues {
+			if col == nil || col.Key == nil {
+				return nil
+			}
+			for _, value := range col.Values {
+				if value == nil {
+					return nil
+				}
+			}
+		}
+		if db.GetBlockKeyValues() == nil {
+			return nil
+		}
+		db.RenderedViewables = map[string]av.Viewable{}
+		db.SetHistoricalLookup(lookup)
+		if _, err = projectDatabaseFormulas(db, ""); err != nil {
+			return nil
+		}
+		cache[id] = db
+		return db
+	}
+	root.SetHistoricalLookup(lookup)
+}
+
 func RenderRepoSnapshotAttributeView(indexID, avID string) (viewable av.Viewable, attrView *av.AttributeView, err error) {
 	if !ast.IsNodeIDPattern(avID) {
 		err = ErrInvalidID
@@ -757,7 +808,8 @@ func RenderRepoSnapshotAttributeView(indexID, avID string) (viewable av.Viewable
 		return
 	}
 
-	if histBoxID := avBoxIDFromRepoPath(avFile.Path); histBoxID != "" && IsEncryptedBox(histBoxID) {
+	histBoxID := avBoxIDFromRepoPath(avFile.Path)
+	if histBoxID != "" && IsEncryptedBox(histBoxID) {
 		dec, decErr := av.DecryptAVData(histBoxID, avID, data)
 		if decErr != nil {
 			logging.LogErrorf("decrypt snapshot attribute view [%s] failed: %s", avID, decErr)
@@ -773,6 +825,20 @@ func RenderRepoSnapshotAttributeView(indexID, avID string) (viewable av.Viewable
 		return
 	}
 
+	prefix := strings.TrimSuffix(avFile.Path, avID+".json")
+	related := map[string]*entity.File{}
+	for _, file := range files {
+		if strings.HasPrefix(file.Path, prefix) {
+			related[file.Path] = file
+		}
+	}
+	bindCapturedDatabases(attrView, histBoxID, func(id string) ([]byte, error) {
+		file := related[prefix+id+".json"]
+		if file == nil {
+			return nil, av.ErrAttributeViewNotFound
+		}
+		return repo.OpenFile(file)
+	})
 	return projectDatabase(attrView, avID, "", "", 1, -1, nil)
 }
 
@@ -862,5 +928,8 @@ func RenderHistoryAttributeView(blockID, avID, viewID, query string, page, pageS
 		return
 	}
 
+	bindCapturedDatabases(attrView, histBoxID, func(id string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(filepath.Dir(avJSONPath), id+".json"))
+	})
 	return projectDatabase(attrView, avID, viewID, query, page, pageSize, groupPaging)
 }

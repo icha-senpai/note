@@ -28,23 +28,25 @@ import (
 
 var NotebookTool = &Tool{
 	Name:        "notebook",
-	Description: "Notebook management. Actions: list(), recovery_status() (read-only local metadata checks, not authentication; check scanComplete before interpreting count), open(id), close(id), create(name), rename(id, name), remove(id), set_icon(id, icon), random_icon(id?).",
+	Description: "Notebook management. Actions: list(), removed(), preview_restore(historyPath), restore(historyPath, plan), recovery_status() (read-only local metadata checks, not authentication; check scanComplete before interpreting count), open(id), close(id), create(name), rename(id, name), remove(id), set_icon(id, icon), random_icon(id?).",
 	InputSchema: ToolSchema{
 		Type: "object",
 		Properties: map[string]Property{
-			"action": {Type: "string", Description: "Operation", Enum: []string{"list", "recovery_status", "open", "close", "create", "rename", "remove", "set_icon", "random_icon"}},
-			"id":     {Type: "string", Description: "Notebook ID (for open, close, rename, remove, set_icon, random_icon)"},
-			"name":   {Type: "string", Description: "Notebook name (for create, rename)"},
-			"icon":   {Type: "string", Description: "Notebook icon (for set_icon). Emoji hex codepoint like \"1f4ca\", emoji character like \"📊\", custom image path like \"1/custom-icon.png\", or dynamic icon URL like \"api/icon/getDynamicIcon?type=8&color=%23d23f31&content=Scribli&id=xxx\""},
+			"action":      {Type: "string", Description: "Operation", Enum: []string{"list", "removed", "preview_restore", "restore", "recovery_status", "open", "close", "create", "rename", "remove", "set_icon", "random_icon"}},
+			"historyPath": {Type: "string", Description: "Deleted notebook path from removed. Use preview_restore first. An occupied destination cannot be restored."},
+			"plan":        {Type: "string", Description: "For restore, repeat historyPath and plan from preview_restore. Restores original IDs. Open-state histories reload the workspace."},
+			"id":          {Type: "string", Description: "Notebook ID (for open, close, rename, remove, set_icon, random_icon)"},
+			"name":        {Type: "string", Description: "Notebook name (for create, rename)"},
+			"icon":        {Type: "string", Description: "Notebook icon (for set_icon). Emoji hex codepoint like \"1f4ca\", emoji character like \"📊\", custom image path like \"1/custom-icon.png\", or dynamic icon URL like \"api/icon/getDynamicIcon?type=8&color=%23d23f31&content=Scribli&id=xxx\""},
 		},
 		Required: []string{"action"},
 	},
 	OutputSchema: structuredOutputSchema(),
 	EffectScope:  EffectScopeLocal,
 	ActionEffects: mergeEffectMaps(
-		effectMap(ToolEffects{LocalRead: true}, "list", "recovery_status"),
+		effectMap(ToolEffects{LocalRead: true}, "list", "recovery_status", "removed", "preview_restore"),
 		effectMap(ToolEffects{LocalStateWrite: true}, "open", "close"),
-		effectMap(ToolEffects{LocalWrite: true}, "create", "rename", "remove", "set_icon", "random_icon"),
+		effectMap(ToolEffects{LocalWrite: true}, "create", "rename", "remove", "set_icon", "random_icon", "restore"),
 	),
 	Handler: notebookHandler,
 }
@@ -56,6 +58,31 @@ func init() {
 func notebookHandler(args map[string]any) (CallToolResult, error) {
 	action, _ := args["action"].(string)
 	switch action {
+	case "removed":
+		items, err := model.GetNotebookHistory()
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		for _, group := range items {
+			for _, item := range group.Items {
+				item.Title = redactSensitiveText(item.Title)
+			}
+		}
+		return structuredTextResult("Removed notebooks", map[string]any{"histories": items}), nil
+	case "preview_restore", "restore":
+		p, _ := args["historyPath"].(string)
+		plan, _ := args["plan"].(string)
+		var report *model.NotebookRestore
+		var err error
+		if action == "preview_restore" {
+			report, err = model.PreviewNotebookRestore(p)
+		} else {
+			report, err = model.RestoreNotebookHistory(p, plan)
+		}
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		return structuredTextResult("Notebook "+action, map[string]any{"recovery": report}), nil
 	case "recovery_status":
 		status := model.EncryptedNotebookStatus()
 		for _, box := range status["boxes"].([]map[string]any) {

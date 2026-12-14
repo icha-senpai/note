@@ -4,8 +4,10 @@ import {fetchSyncPost} from "../util/fetch";
 import {openBranchEditor, openBranchManuscript} from "./branchEditor";
 import {openBranchCheckpoints} from "./branchCheckpoints";
 import {openBranchResource, type ResourceRef} from "./branchResource";
+import {branchDiscussion, type BranchThread} from "./branchDiscussion";
 
 export interface BranchRow {
+    threads?: BranchThread[];
     resources?: ResourceRef[];
     forks?: Array<ResourceRef & {hash: string}>;
     id: string;
@@ -45,7 +47,7 @@ interface Draft {
     after: string;
 }
 
-export const openBranches = (documentID: string, notebook: string, initialBranch = "") => {
+export const openBranches = (documentID: string, notebook: string, initialBranch = "", focusBlock = "") => {
     const lang = window.scribli.languages;
     const labels = {unchanged: lang.branchUnchanged, pending: lang.branchPending, applied: lang.branchApplied,
         conflict: lang.branchConflict, unavailable: lang.branchUnavailable};
@@ -126,9 +128,11 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
     const inserted: BranchRow[] = [];
     let serial = 0;
     const selected = new Set<string>();
+    let discussion = "";
     const archived = () => result?.archived[result.branch];
     const update = () => {
         const dirty = edits.size > 0;
+        list.querySelectorAll<HTMLElement>(".branch-discussion").forEach(el => el.inert = dirty);
         select.disabled = dirty || !select.options.length;
         button("refresh").disabled = dirty;
         button("create").disabled = dirty || !name.value.trim();
@@ -172,7 +176,7 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
         const parents = new Map(live.map(item => [item.id, item.currentParent]));
         const containers = live.filter(item => /^Node(List|ListItem|SuperBlock|Blockquote|Callout):/.test(item.kind));
         for (const row of rows) {
-            if (onlyChanges.checked && row.state === "unchanged" && !edits.has(row.id)) continue;
+            if (onlyChanges.checked && row.state === "unchanged" && !edits.has(row.id) && !row.threads?.length) continue;
             const fresh = row.id.startsWith("draft:");
             const draft = edits.get(row.id) || {action: row.action || "update", format: row.format || "text",
                 after: row.after || "", text: row.proposed, target: row.target};
@@ -338,6 +342,13 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
                 } else if (!container) option(lang.branchRecover, "restore");
                 section.append(controls);
             }
+            if (!fresh && row.action !== "insert" && (row.current || row.threads?.length)) {
+                section.append(branchDiscussion(row, !!archived(), discussion === row.id, async change => {
+                    if (edits.size) return;
+                    discussion = row.id;
+                    await run("discuss", {block: row.id, discussion: change});
+                }));
+            }
             list.append(section);
         }
         if (!list.childElementCount) list.textContent = result.branch ? lang.historyNoChanges : lang.branchEmpty;
@@ -375,6 +386,7 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
                 if (["duplicate", "rename"].includes(action)) name.value = "";
             }
             if (closed) return false;
+            if (action !== "discuss") discussion = focusBlock;
             result = data;
             select.replaceChildren(...Object.entries(data.branches).map(([id, label]) =>
                 new Option(data.archived[id] ? `${lang.branchArchive}: ${label}` :
@@ -385,6 +397,14 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
             selected.clear();
             status.textContent = data.checkpoint ? `${lang.branchCheckpointSaved}: ${data.checkpoint}` : "";
             render();
+            if (focusBlock && !data.branch) name.focus();
+            if (discussion) {
+                const panel = list.querySelector<HTMLDetailsElement>(".branch-discussion[open]");
+                if (panel) {
+                    panel.scrollIntoView({block: "nearest"});
+                    focusBlock = "";
+                } else if (data.branch) status.textContent = lang.branchUnavailable;
+            }
             return true;
         } catch (error) {
             select.value = result?.branch || "";

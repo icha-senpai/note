@@ -356,6 +356,29 @@ const bindRepoFilters = (repoElement: Element) => {
     repoElement.querySelector('[data-type="repoRefresh"]').addEventListener("click", () => refreshRepo(repoElement));
 };
 
+const reviewNotebookRecovery = (historyPath: string, name: string, time: string) => {
+    const l = window.scribli.languages;
+    fetchPost("/api/history/previewNotebookRestore", {historyPath}, response => {
+        const data = response.data;
+        if (response.code || !data) return;
+        const details = [
+            `<strong>${escapeHtml(name)}</strong> / ${escapeHtml(time)}`,
+            escapeHtml(data.notebook),
+            l.notebookRestoreCounts.replace("${docs}", data.documents).replace("${files}", data.files).replace("${bytes}", data.bytes.toLocaleString()),
+            data.verified ? l.notebookRestoreVerified : l.notebookRestoreLegacy,
+            data.encrypted ? l.notebookRestoreLocked : "",
+        ].filter(Boolean).join("<br>");
+        if (data.occupied) {
+            new Dialog({title: l.notebookRestorePreview, width: "min(520px, 92vw)",
+                content: `<div class="b3-dialog__content ft__breakword">${details}<p role="alert">${l.notebookRestoreOccupied}</p></div>`});
+            return;
+        }
+        confirmDialog(l.notebookRestorePreview, `${details}<p>${data.closed ? l.notebookRestoreClosed : l.notebookRestoreConfirm}</p>`, () => {
+            fetchPost("/api/history/rollbackNotebookHistory", {historyPath, plan: data.plan});
+        });
+    });
+};
+
 const renderRmNotebook = (element: HTMLElement) => {
     element.setAttribute("data-init", "true");
     fetchPost("/api/history/getNotebookHistory", {}, (response) => {
@@ -375,12 +398,12 @@ const renderRmNotebook = (element: HTMLElement) => {
             if (item.items.length > 0) {
                 logsHTML += `<ul class="${index === 0 ? "" : "fn__none"}">`;
                 item.items.forEach((docItem) => {
-                    logsHTML += `<li data-type="notebook" data-path="${docItem.path}" class="b3-list-item b3-list-item--hide-action" style="padding-left: 32px">
+                    logsHTML += `<li data-type="notebook" data-path="${escapeAttr(docItem.path)}" class="b3-list-item" style="padding-left: 32px">
     <span class="b3-list-item__text">${escapeHtml(docItem.title)}</span>
     <span class="fn__space"></span>
-    <span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}">
+    <button type="button" class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.notebookRestorePreview}">
         <svg><use xlink:href="#iconUndo"></use></svg>
-    </span>
+    </button>
 </li>`;
                 });
                 logsHTML += "</ul>";
@@ -614,6 +637,10 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                 if (dataType === "notebook") {
                     name = target.previousElementSibling.previousElementSibling.textContent.trim();
                     time = target.parentElement.parentElement.previousElementSibling.textContent.trim();
+                    event.stopPropagation();
+                    event.preventDefault();
+                    reviewNotebookRecovery(liElement.getAttribute("data-path"), name, time);
+                    return;
                 } else if (dataType === "repoitem") {
                     name = window.scribli.languages.workspaceData;
                     time = (isMobile() ? target.parentElement.parentElement : target.parentElement).querySelector("span[data-type='hCreated']").textContent.trim();
@@ -641,10 +668,6 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                             });
                         } else if (dataType === "av") {
                             fetchPost("/api/history/rollbackAttributeViewHistory", {
-                                historyPath: target.parentElement.getAttribute("data-path")
-                            });
-                        } else if (dataType === "notebook") {
-                            fetchPost("/api/history/rollbackNotebookHistory", {
                                 historyPath: target.parentElement.getAttribute("data-path")
                             });
                         } else if (dataType === "searchFileItem") {

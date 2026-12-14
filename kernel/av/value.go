@@ -845,15 +845,49 @@ type ValueRelation struct {
 }
 
 type ValueRollup struct {
-	Contents []*Value `json:"contents"`
+	Unavailable bool     `json:"unavailable,omitempty"`
+	Contents    []*Value `json:"contents"`
+}
+
+// RollupIndex lives for one render or filter pass. Key by column instance,
+// not persisted IDs: a historical projection can share IDs with live data.
+type RollupIndex map[*KeyValues]map[string]*Value
+
+func (idx RollupIndex) Lookup(column *KeyValues, item string) *Value {
+	if column == nil {
+		return nil
+	}
+	if idx == nil {
+		return column.GetValue(item)
+	}
+	values := idx[column]
+	if values == nil {
+		values = make(map[string]*Value, len(column.Values))
+		for _, v := range column.Values {
+			if v != nil && values[v.BlockID] == nil {
+				values[v.BlockID] = v
+			}
+		}
+		idx[column] = values
+	}
+	return values[item]
 }
 
 func (r *ValueRollup) BuildContents(keyValues []*KeyValues, destKey *Key, relationVal *Value, calc *RollupCalc, furtherCollection Collection) {
+	db := AttributeView{KeyValues: keyValues}
+	column, _ := db.GetKeyValues(destKey.ID)
+	r.BuildIndexed(nil, column, destKey, relationVal, calc, furtherCollection)
+}
+
+func (r *ValueRollup) BuildIndexed(idx RollupIndex, column *KeyValues, destKey *Key, relationVal *Value, calc *RollupCalc, furtherCollection Collection) {
 	r.Contents = nil
+	computed := furtherCollection != nil && (KeyTypeTemplate == destKey.Type || KeyTypeUpdated == destKey.Type || KeyTypeCreated == destKey.Type)
 	for _, blockID := range relationVal.Relation.BlockIDs {
-		destVal := GetValue(keyValues, destKey.ID, blockID)
-		if nil != furtherCollection && (KeyTypeTemplate == destKey.Type || KeyTypeUpdated == destKey.Type || KeyTypeCreated == destKey.Type) {
+		var destVal *Value
+		if computed {
 			destVal = furtherCollection.GetValue(blockID, destKey.ID)
+		} else {
+			destVal = idx.Lookup(column, blockID)
 		}
 
 		if nil == destVal {

@@ -29,7 +29,7 @@ func (tx *Transaction) doSetAttrViewPresentation(operation *Operation) *TxErr {
 				if err == nil && config.DateKeyID != "" {
 					var key *av.Key
 					key, err = database.GetKey(config.DateKeyID)
-					if err == nil && key.Type != av.KeyTypeDate && key.Type != av.KeyTypeCreated && key.Type != av.KeyTypeUpdated {
+					if err == nil && !av.CalendarDateType(key.Type) {
 						err = errors.New("calendar requires a date field")
 					}
 				}

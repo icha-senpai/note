@@ -373,6 +373,21 @@ func avAAD(boxID, avID string) string {
 	}
 }
 
+// EncryptAVDataLocked is for new payloads under the notebook lifecycle lock.
+func EncryptAVDataLocked(boxID, avID string, data []byte) ([]byte, error) {
+	if AVDEKProvider == nil {
+		return nil, errors.New("missing encryption context")
+	}
+	out, err := encryptAVDataLocked(boxID, avID, data)
+	if err != nil {
+		return nil, err
+	}
+	if !util.IsCiphertext(out) {
+		return nil, errors.New("missing encryption context")
+	}
+	return out, nil
+}
+
 func EncryptAVData(boxID, avID string, data []byte) ([]byte, error) {
 	return encryptAVData(boxID, avID, data)
 }

@@ -241,6 +241,10 @@ func (s *knowledgeState) calculate(o *KnowledgeObject) {
 }
 
 func (f *knowledgeFormula) evaluate(o *KnowledgeObject, read func(string) (any, error)) (any, error) {
+	return f.evaluateObserved(o, read, nil)
+}
+
+func (f *knowledgeFormula) evaluateObserved(o *KnowledgeObject, read func(string) (any, error), counted func(string, int)) (any, error) {
 	if f.literal != nil {
 		return f.literal, nil
 	}
@@ -254,9 +258,12 @@ func (f *knowledgeFormula) evaluate(o *KnowledgeObject, read func(string) (any, 
 				count++
 			}
 		}
+		if counted != nil {
+			counted(f.ref, count)
+		}
 		return float64(count), nil
 	}
-	a, err := f.args[0].evaluate(o, read)
+	a, err := f.args[0].evaluateObserved(o, read, counted)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +274,7 @@ func (f *knowledgeFormula) evaluate(o *KnowledgeObject, read func(string) (any, 
 		if a != nil {
 			return a, nil
 		}
-		return f.args[1].evaluate(o, read)
+		return f.args[1].evaluateObserved(o, read, counted)
 	}
 	if a == nil {
 		return nil, nil
@@ -277,7 +284,7 @@ func (f *knowledgeFormula) evaluate(o *KnowledgeObject, read func(string) (any, 
 		if a.(bool) {
 			idx = 1
 		}
-		return f.args[idx].evaluate(o, read)
+		return f.args[idx].evaluateObserved(o, read, counted)
 	}
 	if f.op == "&&" && a == false || f.op == "||" && a == true {
 		return a, nil
@@ -296,7 +303,7 @@ func (f *knowledgeFormula) evaluate(o *KnowledgeObject, read func(string) (any, 
 			return math.Round(a.(float64)), nil
 		}
 	}
-	b, err := f.args[1].evaluate(o, read)
+	b, err := f.args[1].evaluateObserved(o, read, counted)
 	if err != nil || b == nil {
 		return nil, err
 	}

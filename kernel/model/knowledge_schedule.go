@@ -5,6 +5,7 @@ package model
 
 import (
 	"crypto/rand"
+	"errors"
 	"os"
 	"slices"
 	"time"
@@ -119,16 +120,17 @@ func runNotebookSchedules(box string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if len(s.schedules) == 0 {
+	native, nativeErr := s.runDatabaseSchedules(box, now, access)
+	if len(s.schedules) == 0 && !native {
 		idleScheduleJournals[path] = stat
 		return nil
 	}
 	events, err := s.scheduledEvents(box, now, access)
 	if err != nil || len(events) == 0 {
-		return err
+		return errors.Join(nativeErr, err)
 	}
 	j.Events = append(j.Events, events...)
-	return j.save(path)
+	return errors.Join(nativeErr, j.save(path))
 }
 
 func KnowledgeScheduleJob() {

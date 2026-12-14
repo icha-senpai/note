@@ -155,6 +155,7 @@ func (s *knowledgeState) dashboardCopy(req KnowledgeRequest, source string) (*Kn
 			revisions[key] = r.Revision
 			r.Captures, r.Checkpoints = []string{}, nil
 			r.HistoryBytes, r.CheckpointBytes, r.UnavailableCheckpoints = 0, 0, 0
+			r.HistoryWindows = nil
 		}
 	}
 	res.Widgets = widgets

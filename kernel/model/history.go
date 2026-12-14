@@ -209,6 +209,7 @@ func GetDocHistoryContent(historyPath, keyword string, highlight bool) (id, root
 	}
 	id = historyTree.Root.ID
 	rootID = historyTree.Root.ID
+	renderCapturedPassages(historyTree)
 
 	if !isLargeDoc {
 		renderTree := &parse.Tree{Root: &ast.Node{Type: ast.NodeDocument}}
@@ -532,25 +533,6 @@ func validateHistoryPath(historyPath string) (string, error) {
 	return p, nil
 }
 
-func RollbackNotebookHistory(historyPath string) (err error) {
-	historyPath, err = validateHistoryPath(historyPath)
-	if err != nil {
-		return
-	}
-
-	from := historyPath
-	to := filepath.Join(util.DataDir, filepath.Base(historyPath))
-
-	if err = filelock.CopyNewtimes(from, to); err != nil {
-		logging.LogErrorf("copy file [%s] to [%s] failed: %s", from, to, err)
-		return
-	}
-
-	FullReindex(true)
-	IncSync()
-	return nil
-}
-
 func RollbackAttributeViewHistory(historyPath string) (err error) {
 	historyPath, err = validateHistoryPath(historyPath)
 	if err != nil {
@@ -702,6 +684,9 @@ func GetNotebookHistory() (ret []*History, err error) {
 	ret = []*History{}
 
 	historyDir := util.HistoryDir
+	if util.IsSymlinkPath(historyDir) {
+		return nil, errors.New("invalid notebook history location")
+	}
 	if !gulu.File.IsDir(historyDir) {
 		return
 	}
@@ -718,6 +703,10 @@ func GetNotebookHistory() (ret []*History, err error) {
 	})
 
 	for _, historyNotebookConf := range historyNotebookConfs {
+		root := filepath.Dir(filepath.Dir(historyNotebookConf))
+		if !ast.IsNodeIDPattern(filepath.Base(root)) || util.IsSymlinkPath(filepath.Dir(root)) || util.IsSymlinkPath(root) || util.IsSymlinkPath(filepath.Dir(historyNotebookConf)) || util.IsSymlinkPath(historyNotebookConf) {
+			continue
+		}
 		timeDir := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(historyNotebookConf))))
 		t := timeDir[:strings.LastIndex(timeDir, "-")]
 		if ti, parseErr := time.Parse("2006-01-02-150405", t); nil == parseErr {
@@ -831,6 +820,19 @@ func ClearOutdatedHistoryDirJob() {
 	clearOutdatedHistoryDir()
 }
 
+// Cleanup historically uses the earlier of the folder mtime and its
+// UTC-parsed name. Report the same cutoff rather than guessing from age.
+func historyRetentionBase(info os.FileInfo) int64 {
+	base := info.ModTime().Unix()
+	const layout = "2006-01-02-150405"
+	if name := info.Name(); len(name) > len(layout) {
+		if t, err := time.Parse(layout, name[:len(layout)]); err == nil && t.Unix() != 0 {
+			base = min(base, t.Unix())
+		}
+	}
+	return base
+}
+
 func clearOutdatedHistoryDir() {
 	historyDir := util.HistoryDir
 	if !gulu.File.IsExist(historyDir) {
@@ -853,18 +855,8 @@ func clearOutdatedHistoryDir() {
 			continue
 		}
 
-		if dirInfo.ModTime().Unix() < ago {
+		if historyRetentionBase(dirInfo) < ago {
 			removes = append(removes, filepath.Join(historyDir, dir.Name()))
-			continue
-		}
-
-		if dirName := dirInfo.Name(); len(dirName) > len("2006-01-02-150405") {
-			if t, parseErr := time.Parse("2006-01-02-150405", dirName[:len("2006-01-02-150405")]); nil == parseErr {
-				if nameTime := t.Unix(); 0 != nameTime && nameTime < ago {
-					removes = append(removes, filepath.Join(historyDir, dir.Name()))
-					continue
-				}
-			}
 		}
 	}
 	for _, dir := range removes {
@@ -966,6 +958,8 @@ func CreateDocHistory(id string) (err error) {
 		return
 	}
 	generateOpTypeHistory(tree, HistoryOpUpdate)
+	// An explicitly requested version must be selectable immediately.
+	sql.FlushHistoryQueue()
 	return
 }
 

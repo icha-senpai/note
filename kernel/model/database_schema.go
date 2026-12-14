@@ -17,6 +17,11 @@ import (
 )
 
 type DatabaseFieldEdit struct {
+	DateKey      *string                     `json:"dateKey,omitempty"`
+	Columns      *[]string                   `json:"columns,omitempty"`
+	Hidden       *[]string                   `json:"hidden,omitempty"`
+	Filters      *[]*av.ViewFilter           `json:"filters,omitempty"`
+	Sorts        *[]*av.ViewSort             `json:"sorts,omitempty"`
 	ViewID       string                      `json:"viewID,omitempty"`
 	Colors       *[]*av.ConditionalColorRule `json:"colors,omitempty"`
 	NumberFormat *av.NumberFormat            `json:"numberFormat,omitempty"`
@@ -105,7 +110,16 @@ func convertDatabaseValue(value any, target av.KeyType) (any, error) {
 
 func prepareDatabaseSchema(raw []byte, db *av.AttributeView, edit DatabaseFieldEdit) ([]byte, []DatabaseDelta, string, error) {
 	fail := func(msg string) ([]byte, []DatabaseDelta, string, error) { return nil, nil, "", errors.New(msg) }
-	if edit.Action == "colors" || edit.Action == "format" {
+	if edit.Action != "view_query" && (edit.Filters != nil || edit.Sorts != nil) {
+		return fail("review filters and sorts separately")
+	}
+	if edit.Action != "view_columns" && (edit.Columns != nil || edit.Hidden != nil) {
+		return fail("review column layout separately")
+	}
+	if edit.Action != "calendar" && edit.DateKey != nil {
+		return fail("review calendar field separately")
+	}
+	if edit.Action == "calendar" || edit.Action == "colors" || edit.Action == "format" || edit.Action == "view_query" || edit.Action == "view_columns" {
 		return preparePresentation(raw, db, edit)
 	}
 	if edit.ViewID != "" || edit.Colors != nil || edit.NumberFormat != nil {

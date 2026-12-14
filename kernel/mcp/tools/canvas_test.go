@@ -83,6 +83,48 @@ func TestCanvasToolCreateGetAddAndList(t *testing.T) {
 	}
 }
 
+func TestCanvasLibraryScan(t *testing.T) {
+	original := util.DataDir
+	util.DataDir = t.TempDir()
+	t.Cleanup(func() { util.DataDir = original })
+	scope := model.CanvasStorage("")
+	first, second := "20260814120000-abcdefg", "20260814120001-abcdefg"
+	for _, id := range []string{second, first} {
+		if err := scope.Write(id, []byte(`{"scribli":{"title":"Draft","updated":"2026-08-14"},"nodes":[{"text":"alpha"}],"edges":[]}`), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := map[string]any{"action": "list", "search": "draft", "pageSize": 1}
+	get := func(wantError bool) map[string]any {
+		t.Helper()
+		r, err := canvasHandler(q)
+		if err != nil || r.IsError != wantError {
+			t.Fatalf("list: %+v %v", r, err)
+		}
+		if wantError {
+			return nil
+		}
+		return r.StructuredContent.(map[string]any)
+	}
+	page := get(false)
+	if page["items"].([]map[string]any)[0]["id"] != first {
+		t.Fatal("unstable tie break")
+	}
+	q["page"] = 2
+	get(true)
+	q["scan"] = page["scan"]
+	if get(false)["items"].([]map[string]any)[0]["id"] != second {
+		t.Fatal("lost second board")
+	}
+	q["search"] = "dra"
+	get(true)
+	q["search"] = "draft"
+	if err := scope.Write(first, []byte(`{"scribli":{"title":"Draft","updated":"2026-08-14"},"nodes":[{"text":"bravo"}],"edges":[]}`), false); err != nil {
+		t.Fatal(err)
+	}
+	get(true)
+}
+
 func TestCanvasToolAddsScribliNodeMetadata(t *testing.T) {
 	originalDataDir := util.DataDir
 	util.DataDir = filepath.Join(t.TempDir(), "data")

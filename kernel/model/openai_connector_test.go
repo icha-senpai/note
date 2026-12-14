@@ -11,6 +11,45 @@ import (
 	"github.com/icha-senpai/note/kernel/util"
 )
 
+func TestDocumentConnectorNeverWidensScope(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Sync = conf.NewSync()
+	defer revokeConnector(f.box.ID)
+	req := KnowledgeRequest{Notebook: f.box.ID, Action: "openai_grant_document", Document: f.sourceID}
+	for _, source := range []string{"agent", "http", "mcp"} {
+		if _, err := Knowledge(req, source); err == nil {
+			t.Fatal("non-desktop document grant", source)
+		}
+	}
+	res, err := Knowledge(req, "local-ui")
+	if err != nil || res.Connector.Document != f.sourceID {
+		t.Fatal("document grant", err)
+	}
+	for _, id := range []string{"", f.childID, f.box.ID} {
+		req.Document = id
+		if _, err = Knowledge(req, "local-ui"); err == nil {
+			t.Fatal("accepted non-document", id)
+		}
+	}
+	req.Document, req.Action = f.sourceID, "openai_grant"
+	if _, err = Knowledge(req, "local-ui"); err == nil {
+		t.Fatal("silently widened grant")
+	}
+	current, ok := OpenAIConnection(res.ConnectorToken)
+	if !ok || current.Document != f.sourceID {
+		t.Fatal("invalid request replaced original grant")
+	}
+	if rows, err := current.Documents("Target", ""); err != nil || len(rows) != 0 {
+		t.Fatal("sibling visible", err)
+	}
+	if _, err := current.Documents("", "20260718000002-abcdefg"); err == nil {
+		t.Fatal("sibling readable")
+	}
+	if rows, err := current.Documents("Source", ""); err != nil || len(rows) != 1 || rows[0].ID != f.sourceID {
+		t.Fatal("selected document missing", err)
+	}
+}
+
 func TestLocalConnectorConsent(t *testing.T) {
 	f := setupFileOperationTest(t)
 	Conf.Sync = conf.NewSync()

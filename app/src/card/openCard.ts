@@ -296,7 +296,10 @@ export const bindCardEvent = async (options: {
     };
 
     countElement.innerHTML = genCardCount(options.cardsData, index);
+    const answered = new WeakSet<ICard>();
+    let savingReview = false;
     options.element.firstChild.addEventListener("click", (event: MouseEvent) => {
+        if (savingReview) return;
         const target = event.target as HTMLElement;
         let type = "";
         const currentCard = options.cardsData.cards[index];
@@ -398,8 +401,14 @@ export const bindCardEvent = async (options: {
                                 type: filterElement.getAttribute("data-cardtype"),
                                 id: docId,
                                 deckID: Constants.QUICK_DECK_ID,
+                                cardID: currentCard.cardID,
+                                scheduleRevision: currentCard.scheduleRevision,
                                 blockIDs: [currentCard.blockID],
-                            }, () => {
+                            }, response => {
+                                if (response.data?.scheduleRevision) {
+                                    currentCard.scheduleRevision = response.data.scheduleRevision;
+                                    answered.delete(currentCard);
+                                }
                                 const minLang = window.scribli.languages._time["1m"].replace("%s", "");
                                 currentCard.lapses = 0;
                                 currentCard.lastReview = -62135596800000;
@@ -690,12 +699,19 @@ export const bindCardEvent = async (options: {
             return;
         }
         if ("-3" === type || (["1", "2", "3", "4"].includes(type) && actionElements[0].classList.contains("fn__none"))) {
-            fetchPost(type === "-3" ? "/api/riff/skipReviewRiffCard" : "/api/riff/reviewRiffCard", {
+            savingReview = true;
+            void fetchPost(type === "-3" ? "/api/riff/skipReviewRiffCard" : "/api/riff/reviewRiffCard", {
                 deckID: currentCard.deckID,
                 cardID: currentCard.cardID,
                 rating: parseInt(type),
+                ...(type !== "-3" && currentCard.scheduleRevision ?
+                    {scheduleRevision: currentCard.scheduleRevision, correction: answered.has(currentCard)} : {}),
                 reviewedCards: options.cardsData.cards
-            }, () => {
+            }, response => {
+                if (response.data?.scheduleRevision) {
+                    currentCard.scheduleRevision = response.data.scheduleRevision;
+                    answered.add(currentCard);
+                }
                 index++;
                 if (index > options.cardsData.cards.length - 1) {
                     const currentCardType = filterElement.getAttribute("data-cardtype");
@@ -738,7 +754,7 @@ export const bindCardEvent = async (options: {
                     cardsData: options.cardsData
                 });
                 emitEvent(options.app, options.cardsData.cards[index - 1], type);
-            });
+            }).finally(() => { savingReview = false; });
         }
     });
     return editor;

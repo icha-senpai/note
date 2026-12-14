@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/icha-senpai/note/kernel/cache"
 	"github.com/icha-senpai/note/kernel/conf"
+	"github.com/icha-senpai/note/kernel/filesys"
 	"github.com/icha-senpai/note/kernel/treenode"
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
@@ -189,6 +191,43 @@ func TestManuscriptPinAndRestore(t *testing.T) {
 	}
 }
 
+func TestEditorLayoutProjection(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Sync = conf.NewSync()
+	req := KnowledgeRequest{Notebook: f.box.ID, Action: "save_editor_layout", Revision: "initial", EditorLayout: &EditorLayout{Width: "wide", Font: "serif", Spacing: "double"}}
+	first, err := Knowledge(req, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Object, req.Revision = f.sourceID, first.Revision
+	req.EditorLayout = &EditorLayout{Font: "default"}
+	doc, err := Knowledge(req, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Revision = doc.Revision
+	req.EditorLayout = &EditorLayout{Width: "-1"}
+	if _, err = Knowledge(req, "http"); err == nil {
+		t.Fatal("accepted invalid width")
+	}
+	req.Action = "editor_layout"
+	got, err := Knowledge(req, "http")
+	if err != nil || got.Revision != doc.Revision || *got.EditorLayout != *doc.EditorLayout || got.EditorLayout.Effective != (EditorLayout{Width: "wide", Font: "default", Spacing: "double"}) {
+		t.Fatal("layout projection disagrees with journal", err)
+	}
+	req.At = first.Revision
+	got, err = Knowledge(req, "mcp")
+	if err != nil || got.EditorLayout.Effective.Font != "serif" {
+		t.Fatal("historical inheritance", err)
+	}
+	if _, err = Knowledge(KnowledgeRequest{Notebook: f.box.ID, Action: "access", Revision: doc.Revision, Access: &KnowledgeAccess{HTTP: "read", MCP: "off"}}, "local-ui"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Knowledge(req, "mcp"); err == nil {
+		t.Fatal("historical layout bypassed revoked access")
+	}
+}
+
 func TestNotebookWorkspaceRestore(t *testing.T) {
 	f := setupFileOperationTest(t)
 	Conf.Sync = conf.NewSync()
@@ -225,6 +264,70 @@ func TestNotebookWorkspaceRestore(t *testing.T) {
 	restored, err := Knowledge(req, "http")
 	if err != nil || len(restored.History) != 3 || restored.History[1].Workspace.Paused != true || restored.Workspace.Accent != "teal" {
 		t.Fatal("restore erased prior version", err)
+	}
+}
+
+func TestInterruptedCaptureDocument(t *testing.T) {
+	t.Run("root", func(t *testing.T) { interruptedCaptureDocument(t, false) })
+	t.Run("child", func(t *testing.T) { interruptedCaptureDocument(t, true) })
+}
+
+func interruptedCaptureDocument(t *testing.T, nested bool) {
+	f := setupFileOperationTest(t)
+	Conf.Sync, Conf.Editor = conf.NewSync(), conf.NewEditor()
+	req := KnowledgeRequest{Action: "capture", Notebook: f.box.ID, Revision: "initial", Capture: &NotebookCapture{Title: "Research & notes", Text: "**Literal**\n\n{{title}}\n", Origin: f.sourceID}}
+	start, err := Knowledge(req, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Action, req.Object, req.Revision, req.Capture = "preview_capture", start.Objects[0].ID, start.Revision, nil
+	if nested {
+		req.CaptureParent = f.sourceID
+	}
+	preview, err := Knowledge(req, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate stopping after the document is published but before the inbox journal is advanced.
+	tree := preview.CaptureDocument.tree(f.box.ID)
+	if nested && tree.Path != "/"+f.sourceID+"/"+tree.ID+".sy" {
+		t.Fatal("incorrect child destination", tree.Path)
+	}
+	if _, err = filesys.WriteTree(tree); err != nil {
+		t.Fatal(err)
+	}
+	if nested && checkUnindexedCapture(f.box.ID, tree.ID) == nil {
+		t.Fatal("missed an unindexed child document")
+	}
+	treenode.UpsertBlockTree(tree)
+	t.Cleanup(func() { cache.RemoveTreeData(tree.ID); cache.RemoveDocIAL(tree.Path) })
+	path := filepath.Join(util.DataDir, f.box.ID, tree.Path)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested {
+		wrong := req
+		wrong.CaptureParent = ""
+		if _, err := Knowledge(wrong, "http"); err == nil {
+			t.Fatal("resumed under a different parent")
+		}
+	}
+	retry, err := Knowledge(req, "http")
+	if err != nil || !retry.CaptureDocument.Resume {
+		t.Fatal("failed to identify interrupted filing", err)
+	}
+	req.Action, req.Plan = "file_capture", retry.Plan
+	filed, err := Knowledge(req, "mcp")
+	if err != nil || filed.Objects[0].Document != tree.ID || filed.Objects[0].Capture.Origin != f.sourceID {
+		t.Fatal("failed to resume filing", err)
+	}
+	if _, err = Knowledge(req, "http"); err == nil {
+		t.Fatal("accepted duplicate request")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("resume rewrote document", err)
 	}
 }
 
@@ -276,6 +379,29 @@ func TestNotebookCaptureLifecycle(t *testing.T) {
 	req.Capture.State, req.Capture.FiledUnder = "inbox", ""
 	if restored, err := Knowledge(req, "http"); err != nil || restored.Objects[0].ID != item.ID {
 		t.Fatal("restore failed", err)
+	}
+	history := KnowledgeRequest{Action: "history", Notebook: f.box.ID, Object: item.ID, Kind: "capture", PageSize: 2, At: archived.Revision}
+	page, err := Knowledge(history, "mcp")
+	if err != nil || page.Total != 3 || page.NextPage != 2 || len(page.History) != 2 || page.History[0].Revision != archived.Revision || page.History[1].Revision != filed.Revision {
+		t.Fatal("incorrect history prefix", err)
+	}
+	history.Page = page.NextPage
+	page, err = Knowledge(history, "http")
+	if err != nil || page.Total != 3 || page.NextPage != 0 || len(page.History) != 1 || page.History[0].Revision != first.Revision {
+		t.Fatal("incorrect last page", err)
+	}
+	history.At = ""
+	if _, err = Knowledge(history, "mcp"); err == nil {
+		t.Fatal("missing snapshot accepted")
+	}
+	history.Page, history.PageSize = 1, 101
+	if _, err = Knowledge(history, "http"); err == nil {
+		t.Fatal("accepted oversized page")
+	}
+	history.Page, history.PageSize = 0, 0
+	page, err = Knowledge(history, "http")
+	if err != nil || page.Total != 1 || len(page.History) != 4 {
+		t.Fatal("legacy history truncated", err)
 	}
 	if after, err := os.ReadFile(filename); err != nil || !bytes.Equal(before, after) {
 		t.Fatal("filing edited native document")
@@ -592,6 +718,30 @@ func TestKnowledgeComputedHistory(t *testing.T) {
 	if len(trail) != 3 || trail[0].After.Value != float64(10) || trail[0].Before.Error != "division by zero" || trail[1].Before.Value != float64(15) || trail[1].Field != input.ID {
 		t.Fatalf("unexpected formula history: %+v", trail)
 	}
+	req.Explain = true
+	steps := run("provenance", derived).Calculation
+	if len(steps) != 3 || steps[0].State.Value != float64(10) || steps[0].Inputs[0] != ratio.ID || steps[1].Inputs[0] != input.ID || steps[2].Name != "Amount" || steps[2].State.Value != float64(3) {
+		t.Fatalf("wrong calculation: %+v", steps)
+	}
+	tip := req.Revision
+	req.At = trail[1].Revision
+	steps = run("provenance", derived).Calculation
+	if len(steps) != 3 || steps[0].State.Error != "division by zero" || steps[2].Name != "Cost" || steps[2].State.Value != float64(0) {
+		t.Fatalf("lost historical formula error: %+v", steps)
+	}
+	req.At, req.Revision, req.Explain = "", tip, false
+	var choice KnowledgeField
+	for _, field := range run("define", KnowledgeField{Name: "Branch", Type: "number", Formula: `choose(true, field("` + input.ID + `"), field("` + derived.ID + `"))`}).Fields {
+		if field.Name == "Branch" {
+			choice = field
+		}
+	}
+	req.Explain = true
+	steps = run("provenance", choice).Calculation
+	if len(steps) != 2 || steps[1].Field != input.ID {
+		t.Fatal("reported unused formula branch", steps)
+	}
+	req.Explain = false
 	for _, expr := range []string{`field("` + derived.ID + `")`, `abs("x")`, `os.Getenv("HOME")`, `field("bad")`, `1 + false`, `func(){}()`} {
 		req.Field = ratio
 		req.Field.Formula = expr

@@ -1,4 +1,6 @@
 const fs = require("fs");
+const {execFile} = require("node:child_process");
+const {promisify} = require("node:util");
 const {randomBytes} = require("node:crypto");
 const path = require("path");
 const {test, expect, chromium} = require("./helpers/playwright");
@@ -58,6 +60,54 @@ const typeIntoActiveDoc = async (page, text) => {
     await page.keyboard.type(text);
     await expect(editor).toContainText(text);
 };
+
+test("Native branch discussion stages only the reviewed occurrence and keeps block metadata", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const document = await createDoc(scribli, "Peer review", "Draft \u{1F4D6} **Draft**\n\nOriginal ending");
+        await openDoc(scribli, document, "Peer review");
+        const block = await visibleEditor(page).locator("[data-type=NodeParagraph]").first().getAttribute("data-node-id");
+        await api("/api/attr/setBlockAttrs", {id: block, attrs: {"custom-review": "preserve"}});
+        const client = await branchClient(page, {notebook, document});
+        const draft = await client("create", {name: "Editorial"});
+        const row = draft.blocks.find(b => b.id === block);
+        const context = {branch: draft.branch, block};
+        const discussion = {operation: "suggest", hash: row.currentSignature, start: Array.from(row.current.slice(0, row.current.lastIndexOf("Draft"))).length, quote: "Draft", text: "Final"};
+        const proposed = await client("discuss", {...context, revision: draft.revision, discussion});
+        const id = proposed.blocks.find(b => b.id === block).threads[0].id;
+        const reply = await api("/api/history/discussBranch", {...context, document, notebook, revision: proposed.revision, discussion: {id, operation: "reply", text: "Checked the proof"}});
+        await expect(client("discuss", {...context, revision: proposed.revision, discussion: {id, operation: "stage"}})).rejects.toThrow(/changed/);
+        await visibleEditor(page).locator(`[data-node-id="${block}"]`).hover();
+        await page.locator(`.layout__wnd--active .protyle-gutters [data-node-id="${block}"]:visible`).first().click();
+        await page.getByText("Comments and suggestions", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        const thread = review.locator(".branch-discussion").first();
+        await expect(thread).toContainText("Checked the proof");
+        await thread.getByText("Show passage").click();
+        expect(await thread.locator("textarea").first().evaluate(el => el.selectionStart === el.value.lastIndexOf("Draft"))).toBe(true);
+        await thread.getByText("Stage suggestion").click();
+        await expect(review.locator("section[data-state=pending]")).toHaveCount(1);
+        const staged = await client("get", {branch: draft.branch});
+        expect(staged.revision).not.toBe(reply.revision);
+        expect(staged.blocks.find(b => b.id === block).threads[0].state).toBe("staged");
+        expect((await getBlockKramdown(scribli, block)).kramdown).toContain("**Draft**");
+        await review.locator("section[data-state=pending] input").check();
+        await review.getByText("Accept selected (1)").click();
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(review.locator("section[data-state=applied]")).toHaveCount(1);
+        const saved = (await getBlockKramdown(scribli, block)).kramdown;
+        expect(saved).toContain("Draft \u{1F4D6} **Final**");
+        expect((await api("/api/attr/getBlockAttrs", {id: block}))["custom-review"]).toBe("preserve");
+        expect((await getBlockKramdown(scribli, document)).kramdown).not.toContain("Checked the proof");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
 
 test("Document branches isolate visual drafts until selected approval", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
@@ -242,7 +292,9 @@ test("Workspace kits remap linked schemas, formulas, actions and dashboards with
         const exported = await client("export_kit", {kit: {databases: [a, b]}});
         expect(exported.kit.definition).not.toContain("Confidential design draft");
         expect(exported.kit.definition).not.toContain(itemID);
-        const portable = {databases: [c, d], definition: exported.kit.definition};
+        const definition = JSON.parse(exported.kit.definition);
+        definition.databases[1].actions.push({name: "Timed update", trigger: "schedule", start: "2025-01-01T00:00:00Z", disabled: false, field: hours, value: 4});
+        const portable = {databases: [c, d], definition: JSON.stringify(definition)};
         const call = (action, args = {}) => api("/api/knowledge/call", {action, notebook, kit: portable, ...args});
         const reviewed = await call("preview_kit");
         await call("apply_kit", {revision: reviewed.revision, plan: reviewed.kit.plan});
@@ -256,7 +308,178 @@ test("Workspace kits remap linked schemas, formulas, actions and dashboards with
         expect(field(clone, "Hours").id).not.toBe(hours);
         expect(field(clone, "Work days").scribliFormula).toContain(field(clone, "Hours").id);
         expect(clone.actions[0].field).toBe(field(clone, "Completed").id);
+        expect(clone.actions.find(a => a.trigger === "schedule")).toMatchObject({disabled: true, field: field(clone, "Hours").id});
         expect((await client("dashboard")).workspace.widgets[1].object).toBe(`database:${d}`);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Workspace kits remap timestamp calendars without copying source records", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const install = async (newDocument, definition) => {
+            const kit = {newDocument, definition};
+            const preview = await api("/api/knowledge/call", {notebook, action: "preview_kit", kit});
+            const result = await api("/api/knowledge/call", {notebook, action: "apply_kit", kit, revision: preview.revision, plan: preview.kit.plan});
+            return {id: result.kit.impact[0].database, doc: result.kit.document};
+        };
+        const cutoff = new Date(2020, 0, 1).getTime();
+        const fields = ["created", "updated"].map(type => ({id: type, type, name: `Record ${type}`, [type]: {includeTime: type === "updated"}}));
+        const views = fields.map(({type}) => ({name: `By ${type}`, type: "calendar", date: type,
+            filters: [{column: type, operator: ">=", value: {type, [type]: {content: cutoff, isNotEmpty: true}}}]}));
+        const definition = {version: 1, name: "Journal", databases: [{id: "log", name: "Log", fields, views}]};
+        const invalid = JSON.parse(JSON.stringify(definition));
+        invalid.databases[0].fields[0].formula = "1";
+        await expect(client("preview_kit", {kit: {newDocument: "Invalid", definition: JSON.stringify(invalid)}})).rejects.toThrow(/timestamp fields/);
+        const source = await install("Source calendar", JSON.stringify(definition));
+        const {itemID} = await database("item_add", {id: source.id, content: "Source only", detached: true});
+        const read = async id => (await database("describe", {id})).database;
+        const before = await read(source.id);
+        const exported = (await client("export_kit", {kit: {databases: [source.id]}})).kit.definition;
+        expect(exported).not.toContain(itemID);
+        expect(exported).not.toContain("Source only");
+        const portable = JSON.parse(exported);
+        portable.databases[0].name = "New log";
+        const {id, doc} = await install("New calendar", JSON.stringify(portable));
+        const copy = await read(id);
+        expect(copy.records).toBe(0);
+        const row = await database("item_add", {id, content: "Destination only", detached: true});
+        for (const {type} of fields) {
+            const field = copy.fields.find(f => f.type === type);
+            expect(field.id).not.toBe(before.fields.find(f => f.type === type).id);
+            expect(field[type].includeTime).toBe(type === "updated");
+            const view = copy.views.find(v => v.name === `By ${type}`);
+            expect(view).toMatchObject({dateKey: field.id, effectiveDateKey: field.id});
+            expect(view.filters[0]).toMatchObject({column: field.id, value: {[type]: {content: cutoff}}});
+            const rendered = await database("render", {id, viewID: view.id});
+            expect(rendered.rows.map(r => r.id)).toEqual([row.itemID]);
+        }
+        expect((await read(source.id)).revision).toBe(before.revision);
+        await openDoc(scribli, doc, "New calendar");
+        const calendar = visibleEditor(page).locator(`.av[data-av-id="${id}"] .av__calendar`);
+        await expect(calendar.locator(".av__calendar-grid")).toContainText("Destination only");
+        await expect(calendar.locator("[data-calendar-action=schedule]")).toHaveCount(0);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Workspace kits create linked databases in a new document and preserve encrypted copies", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const host = await api("/api/filetree/createDocWithMd", {notebook, path: "/Kit host", markdown: "Unchanged source"});
+        await openDoc(scribli, host, "Kit host");
+        const original = path.join(workspace, "data", notebook, `${host}.sy`);
+        const before = fs.readFileSync(original);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Workspace kits", {exact: true}).click();
+        await explorer.getByText("Projects and tasks", {exact: true}).click();
+        await explorer.getByLabel("Create new databases in one document").check();
+        await explorer.getByLabel("New kit document title").fill("Research & delivery");
+        await explorer.getByText("Preview installation").click();
+        await expect(explorer.locator("main")).toContainText("Tasks -> Research & delivery");
+        await explorer.getByLabel("Create under the current document").check();
+        await expect(explorer.getByText("Install kit", {exact: true})).toHaveCount(0);
+        await explorer.getByText("Preview installation").click();
+        await expect(explorer.locator("main")).toContainText("Tasks -> /Kit host/Research & delivery");
+        const installed = page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "apply_kit");
+        await explorer.getByText("Install kit", {exact: true}).click();
+        const response = await (await installed).json();
+        expect(response.code, response.msg).toBe(0);
+        const {document, impact} = response.data.kit;
+        expect(response.data.kit.parentID).toBe(host);
+        expect(fs.existsSync(path.join(workspace, "data", notebook, host, `${document}.sy`))).toBe(true);
+        expect(fs.existsSync(path.join(workspace, "data", notebook, `${document}.sy`))).toBe(false);
+        await expect(visibleEditor(page).locator(".av")).toHaveCount(2);
+        const db = await branchClient(page, {notebook}, "database");
+        const [projects, tasks] = await Promise.all(impact.map(async d => (await db("describe", {id: d.database})).database));
+        expect(projects.anchors[0].document).toBe(document);
+        expect(tasks.anchors[0].document).toBe(document);
+        expect(projects.fields.find(f => f.name === "Work items").relation.avID).toBe(tasks.id);
+        expect(tasks.fields.find(f => f.name === "Project").relation.avID).toBe(projects.id);
+        const project = await db("item_add", {id: projects.id, content: "Linked project", detached: true});
+        const task = await db("item_add", {id: tasks.id, content: "Draft", detached: true});
+        const set = (name, value) => db("item_update", {id: tasks.id, itemID: task.itemID,
+            keyID: tasks.fields.find(f => f.name === name).id, value: JSON.stringify(value)});
+        await set("Project", {type: "relation", relation: {blockIDs: [project.itemID]}});
+        await set("Hours", {type: "number", number: {content: 16, isNotEmpty: true}});
+        const current = (await db("describe", {id: tasks.id})).database;
+        const batch = {revision: current.revision, transfer: {mode: "export", format: "csv", includeRelations: true, includeFormulas: true}};
+        const snapshot = (await db("preview_cells", {id: tasks.id, batch})).batch.transfer;
+        expect(snapshot.data).toContain(`record:${projects.id}:${project.itemID}`);
+        expect(snapshot.data).not.toContain("Linked project");
+        expect(snapshot.data).toContain(",16,2,");
+        const http = await api("/api/knowledge/call", {notebook, action: "preview_cells", object: `database:${tasks.id}`, batch});
+        expect(http.batch.transfer).toEqual(snapshot);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        await explorer.locator(`[data-database="database:${tasks.id}"]`).click();
+        await explorer.getByText("CSV and TSV", {exact: true}).click();
+        await explorer.getByLabel("Export formula results and errors (read-only)").check();
+        await explorer.getByLabel("Export linked record IDs (read-only)").check();
+        // Capture the downloadable bytes without invoking the OS save dialog.
+        await page.evaluate(() => {
+            const click = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+                if (!this.download.endsWith(".csv")) return click.call(this);
+                HTMLAnchorElement.prototype.click = click;
+                window.exportedCSV = fetch(this.href).then(response => response.text());
+            };
+        });
+        await explorer.getByRole("button", {name: "Export", exact: true}).click();
+        await expect(explorer.locator("[role=status]")).toContainText("1");
+        expect(await page.evaluate(() => window.exportedCSV)).toBe(snapshot.data);
+        await explorer.getByLabel("Delimited data with headers").fill(snapshot.data);
+        await explorer.getByText("Map columns", {exact: true}).click();
+        await expect(explorer.locator("table select:disabled")).toHaveCount(3);
+        await page.keyboard.press("Escape");
+        expect((await db("describe", {id: tasks.id})).database.revision).toBe(current.revision);
+        expect(fs.readFileSync(original)).toEqual(before);
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const box = (await api("/api/notebook/createEncryptedNotebook", {name: "Private kits", password})).notebook.id;
+        const knowledge = await branchClient(page, {notebook: box}, "knowledge");
+        const privateHost = await api("/api/filetree/createDocWithMd", {notebook: box, path: "/Library", markdown: "Keep this note"});
+        const kit = {newDocument: "Private reading", starter: "reading", parentID: privateHost};
+        await expect(knowledge("preview_kit", {kit: {...kit, parentID: host}})).rejects.toThrow();
+        const initial = await knowledge("preview_kit", {kit});
+        expect(initial.kit.parentPath).toBe("/Library");
+        await api("/api/filetree/renameDocByID", {id: privateHost, title: "Private library"});
+        await expect(knowledge("apply_kit", {kit, revision: initial.revision, plan: initial.kit.plan})).rejects.toThrow(/preview changed/);
+        const preview = await knowledge("preview_kit", {kit});
+        expect(preview.kit.parentPath).toBe("/Private library");
+        expect(preview.kit.impact[0]).toMatchObject({create: true, records: 0});
+        const args = {kit, revision: preview.revision, plan: preview.kit.plan};
+        await expect(knowledge("apply_kit", {...args, kit: {...kit, newDocument: "Different"}})).rejects.toThrow(/preview changed/);
+        await expect(knowledge("apply_kit", {...args, kit: {...kit, parentID: ""}})).rejects.toThrow(/preview changed/);
+        const result = (await knowledge("apply_kit", args)).kit;
+        expect(fs.readFileSync(path.join(workspace, "data", box, privateHost, `${result.document}.sy`)).includes("Private reading")).toBe(false);
+        await expect(knowledge("apply_kit", args)).rejects.toThrow(/preview changed/);
+        const id = result.impact[0].database;
+        const file = path.join(workspace, "data", box, "storage", "av", `${id}.json`);
+        expect(fs.readFileSync(file).includes("Reading list")).toBe(false);
+        expect(fs.existsSync(path.join(workspace, "data", "storage", "av", `${id}.json`))).toBe(false);
+        const read = () => api("/api/knowledge/call", {action: "describe_database", notebook: box, object: `database:${id}`});
+        await api("/api/notebook/closeNotebook", {notebook: box});
+        await expect(read()).rejects.toThrow();
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook: box, password});
+        await expect.poll(() => checkBlockExists(scribli, result.document)).toBeTruthy();
+        expect((await read()).database.anchors[0].document).toBe(result.document);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -407,6 +630,116 @@ test("Record forms preserve hidden values and reject stale layouts across client
         expect((await read()).record.cells[notes].value).toBe("Approved");
         await explorer.getByText("Run history", {exact: true}).click();
         await expect(explorer.locator("details")).toContainText("manual (1)");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Native schedules require reviewed activation and run once on the notebook clock", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    test.setTimeout(110000);
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Clock QA", "Source paragraph");
+        const blockID = await newNodeID(scribli);
+        const {id} = await db("create", {name: "Clock", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Review", type: "text"});
+        const {itemID} = await db("item_add", {id, content: "First", detached: true});
+        const describe = () => db("describe", {id});
+        await openDoc(scribli, host, "Clock QA");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Database actions", {exact: true}).click();
+        await explorer.getByPlaceholder("Rule name").fill("Scheduled review");
+        await explorer.getByLabel("Trigger", {exact: true}).selectOption("schedule");
+        await explorer.getByLabel("First run (local time)").fill("2025-03-01T12:00");
+        await explorer.getByLabel("Set field", {exact: true}).selectOption(keyID);
+        await explorer.getByLabel("New explicit value").fill("Review now");
+        await explorer.getByText("Save paused schedule", {exact: true}).click();
+        await explorer.getByText("Preview schedule", {exact: true}).click();
+        await expect(explorer.locator("main")).toContainText(itemID);
+        const {database, revision} = await describe();
+        const action = database.actions[0];
+        expect(action).toMatchObject({disabled: true, trigger: "schedule"});
+        const batch = {revision: database.revision, actionID: action.id};
+        const {plan} = (await db("preview_cells", {id, batch})).batch;
+        const activate = {id, databaseRevision: database.revision, revision, databaseAction: {...action, disabled: false}};
+        await expect(db("save_database_action", activate)).rejects.toThrow(/preview/);
+        await expect(db("apply_cells", {id, batch: {...batch, plan}})).rejects.toThrow(/clock/);
+        await expect(api("/api/knowledge/call", {...activate, notebook, object: `database:${id}`, action: "save_database_action", plan})).rejects.toThrow(/preview/);
+        await db("item_add", {id, content: "Second", detached: true});
+        await expect(db("save_database_action", {...activate, plan})).rejects.toThrow(/changed/);
+        await explorer.getByText("Activate schedule", {exact: true}).click();
+        await expect(explorer.getByRole("status")).toContainText("changed");
+        const current = await describe();
+        batch.revision = current.database.revision;
+        const fresh = (await db("preview_cells", {id, batch})).batch;
+        expect(fresh.changes).toHaveLength(2);
+        await db("save_database_action", {...activate, databaseRevision: batch.revision, plan: fresh.plan});
+        // Two identical effects in one clock tick: the second receipt must
+        // not displace the first run's undo, regardless of action ID order.
+        const twin = await db("save_database_action", {id, revision: (await describe()).revision, databaseRevision: batch.revision,
+            databaseAction: {...action, id: "", name: "Review duplicate"}});
+        const second = (await db("preview_cells", {id, batch: {...batch, actionID: twin.databaseAction.id}})).batch;
+        await db("save_database_action", {id, revision: twin.revision, databaseRevision: batch.revision,
+            databaseAction: {...twin.databaseAction, disabled: false}, plan: second.plan});
+        const call = (action, args) => api("/api/knowledge/call", {notebook, object: `database:${id}`, action, ...args});
+        const paused = await call("save_database_action", {revision: (await describe()).revision, databaseRevision: batch.revision,
+            databaseAction: {...action, id: "", name: "Revoked", value: "Should not run"}});
+        const extra = paused.database.actions[0];
+        const reviewed = await call("preview_cells", {batch: {revision: batch.revision, actionID: extra.id}});
+        await call("save_database_action", {revision: paused.revision, databaseRevision: batch.revision,
+            databaseAction: {...extra, disabled: false}, plan: reviewed.batch.plan});
+        await page.keyboard.press("Escape");
+        await expect(explorer).toHaveCount(0);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const access = page.locator(".knowledge__access");
+        await access.locator("summary").click();
+        await access.getByLabel("HTTP").selectOption("read");
+        const policy = page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "access");
+        await access.getByText("Save access").click();
+        expect((await (await policy).json()).code).toBe(0);
+        await page.keyboard.press("Escape");
+        await expect(access).toHaveCount(0);
+        await expect.poll(async () => (await describe()).database.executions?.length, {timeout: 75000, intervals: [1000, 2000]}).toBe(2);
+        const result = (await describe()).database;
+        expect(result.executions.map(e => e.actionID).sort()).toEqual([action.id, twin.databaseAction.id].sort());
+        expect(result.executions[0]).toMatchObject({trigger: "schedule", source: "mcp", count: 2, slot: new Date(action.start).toISOString().replace("000Z", "000000000Z")});
+        expect(result.executions[1]).toMatchObject({trigger: "schedule", source: "mcp", count: 0});
+        const undo = {revision: result.revision, undo: true};
+        const proposed = (await db("preview_cells", {id, batch: undo})).batch;
+        expect(proposed.changes).toHaveLength(2);
+        expect((await call("preview_cells", {batch: undo})).batch.changes).toEqual(proposed.changes);
+        expect((await db("record", {id, itemID})).record.cells[keyID].value).toBe("Review now");
+        await openDoc(scribli, host, "Clock QA");
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("Review now");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        await explorer.locator(`[data-database="database:${id}"]`).click();
+        await explorer.getByText("Database actions", {exact: true}).click();
+        await explorer.getByLabel("Database actions", {exact: true}).selectOption(action.id);
+        await expect(explorer.getByText("Pause and save schedule", {exact: true})).toBeVisible();
+        await explorer.getByText("Run history", {exact: true}).click();
+        await expect(explorer.locator("details")).toContainText("Scheduled for");
+        await explorer.getByText("Pause and save schedule", {exact: true}).click();
+        await explorer.getByText("Preview schedule", {exact: true}).click();
+        await explorer.getByText("Activate schedule", {exact: true}).click();
+        await expect(explorer.getByText("Pause and save schedule", {exact: true})).toBeVisible();
+        expect((await describe()).database.executions).toHaveLength(2);
+        await explorer.locator(`[data-database="database:${id}"]`).click();
+        await explorer.getByText("Bulk edit", {exact: true}).click();
+        await explorer.getByText("Preview last batch undo", {exact: true}).click();
+        await explorer.getByText("Undo (2)", {exact: true}).click();
+        await expect.poll(async () => (await describe()).database.executions[2]?.undoOf).toBe(result.executions[0].id);
+        await expect(db("apply_cells", {id, batch: {...undo, plan: proposed.plan}})).rejects.toThrow(/changed/);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -602,7 +935,14 @@ test("Database placements keep independent tabs without changing shared records 
 
 test("Database formulas preview live, follow IDs and reject cycles and direct writes", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
-    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const accessibility = process.platform === "win32" && process.env.SCRIBLI_TEST_UIA === "1";
+    const scribli = await launchScribli(testInfo, {workspaceArg: false, accessibility});
+    const reportButtons = async () => {
+        const {stdout} = await promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+            path.join(__dirname, "helpers", "report-accessibility.ps1"), "-ElectronPid", String(scribli.process.pid)],
+        {windowsHide: true, timeout: 15000});
+        return JSON.parse(stdout);
+    };
     const {page, api} = scribli;
     try {
         await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
@@ -668,6 +1008,12 @@ test("Database formulas preview live, follow IDs and reject cycles and direct wr
         expect((await cell(next.fieldID, viewID)).typed).toBe(5);
         await review({action: "formula", keyID: cost, formula: `100 / field("${keyID}")`});
         expect(await cell(cost, viewID)).toMatchObject({typed: null, error: "division by zero"});
+        const failed = (await database("report", {id, report: {measure: next.fieldID, explainItem: itemID, revision: (await read()).revision}})).report;
+        expect(failed.calculation).toMatchObject([
+            {name: "Cost plus tax", state: {error: "division by zero"}},
+            {name: "Cost", state: {error: "division by zero"}},
+            {name: "Billable time", state: {value: 0}},
+        ]);
         await set(keyID, 4);
         expect((await cell(next.fieldID, viewID)).typed).toBe(30);
         const live = fs.readFileSync(file);
@@ -682,6 +1028,18 @@ test("Database formulas preview live, follow IDs and reject cycles and direct wr
         expect(current.captures).toContain(capture);
         const past = await report({measure: cost, capture});
         expect(past.total.sum).toBe(21);
+        const explain = {measure: cost, explainItem: itemID, revision: past.revision, capture};
+        const steps = (await report(explain)).calculation;
+        expect(steps).toMatchObject([
+            {name: "Cost", formula: `field("${keyID}") * 3`, inputs: [keyID], state: {value: 21}},
+            {name: "Hours", field: keyID, state: {value: 7, origin: itemID}},
+        ]);
+        const inspected = await api("/api/knowledge/call", {notebook, object: `database:${id}`, action: "database_report", report: explain});
+        expect(inspected.report.calculation).toEqual(steps);
+        await expect(report({...explain, capture: ""})).rejects.toThrow(/changed/);
+        await expect(report({...explain, revision: ""})).rejects.toThrow(/changed/);
+        await expect(report({...explain, measure: keyID})).rejects.toThrow(/computed/);
+        await expect(report({...explain, explainItem: await newNodeID(scribli)})).rejects.toThrow(/unavailable/);
         const oldReport = await api("/api/knowledge/call", {notebook, object: `database:${id}`, action: "database_report",
             report: {measure: cost, capture, drill: past.cells[0].id, revision: past.revision}});
         expect(oldReport.report.records[0]).toMatchObject({itemID, value: 21});
@@ -695,11 +1053,82 @@ test("Database formulas preview live, follow IDs and reject cycles and direct wr
         await explorer.getByLabel("Compare with").selectOption(capture);
         await expect(chart).toContainText("Change: 4");
         await explorer.getByLabel("Presentation").selectOption("pivot");
-        await chart.getByRole("button", {name: "21"}).click();
+        const currentValue = chart.getByRole("button", {name: /^25 .*Cost .*Sum .*Current database/});
+        const oldValue = chart.getByRole("button", {name: /^21 .*Cost .*Sum .*2025-03-12/});
+        await expect(chart.locator('button[tabindex="0"]')).toHaveCount(1);
+        await currentValue.press("ArrowRight");
+        await expect(oldValue).toBeFocused();
+        if (accessibility) {
+            const buttons = await reportButtons();
+            for (const value of [currentValue, oldValue]) {
+                expect(buttons).toContainEqual({name: await value.getAttribute("aria-label"), enabled: true, focusable: true, invokable: true});
+            }
+        }
+        await page.keyboard.press("Enter");
+        const detail = explorer.locator(".database-report__detail");
+        await expect(detail).toBeFocused();
         await expect(explorer.locator(`[data-item="${itemID}"]`)).toContainText("Design");
         await expect(explorer.locator(`[data-item="${itemID}"]`)).toContainText("21");
-        await chart.getByRole("button", {name: "25"}).click();
+        await expect(detail.getByRole("button", {name: "Design"})).toHaveCount(0);
+        if (accessibility) {
+            const buttons = await reportButtons();
+            expect(buttons.some(b => b.name === "Design")).toBe(false);
+            expect(buttons).toContainEqual({name: "Back to report value", enabled: true, focusable: true, invokable: true});
+            expect(buttons).toContainEqual(expect.objectContaining({name: "Explain calculation", enabled: true, focusable: true, disclosure: "Collapsed"}));
+        }
+        await detail.getByText("Explain calculation", {exact: true}).press("Enter");
+        await expect(detail.locator("h4")).toBeFocused();
+        await expect(detail.locator("section")).toContainText("Hours: 7");
+        if (accessibility) {
+            expect(await reportButtons()).toContainEqual(expect.objectContaining({name: "Explain calculation", disclosure: "Expanded"}));
+        }
+        await expect(detail.locator("section")).not.toContainText("Billable time");
+        await page.keyboard.press("Escape");
+        await expect(oldValue).toBeFocused();
+        await page.keyboard.press("Home");
+        await expect(currentValue).toBeFocused();
+        await page.keyboard.press("Enter");
         await expect(explorer.locator(`[data-item="${itemID}"]`)).toContainText("25");
+        if (accessibility) {
+            expect(await reportButtons()).toContainEqual({name: "Design", enabled: true, focusable: true, invokable: true});
+        }
+        await detail.getByText("Explain calculation", {exact: true}).press("Enter");
+        await expect(detail.locator("section")).toContainText("Billable time: 4");
+        await expect(detail.locator("section")).toContainText("Cost: 25");
+        await detail.getByRole("button", {name: "Back to report value"}).press("Enter");
+        await expect(currentValue).toBeFocused();
+        const historyFile = path.join(historical, `${id}.json`);
+        const originalHistory = fs.readFileSync(historyFile);
+        const windowInfo = current.historyWindows.find(w => w.capture === capture);
+        expect(windowInfo).toMatchObject({eligible: true, bytes: originalHistory.length});
+        expect(oldReport.report.historyWindows).toEqual(current.historyWindows);
+        await explorer.getByLabel("Compare with").selectOption("");
+        await explorer.locator("summary").filter({hasText: "Saved checkpoints"}).click();
+        await explorer.locator("summary").filter({hasText: "Eligible for cleanup"}).click();
+        await explorer.getByRole("button", {name: capture, exact: true}).press("Enter");
+        await expect(explorer.getByLabel("Report version")).toHaveValue(capture);
+        await expect(chart.getByRole("button", {name: /^21 /})).toBeVisible();
+        await explorer.getByLabel("Checkpoint name").fill("Original cost");
+        const keep = explorer.getByRole("button", {name: "Keep selected history version"});
+        fs.writeFileSync(historyFile, live);
+        await keep.click();
+        await expect(explorer.getByRole("status").filter({hasText: /changed/i})).toBeVisible();
+        expect((await report({})).checkpoints || []).toHaveLength(0);
+        fs.writeFileSync(historyFile, originalHistory);
+        await keep.press("Enter");
+        await expect(explorer.getByLabel("Report version")).toHaveValue(/^saved-/);
+        const retainedID = await explorer.getByLabel("Report version").inputValue();
+        const retainArgs = {databaseRevision: past.revision, historyCapture: capture, checkpointName: "Original cost"};
+        const retained = (await database("save_checkpoint", {id, ...retainArgs})).checkpoint;
+        expect(retained).toMatchObject({id: retainedID, sourceCapture: capture, revision: past.revision});
+        expect((await api("/api/knowledge/call", {action: "save_database_checkpoint", notebook, object: `database:${id}`, ...retainArgs})).checkpoint).toEqual(retained);
+        expect(fs.readFileSync(historyFile)).toEqual(originalHistory);
+        fs.renameSync(historyFile, `${historyFile}.outside-coverage`);
+        await expect(report({capture})).rejects.toThrow(/not captured/);
+        expect((await report({measure: cost, capture: retainedID})).total.sum).toBe(21);
+        expect((await report({...explain, capture: retainedID})).calculation).toEqual(steps);
+        expect((await report({measure: cost})).total.sum).toBe(25);
+        await expect(chart.getByRole("button", {name: /^21 .*Original cost/})).toBeVisible();
         expect(fs.readFileSync(file)).toEqual(live);
         await page.keyboard.press("Escape");
         await expect(embedded.locator(`.av__row[data-id="${itemID}"] [data-col-id="${cost}"]`)).toContainText("25");
@@ -790,6 +1219,409 @@ test("Database linked values and totals track related edits after an empty rollu
         await expect(explorer.locator("main h2")).toHaveText("Projects");
         await page.keyboard.press("Escape");
         await expect(embedded.locator(`.av__row[data-id="${project}"] [data-col-id="${total}"]`)).toContainText("12");
+
+        // A sparse historical target has only the second task. Its label must
+        // not inherit the missing first task's ID or imply a complete sum.
+        const dir = path.join(scribli.workspace, "history", "2025-03-12-101112-update", "storage", "av");
+        fs.mkdirSync(dir, {recursive: true});
+        const file = owner => path.join(scribli.workspace, "data", "storage", "av", `${owner}.json`);
+        const partial = JSON.parse(fs.readFileSync(file(tasks), "utf8"));
+        for (const col of partial.keyValues) {
+            if (col.values) col.values = col.values.filter(v => v.blockID !== a);
+        }
+        fs.writeFileSync(path.join(dir, `${tasks}.json`), JSON.stringify(partial));
+        fs.copyFileSync(file(id), path.join(dir, `${id}.json`));
+        const created = String(new Date(2025, 2, 12, 10, 11, 12).getTime() / 1000);
+        const past = (await database("history", {id, created})).rows[0].cells;
+        expect(past.find(c => c.keyID === keyID)).toMatchObject({typed: [a, b], value: "Review"});
+        expect(past.find(c => c.keyID === total)).toMatchObject({typed: null, unavailable: true});
+        const historical = await api("/api/av/renderHistoryAttributeView", {id, created});
+        const cells = historical.view.rows[0].cells;
+        expect(cells.find(c => c.value.keyID === total).value.rollup.unavailable).toBe(true);
+        expect(cells.find(c => c.value.keyID === keyID).value.relation.contents[0].blockID).toBe(b);
+        // Exercise the native cell renderer with the actual history response
+        // without requiring the background document history search index.
+        const preview = await createDoc(scribli, "Sparse preview", "Saved rows");
+        const placement = await newNodeID(scribli);
+        await insertBlock(scribli, `<div class="av" data-node-id="${placement}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: preview});
+        const route = async handler => {
+            if (handler.request().postDataJSON()?.blockID !== placement) return handler.continue();
+            return handler.fulfill({json: {code: 0, msg: "", data: historical}});
+        };
+        await page.route("**/api/av/renderAttributeView", route);
+        await openDoc(scribli, preview, "Sparse preview");
+        const rendered = visibleEditor(page).locator(`.av[data-node-id="${placement}"] .av__row[data-id="${project}"]`);
+        const badge = rendered.locator(`[data-col-id="${keyID}"] .av__cell--relation`);
+        await expect(badge).toHaveText("Review");
+        await expect(badge).toHaveAttribute("data-row-id", b);
+        await expect(rendered.locator(`[data-col-id="${total}"]`)).toContainText("Unavailable");
+        await page.unroute("**/api/av/renderAttributeView", route);
+        expect(await typed(total)).toEqual([12]);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Historical calendar clocks ignore current linked dates and preserve missing timestamps", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Calendar history", "Past dates");
+        const source = await createDoc(scribli, "Live source", "Current dates");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Archive", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID: entered} = await database("key_add", {id, name: "Entered", type: "created"});
+        const {keyID: edited} = await database("key_add", {id, name: "Edited", type: "updated"});
+        const {viewID} = await database("view_add", {id, name: "Archive", layout: "calendar"});
+        const linked = await database("item_add", {id, blockID: source});
+        const missing = await database("item_add", {id, content: "Unknown dates", detached: true});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const live = fs.readFileSync(file);
+        const old = JSON.parse(live.toString());
+        const rows = old.keyValues.find(c => c.key.type === "block").values;
+        const times = {created: new Date(2018, 2, 10, 10, 0, 0, 123).getTime(), updated: new Date(2019, 2, 11, 14, 0, 0, 456).getTime()};
+        Object.assign(rows.find(r => r.blockID === linked.itemID).block, times);
+        const blank = rows.find(r => r.blockID === missing.itemID).block;
+        delete blank.created;
+        delete blank.updated;
+        const dir = path.join(scribli.workspace, "history", "2025-03-12-101112-update", "storage", "av");
+        fs.mkdirSync(dir, {recursive: true});
+        const saved = path.join(dir, `${id}.json`);
+        const original = JSON.stringify(old);
+        fs.writeFileSync(saved, original);
+        const created = String(new Date(2025, 2, 12, 10, 11, 12).getTime() / 1000);
+        const history = await database("history", {id, viewID, created});
+        const http = await api("/api/av/renderHistoryAttributeView", {id, viewID, created});
+        const current = await database("render", {id, viewID});
+        const cell = (data, item, key) => data.rows.find(r => r.id === item.itemID).cells.find(c => c.keyID === key);
+        for (const [key, type] of [[entered, "created"], [edited, "updated"]]) {
+            expect(cell(history, linked, key).timestamp).toBe(times[type]);
+            expect(cell(current, linked, key).timestamp).toBeGreaterThan(times[type]);
+            expect(cell(history, missing, key)).not.toHaveProperty("timestamp");
+            expect(cell(history, missing, key).value).toBe("");
+            const native = http.view.rows.find(r => r.id === linked.itemID).cells.find(c => c.value.keyID === key);
+            expect(native.value[type].content).toBe(times[type]);
+        }
+        expect(fs.readFileSync(saved, "utf8")).toBe(original);
+        expect(fs.readFileSync(file).equals(live)).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Record timestamp pivots use the selected checkpoint and ignore live source dates", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Record clocks", "Stored dates");
+        const source = await createDoc(scribli, "Linked article", "Live source");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Articles", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID: created} = await database("key_add", {id, name: "Entered", type: "created"});
+        const {keyID: updated} = await database("key_add", {id, name: "Edited", type: "updated"});
+        const {keyID} = await database("key_add", {id, name: "Notes", type: "text"});
+        const {itemID} = await database("item_add", {id, blockID: source});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const fixture = JSON.parse(fs.readFileSync(file, "utf8"));
+        const entry = fixture.keyValues.find(c => c.key.type === "block").values[0];
+        entry.block.created = new Date(2019, 11, 10, 12).getTime();
+        entry.block.updated = new Date(2020, 0, 15, 12).getTime();
+        fs.writeFileSync(file, JSON.stringify(fixture));
+        const revision = (await database("describe", {id})).database.revision;
+        const cp = (await database("save_checkpoint", {id, databaseRevision: revision, checkpointName: "Before edits"})).checkpoint;
+        const batch = {revision, changes: [{itemID, keyID, value: "Reviewed"}]};
+        await database("apply_cells", {id, batch: {...batch, plan: (await database("preview_cells", {id, batch})).batch.plan}});
+        const live = fs.readFileSync(file);
+        const bounds = {row: updated, column: created, period: "month", dateField: updated, from: "2020-01-15", through: "2020-01-15"};
+        expect((await database("report", {id, report: bounds})).report.total.count).toBe(0);
+        const report = {...bounds, capture: cp.id};
+        const past = (await database("report", {id, report})).report;
+        expect(past.cells).toMatchObject([{row: {value: "2020-01"}, column: {value: "2019-12"}, stats: {count: 1}}]);
+        const drill = await api("/api/knowledge/call", {notebook, object: `database:${id}`, action: "database_report",
+            report: {...report, revision: past.revision, drill: past.cells[0].id}});
+        expect(drill.report.records.map(r => r.itemID)).toEqual([itemID]);
+        await openDoc(scribli, host, "Record clocks");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Charts and pivots", {exact: true}).click();
+        await explorer.getByLabel("Report version", {exact: true}).selectOption(cp.id);
+        await explorer.getByLabel("Row field").selectOption(updated);
+        await explorer.getByLabel("Group dates by").selectOption("month");
+        await explorer.getByLabel("Filter by start date").selectOption(updated);
+        await explorer.getByLabel("Through date", {exact: true}).fill(bounds.through);
+        await expect(explorer.locator(".database-report__chart")).toContainText("2020-01");
+        expect(fs.readFileSync(file).equals(live)).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Reviewed edits advance the Updated calendar for changed records only", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Calendar clocks", "Reviewed changes");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Editing", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await database("key_add", {id, name: "Notes", type: "text"});
+        await database("key_add", {id, name: "Last edit", type: "updated"});
+        const {viewID} = await database("view_add", {id, name: "Last edit", layout: "calendar"});
+        await database("view_select", {id, blockID, viewID});
+        const changed = await database("item_add", {id, content: "Edited", detached: true});
+        const same = await database("item_add", {id, content: "Unchanged", detached: true});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        // Simulate an older workspace without depending on the test crossing midnight.
+        const fixture = JSON.parse(fs.readFileSync(file, "utf8"));
+        const old = new Date(2020, 0, 15, 12).getTime();
+        for (const entry of fixture.keyValues.find(c => c.key.type === "block").values) {
+            entry.updatedAt = entry.block.updated = old;
+        }
+        fs.writeFileSync(file, JSON.stringify(fixture));
+        const original = fs.readFileSync(file);
+        const http = async (action, batch) => (await api("/api/knowledge/call", {action, notebook, object: `database:${id}`, batch})).batch;
+        const batch = {revision: (await database("describe", {id})).database.revision,
+            changes: [{itemID: changed.itemID, keyID, value: "New note"}, {itemID: same.itemID, keyID, clear: true}]};
+        const preview = (await database("preview_cells", {id, batch})).batch;
+        expect(preview.changes).toHaveLength(1);
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+        const saved = await http("apply_cells", {...batch, plan: preview.plan});
+        await openDoc(scribli, host, "Calendar clocks");
+        const grid = visibleEditor(page).locator(`.av[data-node-id="${blockID}"] .av__calendar-grid`);
+        await expect(grid.locator(`[data-calendar-row="${changed.itemID}"]`)).toBeVisible();
+        await expect(grid.locator(`[data-calendar-row="${same.itemID}"]`)).toHaveCount(0);
+        const undo = {revision: saved.revision, undo: true};
+        await database("apply_cells", {id, batch: {...undo, plan: (await http("preview_cells", undo)).plan}});
+        await expect(grid.locator("[data-calendar-row]")).toHaveCount(0);
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Calendar date selection follows the saved view without rewriting dates", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Calendar review", "Two dates");
+        const blockID = await newNodeID(scribli);
+        const {id, viewID: table} = await database("create", {name: "Calendar", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const dates = [];
+        for (const name of ["Draft", "Publish"]) {
+            dates.push((await database("key_add", {id, name, type: "date"})).keyID);
+        }
+        const {itemID} = await database("item_add", {id, content: "Article", detached: true});
+        const {viewID} = await database("view_add", {id, name: "Deadlines", layout: "calendar"});
+        await database("view_select", {id, blockID, viewID});
+        const read = async () => (await database("describe", {id})).database;
+        const view = db => db.views.find(v => v.id === viewID);
+        const http = (action, batch) => api("/api/knowledge/call", {action, notebook, object: `database:${id}`, batch});
+        const first = view(await read()).effectiveDateKey;
+        expect(dates).toContain(first);
+        const second = dates.find(key => key !== first);
+        const now = new Date();
+        const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+        for (const [keyID, day] of [[first, 10], [second, 20]]) {
+            const content = new Date(now.getFullYear(), now.getMonth(), day, 12).getTime();
+            await database("item_update", {id, itemID, keyID, value: JSON.stringify({type: "date", date: {content, isNotEmpty: true}})});
+        }
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const original = fs.readFileSync(file);
+        const batch = {revision: (await read()).revision, schema: {action: "calendar", viewID, dateKey: second}};
+        const preview = (await database("preview_cells", {id, batch})).batch;
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+        const saved = (await http("apply_cells", {...batch, plan: preview.plan})).batch;
+        await expect(database("apply_cells", {id, batch: {...batch, plan: preview.plan}})).rejects.toThrow(/changed/);
+        expect(await database("render", {id, viewID})).toMatchObject({dateKey: second, effectiveDateKey: second});
+        const undo = {revision: saved.revision, undo: true};
+        await database("apply_cells", {id, batch: {...undo, plan: (await http("preview_cells", undo)).batch.plan}});
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+        await openDoc(scribli, host, "Calendar review");
+        const calendar = visibleEditor(page).locator(`.av[data-node-id="${blockID}"] .av__calendar`);
+        const day = n => calendar.locator(`[data-calendar-day="${month}-${n}"] [data-calendar-row="${itemID}"]`);
+        await expect(day(10)).toContainText("Article");
+        const select = calendar.locator("select");
+        await select.selectOption(second);
+        await expect.poll(async () => view((await http("describe_database")).database).dateKey).toBe(second);
+        await expect(day(20)).toContainText("Article");
+        const reset = {revision: (await read()).revision, schema: {action: "calendar", viewID, dateKey: ""}};
+        await database("apply_cells", {id, batch: {...reset, plan: (await http("preview_cells", reset)).batch.plan}});
+        await expect(select).toHaveValue(first);
+        await expect(day(10)).toContainText("Article");
+        await expect(day(20)).toHaveCount(0);
+        expect(view(await read()).effectiveDateKey).toBe(first);
+        expect((await database("render", {id, viewID})).effectiveDateKey).toBe(first);
+        const final = JSON.parse(fs.readFileSync(file, "utf8"));
+        const initial = JSON.parse(original.toString());
+        expect(final.keyValues).toEqual(initial.keyValues);
+        expect(final.views.find(v => v.id === table)).toEqual(initial.views.find(v => v.id === table));
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Saved columns move with their fields and hide without clearing record values", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Column review", "Saved layout");
+        const blockID = await newNodeID(scribli);
+        const {id, viewID} = await database("create", {name: "Quotes", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const add = async name => (await database("key_add", {id, name, type: "number"})).keyID;
+        const hours = await add("Hours");
+        const rate = await add("Rate");
+        const cost = await add("Cost");
+        const {itemID} = await database("item_add", {id, content: "Proofreading", detached: true});
+        for (const [keyID, content] of [[hours, 2], [rate, 15], [cost, 30]]) {
+            await database("item_update", {id, keyID, itemID, value: JSON.stringify({type: "number", number: {content, isNotEmpty: true}})});
+        }
+        const gallery = (await database("view_add", {id, name: "All fields", layout: "gallery"})).viewID;
+        const read = async () => (await database("describe", {id})).database;
+        const http = async (action, batch) => api("/api/knowledge/call", {action, notebook, object: `database:${id}`, batch});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const original = fs.readFileSync(file);
+        const before = await read();
+        const view = db => db.views.find(v => v.id === viewID);
+        const first = view(before).columns.filter(key => ![rate, cost, hours].includes(key));
+        const columns = [...first, cost, rate, hours];
+        const schema = {action: "view_columns", viewID, columns, hidden: [rate]};
+        const batch = {revision: before.revision, schema};
+        const {plan} = (await http("preview_cells", batch)).batch;
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+        await expect(database("apply_cells", {id, batch: {...batch, plan, schema: {...schema, hidden: []}}})).rejects.toThrow(/exact batch/);
+        const saved = (await database("apply_cells", {id, batch: {...batch, plan}})).batch;
+        await expect(database("apply_cells", {id, batch: {...batch, plan}})).rejects.toThrow(/changed/);
+        const after = (await http("describe_database")).database;
+        expect(view(after)).toMatchObject({columns, hidden: [rate]});
+        expect(view(await read())).toEqual(view(after));
+        expect(after.views.find(v => v.id === gallery)).toEqual(before.views.find(v => v.id === gallery));
+        const undo = {revision: saved.revision, undo: true};
+        await http("apply_cells", {...undo, plan: (await database("preview_cells", {id, batch: undo})).batch.plan});
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+        const update = async changes => {
+            const batch = {revision: (await read()).revision, schema: {action: "view_columns", viewID, ...changes}};
+            await http("apply_cells", {...batch, plan: (await database("preview_cells", {id, batch})).batch.plan});
+        };
+        await update({hidden: [rate]});
+        await update({columns});
+        await openDoc(scribli, host, "Column review");
+        const embedded = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const row = embedded.locator(`.av__row[data-id="${itemID}"]`);
+        await expect(row.locator(`[data-col-id="${cost}"]`)).toContainText("30");
+        await expect(row.locator(`[data-col-id="${rate}"]`)).not.toBeVisible();
+        await expect(row.locator(`[data-col-id="${cost}"], [data-col-id="${hours}"]`)).toHaveText([/30/, /2/]);
+        await update({hidden: []});
+        await expect(row.locator(`[data-col-id="${rate}"]`)).toContainText("15");
+        expect(view(await read())).toMatchObject({columns, hidden: []});
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Saved view queries preserve other placements, reject stale changes and undo exactly", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Saved queries", "Shared records");
+        const blockID = await newNodeID(scribli);
+        const {id, viewID: table} = await database("create", {name: "Estimates", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await database("key_add", {id, name: "Hours", type: "number"});
+        const ids = [];
+        for (const n of [3, 0, 8]) {
+            const {itemID} = await database("item_add", {id, content: `Task ${n}`, detached: true});
+            ids.push(itemID);
+            await database("item_update", {id, keyID, itemID, value: JSON.stringify({type: "number", number: {content: n, isNotEmpty: true}})});
+        }
+        const gallery = (await database("view_add", {id, name: "Estimates only", layout: "gallery"})).viewID;
+        await database("view_select", {id, blockID, viewID: gallery});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const read = async () => (await database("describe", {id})).database;
+        const rows = async viewID => (await database("render", {id, viewID})).rows.map(r => r.id);
+        const http = async (action, batch) => (await api("/api/knowledge/call", {action, notebook, object: `database:${id}`, batch})).batch;
+        const originalRows = await rows(table);
+        const before = fs.readFileSync(file);
+        const {revision} = await read();
+        const sorts = [{column: keyID, order: "DESC"}];
+        const filters = [{column: keyID, operator: ">", value: {type: "number", number: {content: 0, isNotEmpty: true}}}];
+        const schema = {action: "view_query", viewID: gallery, filters, sorts};
+        const batch = {revision, schema};
+        const preview = (await database("preview_cells", {id, batch})).batch;
+        expect(await http("preview_cells", batch)).toMatchObject(preview);
+        expect(fs.readFileSync(file).equals(before)).toBe(true);
+        await expect(database("apply_cells", {id, batch: {...batch, plan: preview.plan, schema: {...schema, sorts: []}}})).rejects.toThrow(/exact batch/);
+        const saved = await http("apply_cells", {...batch, plan: preview.plan});
+        await expect(database("apply_cells", {id, batch: {...batch, plan: preview.plan}})).rejects.toThrow(/changed/);
+        const view = (await read()).views.find(v => v.id === gallery);
+        expect(view).toMatchObject({filters: [{combination: "and", filters}], sorts});
+        expect(await api("/api/av/getAttributeViewFilterSort", {id, blockID})).toEqual({filters: view.filters, sorts});
+        expect(await rows(gallery)).toEqual([ids[2], ids[0]]);
+        expect(await rows(table)).toEqual(originalRows);
+        const undo = {revision: saved.revision, undo: true};
+        await database("apply_cells", {id, batch: {...undo, plan: (await http("preview_cells", undo)).plan}});
+        expect(fs.readFileSync(file).equals(before)).toBe(true);
+        const apply = async schema => {
+            const batch = {revision: (await read()).revision, schema};
+            await database("apply_cells", {id, batch: {...batch, plan: (await http("preview_cells", batch)).plan}});
+        };
+        await apply(schema);
+        await apply({action: "view_query", viewID: gallery, filters: []});
+        expect(await rows(gallery)).toEqual([ids[2], ids[0], ids[1]]);
+        await apply({action: "view_query", viewID: gallery, filters});
+        await openDoc(scribli, host, "Saved queries");
+        const embedded = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        await expect(embedded).toContainText("Task 8");
+        await expect(embedded).toContainText("Task 3");
+        await expect(embedded).not.toContainText("Task 0");
+        await embedded.locator(`.av__views .item[data-id="${table}"]`).click();
+        await expect(embedded).toContainText("Task 0");
+        const primary = (await read()).fields.find(f => f.type === "block").id;
+        const sensitive = {column: primary, operator: "Contains", value: {type: "block", block: {content: "secret=fixture-only"}}};
+        const guarded = {revision: (await read()).revision, schema: {...schema, filters: [sensitive], sorts: []}};
+        const privatePreview = await http("preview_cells", guarded);
+        const externalPreview = await database("preview_cells", {id, batch: guarded});
+        expect(JSON.stringify(externalPreview)).not.toContain("fixture-only");
+        expect(JSON.stringify(externalPreview)).toContain("[REDACTED]");
+        await http("apply_cells", {...guarded, plan: privatePreview.plan});
+        const redacted = (await read()).views.find(v => v.id === gallery);
+        expect(redacted.sorts).toEqual([]);
+        expect(JSON.stringify(redacted.filters)).toContain("[REDACTED]");
+        expect(JSON.stringify(redacted.filters)).not.toContain("fixture-only");
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -821,8 +1653,9 @@ test("Database presentation reviews per-view colors, numeric formats, stale chan
         const open = () => explorer.getByText("Field and view formatting", {exact: true}).click();
         await open();
         const before = await read();
+        const cost = (operator, content) => ({column: keyID, operator, value: {type: "number", number: {content, isNotEmpty: true}}});
         const schema = {action: "colors", viewID: gallery, colors: [{id: await newNodeID(scribli), enabled: true, color: "#ff8800",
-            filter: {column: keyID, operator: "=", value: {type: "number", number: {content: 0, isNotEmpty: true}}}}]};
+            filter: {combination: "and", filters: [cost(">=", 0), {combination: "or", filters: [cost("=", 0), cost(">", 10)]}]}}]};
         const batch = {revision: before.revision, schema};
         const preview = async batch => (await database("preview_cells", {id, batch})).batch;
         const apply = async batch => api("/api/knowledge/call", {notebook, action: "apply_cells", object: `database:${id}`, batch: {...batch, plan: (await preview(batch)).plan}});
@@ -830,6 +1663,14 @@ test("Database presentation reviews per-view colors, numeric formats, stale chan
         await explorer.getByText("Preview changes", {exact: true}).click();
         await expect(explorer.locator("[role=status]")).toContainText("USD");
         await apply(batch);
+        const savedRules = (await read()).views.find(view => view.id === gallery).conditionalColors;
+        expect(savedRules).toMatchObject(schema.colors);
+        const revised = {revision: (await read()).revision, schema: {...schema, colors: savedRules}};
+        await expect(preview(revised)).rejects.toThrow(/conditional colors have not changed/);
+        savedRules[0].color = "#112233";
+        const httpPreview = await api("/api/knowledge/call", {notebook, action: "preview_cells", object: `database:${id}`, batch: revised});
+        expect((await preview(revised)).changes).toEqual(httpPreview.batch.changes);
+        expect((await read()).revision).toBe(revised.revision);
         const render = async viewID => (await database("render", {id, viewID})).rows.find(row => row.id === itemID);
         expect((await render(gallery)).color).toBe("#ff8800");
         expect((await render(table)).color).toBeUndefined();
@@ -1394,9 +2235,9 @@ test("Database bulk edits reject stale previews and undo only the reviewed revis
         await explorer.getByLabel("Compare through").fill("2027-02-05");
         const chart = explorer.locator(".database-report__chart");
         await expect(chart).toContainText("Change: -2");
-        await chart.getByRole("button", {name: "6", exact: true}).click();
+        await chart.getByRole("button", {name: /^6 .*2027-02-05/}).click();
         await expect(explorer.locator(".database-report__detail [data-item]")).toHaveAttribute("data-item", itemOrder[1]);
-        await chart.getByRole("button", {name: "4", exact: true}).click();
+        await chart.getByRole("button", {name: /^4 .*2027-02-08/}).click();
         await expect(explorer.locator(".database-report__detail [data-item]")).toHaveAttribute("data-item", itemOrder[0]);
     } finally {
         await scribli.close({preserveArtifacts: true});
@@ -1534,6 +2375,166 @@ test("Database memberships preserve one source in two databases and agree across
         await openDoc(scribli, project, "Alpha project");
         await expect(visibleEditor(page)).toContainText("Preserved passage");
         await expect(visibleEditor(page).locator(`[data-type~="block-ref"][data-id="${reference}"]`)).toHaveText("Evidence");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Snapshot viewer keeps captured passages separate from current placements", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false, localSnapshots: true});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const source = await createDoc(scribli, "Snapshot origin", "Archived **quotation**");
+        await openDoc(scribli, source, "Snapshot origin");
+        const target = await visibleEditor(page).locator("[data-type=NodeParagraph]").first().getAttribute("data-node-id");
+        const document = await createDoc(scribli, "Snapshot citations", "Editorial notes");
+        const save = async (embedMode, object) => {
+            const args = {document, target, embedMode, object};
+            const {plan, revision} = await client("preview_embed", args);
+            return (await client("apply_embed", {...args, plan, revision})).embed;
+        };
+        const pinned = await save("pinned");
+        const live = await save("live");
+        await api("/api/repo/createSnapshot", {memo: "Original quotation"});
+        await updateBlock(scribli, target, "Current replacement");
+        await expect.poll(async () => (await client("embed", {document, object: live.id})).embed.markdown).toBe("Current replacement");
+        expect((await save("live", pinned.id)).markdown).toBe("Current replacement");
+        const dir = path.join(workspace, "data", notebook);
+        const read = id => fs.readFileSync(path.join(dir, fs.readdirSync(dir, {recursive: true}).find(file => path.basename(file) === `${id}.sy`)));
+        const original = [read(source), read(document)];
+        await page.keyboard.press("Alt+h");
+        await page.locator('.item[data-type="repo"]').click();
+        const search = page.locator('#historyContainer [data-type="repoSearch"]');
+        await search.fill(document);
+        await search.press("Enter");
+        const item = page.locator('#historyContainer [data-type="searchFileItem"]').filter({hasText: "Snapshot citations"}).first();
+        await item.hover();
+        await item.locator('[data-type="view"]').click();
+        const preview = page.locator(".b3-dialog__content .protyle-wysiwyg:visible").filter({hasText: "Editorial notes"}).last();
+        await expect(preview.locator(`[data-node-id="${pinned.id}"]`)).toContainText("Archived **quotation**");
+        await expect(preview.locator(`[data-node-id="${live.id}"]`)).toContainText("Live passage text was not saved");
+        await expect(preview).not.toContainText("Current replacement");
+        await expect(preview.locator(".reusable-placement")).toHaveCount(0);
+        expect([read(source), read(document)]).toEqual(original);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Reusable passages follow edits independently and reject a stale pin", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const source = await createDoc(scribli, "Reusable origin", "Shared **evidence**");
+        await openDoc(scribli, source, "Reusable origin");
+        const target = await visibleEditor(page).locator("[data-type=NodeParagraph]").first().getAttribute("data-node-id");
+        const document = await createDoc(scribli, "Reusable destination", "Keep this paragraph");
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const filename = id => path.join(dir, fs.readdirSync(dir, {recursive: true}).find(file => path.basename(file) === `${id}.sy`));
+        const original = fs.readFileSync(filename(source));
+        const dest = filename(document);
+        const before = fs.readFileSync(dest);
+        const args = {document, target, embedMode: "live"};
+        const plan = await client("preview_embed", args);
+        expect(fs.readFileSync(dest)).toEqual(before);
+        const live = await api("/api/knowledge/call", {notebook, action: "apply_embed", ...args, revision: plan.revision, plan: plan.plan});
+        expect(live.embed.markdown).toContain("**evidence**");
+        await expect(client("apply_embed", {...args, revision: plan.revision, plan: plan.plan})).rejects.toThrow(/changed/);
+        await openDoc(scribli, document, "Reusable destination");
+        const placements = visibleEditor(page).locator(".reusable-placement");
+        await expect(placements.first().locator("strong")).toHaveText("evidence");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Reusable passage", {exact: true}).last().click();
+        const editor = page.locator(".reusable-editor");
+        await editor.getByLabel("Find a block or paste its ID").fill("Shared evidence");
+        await expect.poll(async () => (await client("embed_sources", {search: "Shared evidence"})).objects[0]?.id).toBe(target);
+        await expect(editor.getByLabel("Passage source")).toHaveValue(target);
+        await editor.getByLabel("Passage mode").selectOption("pinned");
+        await expect(editor.locator("[data-latest]")).toContainText("evidence");
+        await page.getByRole("button", {name: "Append passage"}).click();
+        await expect(placements).toHaveCount(2);
+        await expect(placements.last()).toContainText("Pinned passage");
+        const object = await placements.last().locator("..").getAttribute("data-node-id");
+        const pin = {document, object, embedMode: "pinned"};
+        const stale = await client("preview_embed", pin);
+        expect(stale.embed).not.toHaveProperty("pinnedVersion");
+        expect(fs.readFileSync(filename(source))).toEqual(original);
+        const pinnedBytes = fs.readFileSync(dest);
+        await api("/api/history/createDocHistory", {id: source});
+        await updateBlock(scribli, target, "Revised evidence");
+        await expect.poll(async () => (await client("embed", {document, object})).embed.liveMarkdown).toBe("Revised evidence");
+        await expect(client("apply_embed", {...pin, revision: stale.revision, plan: stale.plan})).rejects.toThrow(/changed/);
+        await expect(placements.first()).toContainText("Revised evidence");
+        await expect(placements.last()).toContainText("Source changed");
+        await expect(placements.last().locator("strong")).toHaveText("evidence");
+        expect(fs.readFileSync(dest)).toEqual(pinnedBytes);
+        const publication = await api("/api/export/exportMdContent", {id: document, yfm: false});
+        expect(publication.content).toContain("Revised evidence");
+        expect(publication.content).toContain("Shared **evidence**");
+        expect(publication.content).not.toContain("scribli-embed-v1");
+        await placements.last().getByText("Review passage").click();
+        await expect(editor.locator("[data-old]")).toContainText("Shared");
+        await expect(editor.locator("[data-latest]")).toContainText("Revised");
+        await page.getByRole("button", {name: "Use reviewed version"}).click();
+        await expect(placements.last()).toContainText("Revised evidence");
+        expect((await client("embed", {document, object})).embed).toMatchObject({id: object, mode: "pinned", markdown: "Revised evidence"});
+        await placements.last().getByText("Review passage").click();
+        const versions = editor.getByLabel("Source document versions");
+        await expect(versions.locator("option").nth(1)).toBeAttached();
+        await versions.selectOption({index: 1});
+        await expect(editor.locator("[data-latest]")).toContainText("Shared");
+        const embedVersion = await versions.inputValue();
+        const preview = await client("preview_embed", {...pin, embedVersion});
+        expect(preview.embed.selectedMarkdown).toContain("Shared **evidence**");
+        await page.getByRole("button", {name: "Use reviewed version"}).click();
+        await expect(placements.last().locator("strong")).toHaveText("evidence");
+        await expect(placements.first()).toContainText("Revised evidence");
+        const selected = preview.embed.versions.find(v => v.id === embedVersion);
+        const revisedSource = fs.readFileSync(filename(source));
+        const saved = (await client("embed", {document, object})).embed;
+        expect(saved).toMatchObject({markdown: preview.embed.selectedMarkdown, pinnedVersion: selected});
+        const http = await api("/api/knowledge/call", {notebook, action: "embed", document, object});
+        expect(http.embed.pinnedVersion).toEqual(selected);
+        await api("/api/history/createDocHistory", {id: document});
+        const query = {query: document, notebook, op: "all", type: 3};
+        const created = (await api("/api/history/searchHistory", {...query, page: 1})).histories[0];
+        const historyPath = (await api("/api/history/getHistoryItems", {...query, created})).items[0].path;
+        await placements.last().getByText("Review passage").click();
+        const stamp = editor.locator("[data-old] time");
+        await expect(stamp).toHaveAttribute("title", embedVersion);
+        await expect(stamp).toHaveAttribute("datetime", new Date(Number(selected.created) * 1000).toISOString());
+        await editor.getByLabel("Passage mode").selectOption("live");
+        await page.getByRole("button", {name: "Use reviewed version"}).click();
+        await expect(placements.last()).toContainText("Live passage");
+        const resumed = (await client("embed", {document, object})).embed;
+        expect(resumed).toMatchObject({id: object, mode: "live", markdown: "Revised evidence"});
+        expect(resumed).not.toHaveProperty("pinnedVersion");
+        expect(fs.readFileSync(dest).includes("custom-scribli-pin-version")).toBe(false);
+        const liveBytes = fs.readFileSync(dest);
+        const archived = await api("/api/history/getDocHistoryContent", {historyPath});
+        expect(archived.content).toContain("Shared **evidence**");
+        expect(archived.content).not.toContain("scribli-embed-v1");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("File history", {exact: true}).last().click();
+        await page.locator(`.history__side [data-created="${created}"]`).first().click();
+        const past = page.locator('.history__text[data-type="docPanel"]:visible');
+        await expect(past.locator(`[data-node-id="${object}"]`)).toContainText("Shared **evidence**");
+        await expect(past).toContainText("Live passage text was not saved");
+        await expect(past).not.toContainText("Revised evidence");
+        await expect(past.locator(".reusable-placement")).toHaveCount(0);
+        expect(fs.readFileSync(dest)).toEqual(liveBytes);
+        expect(fs.readFileSync(filename(source))).toEqual(revisedSource);
+        expect(fs.readFileSync(dest).includes("Keep this paragraph")).toBe(true);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -1804,6 +2805,71 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
     }
 });
 
+test("Capture document filing reviews literal text, preserves provenance and handles interrupted retries", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const doc = await createDoc(scribli, "Source notes", "Do not modify");
+        await openDoc(scribli, doc, "Source notes");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const capture = {title: "Evidence & notes", origin: doc, text: "Literal **stars**\n\n{{title}}\n<script>literal</script>"};
+        const saved = await client("capture", {revision: (await client("get")).revision, capture});
+        const object = saved.objects[0].id;
+        const preview = await api("/api/knowledge/call", {notebook, action: "preview_capture", object});
+        const id = preview.captureDocument.id;
+        const dir = path.join(workspace, "data", notebook);
+        const parentFile = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(name => path.basename(name) === `${doc}.sy`));
+        const parentBytes = fs.readFileSync(parentFile);
+        const file = path.join(parentFile.slice(0, -3), `${id}.sy`);
+        expect(fs.existsSync(file)).toBe(false);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Capture inbox", {exact: true}).last().click();
+        const inbox = page.locator(".notebook-inbox");
+        await inbox.locator("[data-list] button").filter({hasText: capture.title}).click();
+        await inbox.locator("[data-i=preview]").press("Enter");
+        await expect(inbox.locator("section pre")).toHaveText(capture.text);
+        const changed = await client("capture", {object, revision: preview.revision, capture: {...capture, text: `${capture.text}\nUpdated`}});
+        await inbox.getByText("Create document from capture").click();
+        await expect(inbox.getByRole("status")).toContainText("changed");
+        expect(fs.existsSync(file)).toBe(false);
+        await inbox.getByText("Compare with latest").click();
+        await inbox.locator("section button").first().click();
+        await inbox.getByLabel("Filing document", {exact: true}).selectOption(doc);
+        await inbox.getByText("Preview as child note").click();
+        await expect(inbox.locator("section strong")).toContainText("/Source notes/Evidence & notes");
+        await expect(inbox.locator("section pre")).toContainText("Updated");
+        const fresh = await client("preview_capture", {object, captureParent: doc});
+        expect(fresh.captureDocument.id).toBe(id);
+        expect(fresh.captureDocument.parentID).toBe(doc);
+        await expect(client("file_capture", {object, revision: fresh.revision, plan: fresh.plan})).rejects.toThrow(/preview/);
+        expect(fs.existsSync(path.join(dir, `${id}.sy`))).toBe(false);
+        await inbox.getByText("Create document from capture").click();
+        await expect(inbox.getByLabel("Capture status")).toHaveValue("filed");
+        const before = fs.readFileSync(file);
+        const filed = await client("get", {object});
+        expect(filed.objects[0].capture).toMatchObject({source: "mcp", origin: doc, filedUnder: id, state: "filed"});
+        expect((await client("get", {object, at: changed.revision})).objects[0].capture.state).toBe("inbox");
+        await expect(client("file_capture", {object, revision: fresh.revision, plan: fresh.plan})).rejects.toThrow();
+        await inbox.getByText("Return to inbox").click();
+        await inbox.getByLabel("Filing document", {exact: true}).selectOption(doc);
+        await inbox.getByText("Preview as child note").click();
+        await inbox.getByText("Finish filing", {exact: true}).click();
+        await expect(inbox.getByLabel("Capture status")).toHaveValue("filed");
+        expect(fs.readFileSync(file)).toEqual(before);
+        expect(fs.readFileSync(parentFile)).toEqual(parentBytes);
+        await inbox.getByText("Open filing document").click();
+        await expect(visibleEditor(page)).toContainText("Literal **stars**");
+        await expect(visibleEditor(page)).toContainText("<script>literal</script>");
+        await expect(visibleEditor(page)).toContainText("Updated");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
 test("Notebook capture inbox preserves drafts, provenance and encrypted filing history", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {workspaceArg: false});
@@ -1851,10 +2917,35 @@ test("Notebook capture inbox preserves drafts, provenance and encrypted filing h
         await expect(inbox.getByLabel("Capture status")).toHaveValue("inbox");
         await inbox.locator("[data-i=history]").click();
         await expect(inbox.locator("section pre").last()).toContainText("Check supporting evidence");
+        const scope = {object: item.id, kind: "capture", pageSize: 10};
+        let tip = (await client("get", {object: item.id})).revision;
+        for (let i = 1; i <= 7; i++) {
+            tip = (await client("capture", {object: item.id, revision: tip, capture: {text: `Private revision ${i}`}})).revision;
+        }
+        const firstPage = await client("history", scope);
+        expect(firstPage).toMatchObject({revision: tip, total: 12, nextPage: 2});
+        expect(firstPage.history).toHaveLength(10);
+        await inbox.locator("[data-i=history]").press("Enter");
+        const section = inbox.locator("section");
+        await expect(section.locator("h3")).toBeFocused();
+        await expect(section.locator("pre")).toHaveCount(10);
+        await client("capture", {object: item.id, revision: tip, capture: {text: "Working draft"}});
+        const secondArgs = {...scope, at: tip, page: firstPage.nextPage};
+        const lastPage = await api("/api/knowledge/call", {notebook, action: "history", ...secondArgs});
+        expect(lastPage.total).toBe(12);
+        expect(lastPage.history.map(e => e.revision)).toEqual([competing.revision, initial.revision]);
+        expect((await client("history", secondArgs)).history).toEqual(lastPage.history);
+        await expect(client("history", {...scope, page: 2})).rejects.toThrow(/first page revision/);
+        await section.getByRole("button", {name: "Next"}).press("Enter");
+        await expect(section.locator("pre")).toHaveCount(2);
+        await expect(section.locator("pre").first()).toHaveText("New evidence");
+        await section.getByRole("button", {name: "Previous"}).click();
+        await expect(section.locator("pre").first()).toHaveText("Private revision 7");
         const journal = fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json"));
         expect(journal.includes("Private interview question")).toBe(false);
         await api("/api/notebook/closeNotebook", {notebook});
         await expect(inbox).toHaveCount(0);
+        await expect(client("history", secondArgs)).rejects.toThrow();
         await expect(client("get", {object: item.id})).rejects.toThrow();
         await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
         const restored = await client("query", {kind: "capture"});
@@ -1862,6 +2953,21 @@ test("Notebook capture inbox preserves drafts, provenance and encrypted filing h
         expect(restored.objects[0].id).toBe(item.id);
         expect(restored.objects[0].capture.state).toBe("inbox");
         expect(restored.objects[0].capture.origin).toBe(doc);
+        await expect.poll(async () => (await client("query", {kind: "document", search: doc})).total).toBe(1);
+        const preview = await client("preview_capture", {object: item.id, captureParent: doc});
+        expect(preview.captureDocument.parentPath).toBe("/Interview");
+        expect(preview.captureDocument.text).toBe("Working draft");
+        const applied = await api("/api/knowledge/call", {notebook, action: "file_capture", object: item.id, captureParent: doc,
+            revision: preview.revision, plan: preview.plan});
+        expect(applied.objects[0].document).toBe(preview.captureDocument.id);
+        const filename = path.join(workspace, "data", notebook, doc, `${preview.captureDocument.id}.sy`);
+        expect(fs.readFileSync(filename).includes("Working draft")).toBe(false);
+        await api("/api/notebook/closeNotebook", {notebook});
+        await expect(client("preview_capture", {object: item.id})).rejects.toThrow();
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
+        expect((await client("get", {object: item.id})).objects[0].capture.filedUnder).toBe(preview.captureDocument.id);
+        await expect.poll(async () => (await client("query", {kind: "document", search: preview.captureDocument.id})).total).toBe(1);
+        expect((await client("templates", {document: preview.captureDocument.id})).templateSource).toBe(preview.captureDocument.text);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -1900,6 +3006,17 @@ test("Dashboard pins reports, filters peer widgets and keeps historical layouts 
         await explorer.getByText("Charts and pivots", {exact: true}).click();
         await explorer.getByLabel("Measure", {exact: true}).selectOption(keyID);
         await explorer.getByLabel("Row field").selectOption(keyID);
+        const chart = explorer.locator(".database-report__chart");
+        const firstPoint = chart.getByRole("button", {name: /^3 .*Hours/});
+        const secondPoint = chart.getByRole("button", {name: /^9 .*Hours/});
+        await firstPoint.press("ArrowDown");
+        await expect(secondPoint).toBeFocused();
+        await page.keyboard.press("Control+Home");
+        await expect(firstPoint).toBeFocused();
+        await page.keyboard.press("Control+End");
+        await expect(secondPoint).toBeFocused();
+        await page.keyboard.press("ArrowUp");
+        await expect(firstPoint).toBeFocused();
         const live = fs.readFileSync(file);
         await explorer.locator("summary").filter({hasText: "Saved checkpoints"}).click();
         await explorer.getByLabel("Checkpoint name").fill("Planning day");
@@ -1916,6 +3033,33 @@ test("Dashboard pins reports, filters peer widgets and keeps historical layouts 
         const alias = (await api("/api/knowledge/call", {notebook, action: "save_database_checkpoint", object: `database:${id}`, checkpointName: "Second name", databaseRevision: cp.revision})).checkpoint;
         expect(alias.id).not.toBe(cp.id);
         expect(fs.readdirSync(path.join(scribli.workspace, "data", notebook, "storage", "database-checkpoints", id)).filter(s => s.endsWith(".data"))).toHaveLength(1);
+        const checkpointDir = path.join(scribli.workspace, "data", notebook, "storage", "database-checkpoints", id);
+        const oldBytes = fs.readFileSync(path.join(dir, `${id}.json`));
+        const revision = require("node:crypto").createHash("sha256").update(oldBytes).digest("hex");
+        const orphan = path.join(checkpointDir, `${revision}.data`);
+        fs.writeFileSync(orphan, oldBytes);
+        const audit = (await database("verify_checkpoints", {id})).checkpointAudit;
+        expect(audit).toMatchObject({verified: 2, recoverable: 1, damaged: 0, sharedBytes: cp.bytes});
+        expect((await api("/api/knowledge/call", {notebook, action: "verify_database_checkpoints", object: `database:${id}`})).checkpointAudit).toEqual(audit);
+        const plan = audit.copies.find(c => c.revision === revision).plan;
+        const recover = () => database("recover_checkpoint", {id, databaseRevision: revision, checkpointName: "Old hours", plan});
+        const corrupted = Buffer.from(oldBytes);
+        corrupted[0] ^= 1;
+        fs.writeFileSync(orphan, corrupted);
+        await expect(recover()).rejects.toThrow(/unavailable/);
+        await explorer.getByText("Verify checkpoint files", {exact: true}).press("Enter");
+        await expect(explorer.getByText(/Damaged or unreadable copies: 1/)).toBeVisible();
+        expect(fs.readFileSync(orphan)).toEqual(corrupted);
+        fs.writeFileSync(orphan, oldBytes);
+        await explorer.getByText("Verify checkpoint files", {exact: true}).click();
+        await explorer.getByLabel("Recovered checkpoint name").fill("Old hours");
+        await explorer.getByText("Name this copy", {exact: true}).click();
+        await expect(explorer.getByRole("button", {name: /^Old hours \//})).toBeVisible();
+        await expect(recover()).rejects.toThrow(/already named/);
+        const recovered = (await database("report", {id, report: {measure: keyID}})).report.checkpoints.find(c => c.name === "Old hours");
+        expect((await database("report", {id, report: {measure: keyID, capture: recovered.id}})).report.total.sum).toBe(10);
+        expect(fs.readFileSync(file)).toEqual(live);
+        expect(fs.readFileSync(orphan)).toEqual(oldBytes);
         await explorer.getByLabel("Widget name").fill("Breakdown");
         await explorer.getByText("Pin to dashboard").click();
         await expect(explorer.getByText("Pinned to notebook dashboard")).toBeVisible();
@@ -2115,6 +3259,257 @@ test("Notebook health detects restored files between pages and searches all find
         expect(updated.health.scan).not.toBe(scan);
         expect(fs.readFileSync(file)).toEqual(before);
         expect(fs.readFileSync(restored, "utf8")).toBe("Recovered locally");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Removed notebook recovery verifies the preview, restores original IDs and refuses collisions", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = await newNodeID(scribli);
+        const doc = await newNodeID(scribli);
+        const block = await newNodeID(scribli);
+        const root = path.join(workspace, "history", "2026-12-14-090000-delete", notebook);
+        const dest = path.join(workspace, "data", notebook);
+        fs.mkdirSync(path.join(root, ".scribli"), {recursive: true});
+        fs.mkdirSync(path.join(root, "assets"));
+        fs.writeFileSync(path.join(root, ".scribli", "conf.json"), JSON.stringify({name: "Recovered field notes", closed: true}));
+        const bytes = JSON.stringify({ID: doc, Type: "NodeDocument", Spec: "1", Properties: {id: doc, title: "Fieldwork"},
+            Children: [{ID: block, Type: "NodeParagraph", Properties: {id: block}, Children: [{Type: "NodeText", Data: "Recovery evidence"}]}]});
+        fs.writeFileSync(path.join(root, `${doc}.sy`), bytes);
+        const asset = path.join(root, "assets", "reading.txt");
+        fs.writeFileSync(asset, "First");
+        const client = await branchClient(page, {}, "notebook");
+        const list = await client("removed");
+        const historyPath = list.histories.flatMap(h => h.items).find(i => i.title === "Recovered field notes").path;
+        const http = await api("/api/history/previewNotebookRestore", {historyPath});
+        expect(http).toMatchObject({notebook, files: 3, documents: 1, verified: false, occupied: false});
+        expect((await client("preview_restore", {historyPath})).recovery).toEqual(http);
+        fs.writeFileSync(asset, "Later");
+        await expect(client("restore", {historyPath, plan: http.plan})).rejects.toThrow(/changed/);
+        expect(fs.existsSync(dest)).toBe(false);
+        await page.keyboard.press("Alt+h");
+        await page.locator('.item[data-type="notebook"]').click();
+        const item = page.locator('#historyContainer li[data-type="notebook"]').filter({hasText: "Recovered field notes"});
+        await item.getByRole("button", {name: "Review notebook recovery"}).press("Enter");
+        await expect(page.locator(".b3-dialog").filter({has: page.locator("#confirmDialogConfirmBtn")})).toContainText("No removal digest");
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect.poll(() => fs.existsSync(path.join(dest, `${doc}.sy`))).toBe(true);
+        expect(fs.readFileSync(path.join(dest, `${doc}.sy`), "utf8")).toBe(bytes);
+        expect(fs.readFileSync(path.join(dest, "assets", "reading.txt"), "utf8")).toBe("Later");
+        expect(fs.readFileSync(path.join(root, `${doc}.sy`), "utf8")).toBe(bytes);
+        await expect.poll(async () => {
+            try { return (await api("/api/history/previewNotebookRestore", {historyPath})).occupied; } catch { return false; }
+        }).toBe(true);
+        const fresh = await branchClient(page, {}, "notebook");
+        await expect(fresh("restore", {historyPath, plan: http.plan})).rejects.toThrow(/already exists/);
+        expect(fs.readFileSync(path.join(dest, `${doc}.sy`), "utf8")).toBe(bytes);
+        expect((await api("/api/notebook/lsNotebooks")).notebooks.find(n => n.id === notebook).closed).toBe(true);
+        await api("/api/notebook/openNotebook", {notebook});
+        await expect.poll(async () => {
+            try { return (await api("/api/block/getBlockKramdown", {id: block})).kramdown; } catch { return ""; }
+        }).toContain("Recovery evidence");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Notebook templates create reviewed independent documents and reject stale or repeated creation", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const source = await createDoc(scribli, "Meeting outline", "Participants **here**\n\n- [ ] Review findings");
+        await openDoc(scribli, source, "Meeting outline");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const file = id => path.join(dir, `${id}.sy`);
+        const sourcePath = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(f => path.basename(f) === `${source}.sy`));
+        const original = fs.readFileSync(sourcePath);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Notebook workspace", {exact: true}).last().click();
+        await page.locator("[data-w=templates]").click();
+        const ui = page.locator(".notebook-templates");
+        await ui.locator("[data-source]").click();
+        const body = ui.locator("textarea");
+        await expect(body).toHaveValue(/Participants \*\*here\*\*/);
+        await body.fill(`# {{title}}\n\n{{date}}\n\n${await body.inputValue()}`);
+        await ui.getByLabel("Template name").fill("Minutes");
+        await ui.locator("[data-default]").check();
+        await ui.locator("[data-save]").click();
+        await expect(ui.locator("select").first()).not.toHaveValue("");
+        const templateID = await ui.locator("select").first().inputValue();
+        const input = {templateID, templateTitle: "First meeting"};
+        const preview = await client("preview_template", input);
+        const document = preview.templateDocument.id;
+        const apply = {...input, document, revision: preview.revision, plan: preview.plan};
+        expect(fs.existsSync(file(document))).toBe(false);
+        expect(preview.templateDocument.markdown).toMatch(/# First meeting\s+\d{4}-\d\d-\d\d/);
+        await api("/api/knowledge/call", {notebook, action: "create_from_template", ...apply});
+        const first = fs.readFileSync(file(document));
+        await expect(client("create_from_template", apply)).rejects.toThrow(/already exists/);
+        await ui.getByLabel("New document title").fill("Second meeting");
+        await ui.locator("[data-preview]").click();
+        await expect(ui.locator("pre")).toContainText("Second meeting");
+        await ui.getByLabel("Create under the current document").check();
+        await expect(ui.locator("[data-create]")).toBeDisabled();
+        await ui.locator("[data-preview]").click();
+        await expect(ui.locator("pre")).toContainText("/Meeting outline/Second meeting");
+        const template = (await client("templates")).templates.find(t => t.id === templateID);
+        expect(template.default).toBe(true);
+        const newer = await client("save_template", {revision: preview.revision, template: {...template, markdown: template.markdown + "\n\nFollow up"}});
+        await ui.locator("[data-create]").click();
+        await expect(ui.getByRole("status")).toContainText("changed");
+        await ui.locator("[data-refresh]").click();
+        await expect(body).toHaveValue(/Follow up/);
+        await ui.locator("[data-preview]").click();
+        await expect(ui.locator("pre")).toContainText("Follow up");
+        await expect(ui.locator("pre")).toContainText("/Meeting outline/Second meeting");
+        await ui.locator("[data-create]").click();
+        await expect(visibleEditor(page)).toContainText("Second meeting");
+        await expect(visibleEditor(page)).toContainText("Review findings");
+        const ids = await visibleEditor(page).locator("[data-node-id]").evaluateAll(nodes => nodes.map(n => n.dataset.nodeId));
+        expect(ids.length).toBeGreaterThan(2);
+        for (const id of ids) expect(first.includes(id) || original.includes(id)).toBe(false);
+        expect(fs.readFileSync(sourcePath)).toEqual(original);
+        expect(fs.readFileSync(file(document))).toEqual(first);
+        const nested = sourcePath.slice(0, -3);
+        expect(fs.readdirSync(nested).filter(f => f.endsWith(".sy"))).toHaveLength(1);
+        const folder = await createDoc(scribli, "Temporary agenda", "Items");
+        const underFolder = {...input, templateParent: folder};
+        const pending = await client("preview_template", underFolder);
+        await api("/api/filetree/moveDocsByID", {fromIDs: [folder], toID: source});
+        await expect.poll(async () => (await client("preview_template", underFolder)).templateDocument.parentPath).toContain("/Meeting outline/Temporary agenda");
+        await expect(client("create_from_template", {...underFolder, document: pending.templateDocument.id,
+            plan: pending.plan, revision: pending.revision})).rejects.toThrow(/changed/);
+        expect(fs.readdirSync(dir, {recursive: true}).some(f => path.basename(f) === `${pending.templateDocument.id}.sy`)).toBe(false);
+        await client("save_template", {revision: newer.revision, template: {...template, archived: true, default: false}});
+        await expect(client("preview_template", input)).rejects.toThrow(/active/);
+        expect((await client("templates", {at: preview.revision})).templates.find(t => t.id === templateID)).toEqual(template);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Encrypted notebook templates keep source and copies private across lock and reopen", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const other = await createDoc(scribli, "Outside outline", "Public notes");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Template QA", password})).notebook.id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        await expect(client("templates", {document: other})).rejects.toThrow();
+        const revision = (await client("templates")).revision;
+        const template = {name: "Session", markdown: "Confidential interview: {{title}}"};
+        const saved = await client("save_template", {revision, template});
+        const args = {templateID: saved.templates[0].id, templateTitle: "Research diary"};
+        await expect(client("preview_template", {...args, templateParent: other})).rejects.toThrow();
+        const preview = await api("/api/knowledge/call", {action: "preview_template", notebook, ...args});
+        const document = preview.templateDocument.id;
+        const create = {...args, revision: preview.revision, plan: preview.plan, document};
+        await expect(client("create_from_template", {...create, templateTitle: "Different"})).rejects.toThrow(/changed/);
+        await client("create_from_template", create);
+        const dir = path.join(workspace, "data", notebook);
+        const child = {...args, templateTitle: "Session notes", templateParent: document};
+        const stale = await client("preview_template", child);
+        expect(stale.templateDocument).toMatchObject({parentID: document, parentPath: "/Research diary"});
+        await api("/api/filetree/renameDocByID", {id: document, title: "Research log"});
+        const old = {...child, revision: stale.revision, document: stale.templateDocument.id, plan: stale.plan};
+        await expect(client("create_from_template", old)).rejects.toThrow(/changed/);
+        expect(fs.existsSync(path.join(dir, document, `${old.document}.sy`))).toBe(false);
+        const fresh = await client("preview_template", child);
+        expect(fresh.templateDocument.parentPath).toBe("/Research log");
+        const childID = fresh.templateDocument.id;
+        const reviewed = {...child, document: childID, revision: fresh.revision, plan: fresh.plan};
+        await expect(client("create_from_template", {...reviewed, templateParent: ""})).rejects.toThrow(/changed/);
+        await api("/api/knowledge/call", {action: "create_from_template", notebook, ...reviewed});
+        for (const name of [`${document}.sy`, `${document}/${childID}.sy`, "storage/knowledge.json"]) {
+            expect(fs.readFileSync(path.join(dir, name)).includes("Confidential interview")).toBe(false);
+        }
+        await api("/api/notebook/closeNotebook", {notebook});
+        await expect(client("templates")).rejects.toThrow();
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
+        await expect.poll(async () => (await client("query", {kind: "document", search: document})).total).toBe(1);
+        const reopened = await client("templates", {document});
+        expect(reopened.templateSource).toContain("Confidential interview: Research diary");
+        expect((await client("templates", {document: childID})).templateSource).toContain("Confidential interview: Session notes");
+        expect(reopened.templates[0].markdown).toBe(template.markdown);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Writing layouts inherit by setting, respect full width and leave native documents unchanged", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const object = await createDoc(scribli, "Column proof", "Original **passage**");
+        await openDoc(scribli, object, "Column proof");
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const file = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(f => path.basename(f) === `${object}.sy`));
+        const before = fs.readFileSync(file);
+        const menu = async label => {
+            await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+            await page.getByText(label, {exact: true}).last().click();
+        };
+        await menu("Notebook workspace");
+        await page.locator(".notebook-workspace [data-w=writing]").click();
+        const dialog = page.locator(".b3-dialog").filter({has: page.locator(".writing-layout")});
+        await dialog.getByLabel("Text column").selectOption("narrow");
+        await dialog.getByLabel("Body typeface").selectOption("serif");
+        await dialog.getByLabel("Line spacing").selectOption("double");
+        await dialog.locator("[data-save]").click();
+        await expect(dialog).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        const current = await client("editor_layout", {object});
+        expect(current.editorLayout.effective).toEqual({width: "narrow", font: "serif", spacing: "double"});
+        const paragraph = visibleEditor(page).locator(".p > [contenteditable]").first();
+        await expect(paragraph).toHaveCSS("font-family", /Georgia/);
+        await expect.poll(() => paragraph.evaluate(el => parseFloat(getComputedStyle(el).lineHeight) / parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(2);
+        const measure = () => visibleEditor(page).evaluate(el => el.clientWidth - parseFloat(el.style.paddingLeft) - parseFloat(el.style.paddingRight));
+        await expect.poll(measure).toBeLessThanOrEqual(560);
+        await menu("Document writing layout");
+        await dialog.getByLabel("Body typeface").selectOption("mono");
+        const next = await client("save_editor_layout", {revision: current.revision, editorLayout: {width: "narrow", font: "sans", spacing: "relaxed"}});
+        await dialog.locator("[data-save]").click();
+        await expect(dialog.getByRole("status")).toContainText("changed");
+        await dialog.locator("[data-refresh]").click();
+        await expect(dialog.getByLabel("Body typeface")).toHaveValue("");
+        await dialog.getByLabel("Body typeface").selectOption("mono");
+        await dialog.locator("[data-save]").click();
+        await expect(dialog).toHaveCount(0);
+        await expect(paragraph).toHaveCSS("font-family", /Consolas/);
+        const read = await api("/api/knowledge/call", {action: "editor_layout", notebook, object});
+        expect(read.editorLayout.effective).toEqual({width: "narrow", font: "mono", spacing: "relaxed"});
+        expect((await client("editor_layout", {object, at: next.revision})).editorLayout.effective.font).toBe("sans");
+        expect(fs.readFileSync(file)).toEqual(before);
+        const sibling = await createDoc(scribli, "Sibling proof", "Inherited paragraph");
+        await openDoc(scribli, sibling, "Sibling proof");
+        await expect(paragraph).toHaveCSS("font-family", /Segoe UI/);
+        await expect.poll(measure).toBeLessThanOrEqual(560);
+        await openDoc(scribli, object, "Column proof");
+        await expect(paragraph).toHaveCSS("font-family", /Consolas/);
+        await api("/api/attr/setBlockAttrs", {id: object, attrs: {"custom-sy-fullwidth": "true"}});
+        await expect(visibleEditor(page)).toHaveAttribute("custom-sy-fullwidth", "true");
+        await expect.poll(measure).toBeGreaterThan(560);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -2595,6 +3990,59 @@ test("Knowledge type preview and assignment preserve explicit values and histori
     }
 });
 
+test("Flashcard back-step corrects one rating and rejects a competing MCP review", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const doc = await createDoc(scribli, "Review conflicts", "First fact\n\nSecond fact");
+        await openDoc(scribli, doc, "Review conflicts");
+        const blockIDs = [await blockIDByText(page, "First fact"), await blockIDByText(page, "Second fact")];
+        const {id: deckID} = await api("/api/riff/createRiffDeck", {name: "Concurrent"});
+        await api("/api/riff/addRiffCards", {deckID, blockIDs});
+        const client = await branchClient(page, {deckID}, "study");
+        const initial = (await client("cards")).cards;
+        expect(initial).toHaveLength(2);
+        await page.locator("#barWorkspace").click();
+        await page.locator(".b3-menu__item[data-id=riffCard]:visible").hover();
+        await page.locator(".b3-menu__item[data-id=spaceRepetition]:visible").click();
+        await page.locator('[data-key="dialog-opencard"] [data-type=filter]').click();
+        await page.locator(".b3-menu__item:visible").getByText("Concurrent", {exact: true}).click();
+        const action = type => page.locator(`.card__action:visible button[data-type="${type}"]`);
+        const answer = async rating => {
+            await expect(action(rating)).toBeVisible();
+            const response = page.waitForResponse(r => r.url().endsWith("/api/riff/reviewRiffCard"));
+            await action(rating).click();
+            const result = await response;
+            return {request: result.request().postDataJSON(), reply: await result.json()};
+        };
+        const first = await answer(3);
+        expect(first.reply.code).toBe(0);
+        expect(first.request.scheduleRevision).toBe(initial.find(c => c.id === first.request.cardID).scheduleRevision);
+        await expect(action(-2)).toBeEnabled();
+        await action(-2).click();
+        await expect(action(-2)).toBeDisabled();
+        const correction = await answer(2);
+        expect(correction.request).toMatchObject({cardID: first.request.cardID, correction: true, scheduleRevision: first.reply.data.scheduleRevision});
+        expect(correction.reply.code).toBe(0);
+        await expect(action(-2)).toBeEnabled();
+        const other = initial.find(c => c.id !== first.request.cardID);
+        await client("review", {cardID: other.id, scheduleRevision: other.scheduleRevision, rating: 4});
+        const before = await client("cards");
+        const rejected = await answer(1);
+        expect(rejected.reply.code).not.toBe(0);
+        expect(rejected.reply.msg).toContain("study card changed");
+        expect(await client("cards")).toEqual(before);
+        expect(before.cards.find(c => c.id === first.request.cardID)).toMatchObject({reps: 1, reviews: 2});
+        expect(before.cards.find(c => c.id === other.id)).toMatchObject({reps: 1, reviews: 1});
+        await expect(action(-2)).toBeEnabled();
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
 test("Study history preserves FSRS schedules and rejects a stale review page", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {workspaceArg: false});
@@ -2643,7 +4091,13 @@ test("Study history preserves FSRS schedules and rejects a stale review page", a
         await expect(backups.getByRole("status")).toContainText("Saved study backup: First session");
         const baseline = (await client("backups")).backups[0];
         expect(baseline.revision).toBe(cards.revision);
-        await api("/api/riff/reviewRiffCard", {deckID, cardID, rating: 3});
+        const due = await api("/api/riff/getRiffDueCards", {deckID});
+        const scheduleRevision = cards.cards[0].scheduleRevision;
+        expect(scheduleRevision).toMatch(/^[0-9a-f]{64}$/);
+        expect(due.cards[0].scheduleRevision).toBe(scheduleRevision);
+        const applied = await api("/api/riff/reviewRiffCard", {deckID, cardID, rating: 3, scheduleRevision, reviewedCards: due.cards});
+        await expect(client("review", {cardID, rating: 2, scheduleRevision})).rejects.toThrow(/study card changed/);
+        expect((await client("cards")).cards[0].scheduleRevision).toBe(applied.scheduleRevision);
         await history.press("Enter");
         await expect(panel.locator("[role=alert]")).toContainText("study data changed");
         await expect(client("history", {revision: cards.revision})).rejects.toThrow(/study data changed/);
@@ -2708,7 +4162,12 @@ test("Study history preserves FSRS schedules and rejects a stale review page", a
         expect(indexed.activity).toEqual(initial.activity);
         expect(indexed.revision).toBe(initial.revision);
         expect(indexed.index.backupID).toBe((await client("backups")).backups[0].id);
-        await api("/api/riff/reviewRiffCard", {deckID, cardID, rating: 2});
+        const fresh = (await api("/api/riff/study", {action: "cards", deckID, cardID})).cards[0];
+        const answer = {cardID, rating: 2, scheduleRevision: fresh.scheduleRevision};
+        const rated = await client("review", answer);
+        expect(rated.changedSchedules).toBe(1);
+        await expect(api("/api/riff/study", {action: "review", deckID, ...answer})).rejects.toThrow(/study card changed/);
+        expect((await client("cards")).cards[0].scheduleRevision).toBe(rated.scheduleRevision);
         await panel.getByText("Refresh", {exact: true}).click();
         await expect(activity).toContainText("Showing live data");
         await expect(activity).toContainText("Reviews: 2");
@@ -2788,7 +4247,18 @@ test("Local OpenAI connector scopes search and fetch to desktop consent and revo
         const password = randomBytes(32).toString("hex");
         await api("/api/notebook/enableEncryptedNotebooks", {password});
         const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Connector QA", password})).notebook.id;
-        const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Research inside scope", markdown: "Source passage\n\npassword: samplevalue"});
+        const sibling = await api("/api/filetree/createDocWithMd", {notebook, path: "/Confidential sibling", markdown: "Sibling material"});
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), sibling);
+        await expect(visibleEditor(page)).toContainText("Sibling material");
+        const target = await visibleEditor(page).locator("[data-type=NodeParagraph]").first().getAttribute("data-node-id");
+        const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Hidden parent/Research inside scope", markdown: "Source passage\n\npassword: samplevalue"});
+        const knowledge = await branchClient(page, {notebook}, "knowledge");
+        await expect.poll(() => checkBlockExists(scribli, id)).toBeTruthy();
+        for (const embedMode of ["live", "pinned"]) {
+            const args = {document: id, target, embedMode};
+            const preview = await knowledge("preview_embed", args);
+            await knowledge("apply_embed", {...args, revision: preview.revision, plan: preview.plan});
+        }
         await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
         await expect(visibleEditor(page)).toContainText("Source passage");
         const rpc = async (token, method, params = {}) => {
@@ -2807,14 +4277,14 @@ test("Local OpenAI connector scopes search and fetch to desktop consent and revo
         await panel.locator("summary").click();
         await expect(panel).toContainText("Not connected");
         await expect(panel).toContainText("Connector QA");
-        await panel.getByText("Allow for one hour").click();
+        await panel.getByText("Allow entire notebook for one hour").click();
         await page.locator("#cancelDialogConfirmBtn").click();
         await expect(panel.getByText("Copy connection token")).toBeHidden();
-        const grant = async () => {
+        const grant = async (single = false) => {
             await expect(page.locator("#confirmDialogConfirmBtn")).toHaveCount(0);
-            await panel.getByText("Allow for one hour").click();
+            await panel.getByText(single ? "Allow this document for one hour" : "Allow entire notebook for one hour").click();
             const [granted] = await Promise.all([
-                page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "openai_grant"),
+                page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === (single ? "openai_grant_document" : "openai_grant")),
                 page.locator("#confirmDialogConfirmBtn").click(),
             ]);
             await expect(panel.getByText("Copy connection token")).toBeVisible();
@@ -2830,12 +4300,30 @@ test("Local OpenAI connector scopes search and fetch to desktop consent and revo
         expect(search.structuredContent.results.map(doc => doc.id)).toEqual([id]);
         const fetched = await call("fetch", {id});
         expect(fetched.structuredContent.text).toContain("Source passage");
+        expect(fetched.structuredContent.text.match(/Sibling material/g)).toHaveLength(2);
         expect(fetched.structuredContent.text).not.toContain("samplevalue");
         expect((await call("fetch", {id: other})).isError).toBe(true);
+        const single = await grant(true);
+        await expect(panel).toContainText(`One document: ${id}`);
+        expect((await call("fetch", {id})).status).toBe(401);
+        const scoped = (name, args) => rpc(single, "tools/call", {name, arguments: args});
+        for (const query of ["Confidential", "Hidden parent"]) {
+            expect((await scoped("search", {query})).structuredContent.results).toEqual([]);
+        }
+        expect((await scoped("search", {query: "Research"})).structuredContent.results).toEqual([
+            {id, title: "Research inside scope", url: `scribli://blocks/${id}`},
+        ]);
+        expect((await scoped("fetch", {id: sibling})).isError).toBe(true);
+        const narrow = await scoped("fetch", {id});
+        expect(narrow.structuredContent.text).toContain("Source passage");
+        expect(JSON.stringify(narrow)).not.toMatch(/Sibling material|Hidden parent|samplevalue|custom-scribli-pin/);
+        await panel.locator("summary").click();
+        await panel.locator("summary").click();
+        await expect(panel).toContainText(`One document: ${id}`);
         await panel.getByText("Revoke connection").click();
         await expect(panel).toContainText("Not connected");
-        expect((await call("fetch", {id})).status).toBe(401);
-        const replacement = await grant();
+        expect((await scoped("fetch", {id})).status).toBe(401);
+        const replacement = await grant(true);
         expect((await rpc(replacement, "tools/list")).tools).toHaveLength(2);
         await api("/api/notebook/closeNotebook", {notebook});
         await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
@@ -2952,6 +4440,10 @@ test("Knowledge properties inherit across clients, reject stale writes and survi
         const privateTasks = () => client("tasks", {document: privateDoc});
         await expect.poll(async () => (await privateTasks()).total).toBe(1);
         const task = (await privateTasks()).tasks[0];
+        const embedArgs = {document: privateDoc, target: child, embedMode: "pinned"};
+        const embedPreview = await client("preview_embed", embedArgs);
+        const embedWrite = {...embedArgs, plan: embedPreview.plan, revision: embedPreview.revision};
+        await expect(client("apply_embed", embedWrite)).rejects.toThrow(/access denied/);
         const finish = {object: task.id, revision: task.revision, taskState: "done"};
         await expect(client("set_task", finish)).rejects.toThrow(/access denied/);
         await expect(client("set", {object: child, field, value: "Blocked", revision: restricted.revision})).rejects.toThrow(/access denied/);
@@ -2962,6 +4454,10 @@ test("Knowledge properties inherit across clients, reject stale writes and survi
         const journal = fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json"));
         expect(journal.includes("Citation reviewer")).toBe(false);
         expect(journal.includes("Document editor")).toBe(false);
+        const privatePin = (await client("apply_embed", embedWrite)).embed;
+        expect(privatePin.markdown).toBe(embedPreview.embed.liveMarkdown);
+        const privateRead = () => client("embed", {document: privateDoc, object: privatePin.id});
+        expect(fs.readFileSync(path.join(workspace, "data", notebook, `${privateDoc}.sy`)).includes("custom-scribli-pin")).toBe(false);
         const completed = await api(route, {action: "set_task", notebook, ...finish});
         expect(completed.tasks[0].state).toBe("done");
         expect(fs.readFileSync(path.join(workspace, "data", notebook, `${privateDoc}.sy`)).includes("Confidential review")).toBe(false);
@@ -2969,16 +4465,50 @@ test("Knowledge properties inherit across clients, reject stale writes and survi
             collection: {name: "Private reviewers", localFields: [field.id], query: {kind: "document"}}});
         const collectionID = hybrid.collections[0].id;
         await client("set_local", {object: id, field, collectionID, revision: hybrid.revision, value: "Private override"});
+        const computed = await client("define", {revision: (await client("get")).revision, field: {name: "Review score", type: "number",
+            formula: `length(field("${field.id}")) + count("${edge.field}")`}});
+        const score = computed.fields.find(f => f.name === "Review score");
+        const explain = {object: id, field: {id: score.id}, explain: true, at: computed.revision};
+        const calculation = (await client("provenance", explain)).calculation;
+        expect(calculation).toMatchObject([
+            {field: score.id, state: {value: "Document editor".length + 1}, inputs: [field.id, edge.field]},
+            {name: "Reviewed by", state: {value: "Document editor", origin: id}},
+            {name: "Cites", state: {value: 1, origin: id}},
+        ]);
+        expect((await api(route, {action: "provenance", notebook, ...explain})).calculation).toEqual(calculation);
+        expect((await client("provenance", {...explain, collectionID})).calculation[1].state).toEqual({
+            value: "Private override", origin: `collection:${collectionID}`,
+        });
+        const secret = await api(route, {action: "set_local", notebook, object: id, field, collectionID, revision: computed.revision, value: "password: samplevalue"});
+        const redacted = await client("provenance", {...explain, collectionID, at: secret.revision});
+        expect(redacted.calculation[1].state.value).not.toContain("samplevalue");
+        await client("set_local", {object: id, field, collectionID, revision: secret.revision, value: "Private override"});
+        await panel.locator("[data-op=document]").click();
+        await panel.getByRole("button", {name: /^Value history\s*: Review score$/}).press("Enter");
+        const history = panel.locator(".knowledge__history");
+        await expect(history.locator("h3")).toBeFocused();
+        await history.getByText("Explain calculation", {exact: true}).first().press("Enter");
+        await expect(history.locator("h4")).toBeFocused();
+        await expect(history.locator("h4")).toContainText(computed.revision);
+        await expect(history).toContainText("Inputs used: Reviewed by, Cites");
+        await expect(history).toContainText("Cites: 1");
+        await client("save_editor_layout", {object: id, revision: (await client("editor_layout", {object: id})).revision, editorLayout: {font: "serif"}});
+        expect(fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json")).includes("save_editor_layout")).toBe(false);
         expect(fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json")).includes("Private override")).toBe(false);
         await api("/api/notebook/closeNotebook", {notebook});
         await expect(panel).toHaveCount(0);
         await expect(privateTasks()).rejects.toThrow();
+        await expect(privateRead()).rejects.toThrow();
+        await expect(client("provenance", explain)).rejects.toThrow();
+        await expect(client("editor_layout", {object: id})).rejects.toThrow();
         await expect(client("get", {object: id, collectionID})).rejects.toThrow();
         expect((await denied({action: "get", notebook, object: child})).code).not.toBe(0);
         await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
         // Mount queues a background index; wait for the object, not just the notebook.
         await expect.poll(async () => (await client("query", {search: child})).total).toBe(1);
         await expect.poll(async () => (await privateTasks()).tasks?.[0]?.state).toBe("done");
+        expect((await privateRead()).embed.markdown).toBe(privatePin.markdown);
+        expect((await client("editor_layout", {object: id})).editorLayout.effective.font).toBe("serif");
         expect((await client("get", {object: id, collectionID})).objects[0].properties[field.id]).toBe("Private override");
         expect((await client("get", {object: edge.id})).objects[0].properties[field.id]).toBe("Citation reviewer");
         expect((await client("get", {object: child})).objects[0].properties[field.id]).toBe("Document editor");
@@ -3000,7 +4530,9 @@ test("Document branches recover encrypted checkpoints without overwriting drafts
         const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Checkpoint QA", markdown: "Original checkpoint text"});
         const context = {document: id, notebook};
         const draft = await api("/api/history/createBranch", {...context, name: "First draft"});
-        await api("/api/history/saveBranch", {...context, branch: draft.branch, revision: draft.revision,
+        const annotated = await api("/api/history/discussBranch", {...context, branch: draft.branch, revision: draft.revision,
+            block: draft.blocks[0].id, discussion: {operation: "comment", quote: "Original", start: 0, hash: draft.blocks[0].currentSignature, text: "Private annotation"}});
+        await api("/api/history/saveBranch", {...context, branch: draft.branch, revision: annotated.revision,
             edits: [{id: draft.blocks[0].id, text: "Unpublished text"}]});
         await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
         await expect(visibleEditor(page)).toContainText("Original checkpoint text");
@@ -3015,6 +4547,7 @@ test("Document branches recover encrypted checkpoints without overwriting drafts
         expect(checkpoints).toHaveLength(1);
         const copy = await client("recover", {checkpoint: checkpoints[0].id, name: "MCP copy"});
         expect(copy.blocks[0].proposed).toBe("Unpublished text");
+        expect(copy.blocks[0].threads[0].messages[0].text).toBe("Private annotation");
         expect(copy.blocks[0].current).toBe("Original checkpoint text");
         expect(copy.activity.at(-1).source).toBe("mcp");
         await review.getByText("Checkpoints", {exact: true}).click();
@@ -3072,6 +4605,13 @@ test("Document branches keep private Canvas originals and copies inside the note
         expect(result.code, result.msg).toBe(0);
         const fork = result.data.blocks.find(row => row.id === block.id).resources[0].source;
         expect(fork).not.toBe(original.id);
+        const firstPage = await canvas("list", {pageSize: 1});
+        expect(firstPage).toMatchObject({total: 2, count: 1, nextPage: 2});
+        const continuation = {page: 2, pageSize: 1, scan: firstPage.scan};
+        const secondPage = (await api("/api/canvas/call", {action: "list", notebook, ...continuation})).structuredContent;
+        expect([firstPage.items[0].id, secondPage.items[0].id].sort()).toEqual([original.id, fork].sort());
+        const shared = (await api("/api/canvas/call", {action: "list", search: original.id})).structuredContent;
+        expect(shared.total).toBe(0);
         expect((await canvas("get", {id: original.id})).canvas.nodes[0].text).toBe("Private card");
         expect((await canvas("get", {id: fork})).canvas.nodes[0].text).toBe("Private revision");
         const knowledge = await branchClient(page, {notebook}, "knowledge");
@@ -3089,6 +4629,7 @@ test("Document branches keep private Canvas originals and copies inside the note
             body: JSON.stringify(args)})).json(), {notebook, action: "get", id: fork});
         expect(denied.code).not.toBe(0);
         await expect(canvas("style", {id: original.id, revision: styled.revision, style: {node: "n1", shape: "ellipse"}})).rejects.toThrow();
+        await expect(canvas("list", continuation)).rejects.toThrow();
         await expect(knowledge("query", {kind: "canvas"})).rejects.toThrow();
         await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
         expect((await canvas("get", {id: fork})).canvas.nodes[0].text).toBe("Private revision");
@@ -3290,6 +4831,33 @@ test("Canvas shapes and directional connectors preserve identities and reject co
         await board.locator("[data-type=canvas-undo]").click();
         await expect(board.locator("[role=alert]")).toContainText("changed");
         expect((await get()).revision).toBe(changed.revision);
+        const initial = await get();
+        for (let i = 0; i < 26; i++) {
+            await client("create", {title: `Outline ${String(i).padStart(2, "0")}`});
+        }
+        const query = {search: "OUTLINE", pageSize: 25};
+        const first = await client("list", query);
+        expect(first).toMatchObject({total: 26, count: 25, nextPage: 2});
+        const continuation = {...query, scan: first.scan, page: 2};
+        const last = (await api("/api/canvas/call", {action: "list", ...continuation})).structuredContent;
+        expect(new Set([...first.items, ...last.items].map(b => b.id)).size).toBe(26);
+        await board.locator("[data-type=canvas-library]").click();
+        const library = board.locator('[data-panel="library"]');
+        const input = library.getByLabel("Find a board by title or ID");
+        await input.fill("outline");
+        await input.press("Enter");
+        await expect(library.getByRole("status")).toHaveText("1-25 / 26");
+        await library.getByText("Next", {exact: true}).click();
+        await expect(library.locator("[data-type=canvas-open-library]")).toHaveCount(1);
+        await expect(library).toContainText(last.items[0].title);
+        await client("add_node", {id: last.items[0].id, node: {type: "text", text: "New card"}});
+        await expect(client("list", continuation)).rejects.toThrow(/library changed/);
+        await library.getByText("Previous", {exact: true}).click();
+        await expect(library.getByRole("status")).toContainText("library changed");
+        await input.fill(id);
+        await input.press("Enter");
+        await expect(library.locator("[data-type=canvas-open-library]")).toHaveText(/Flow/);
+        expect(await get()).toEqual(initial);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }

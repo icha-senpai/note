@@ -31,6 +31,15 @@ type KnowledgeField struct {
 }
 
 type KnowledgeRequest struct {
+	HistoryCapture   string               `json:"historyCapture,omitempty"`
+	Template         *NotebookTemplate    `json:"template,omitempty"`
+	TemplateID       string               `json:"templateID,omitempty"`
+	TemplateTitle    string               `json:"templateTitle,omitempty"`
+	TemplateParent   string               `json:"templateParent,omitempty"`
+	EditorLayout     *EditorLayout        `json:"editorLayout,omitempty"`
+	EmbedVersion     string               `json:"embedVersion,omitempty"`
+	EmbedVersions    bool                 `json:"embedVersions,omitempty"`
+	EmbedMode        string               `json:"embedMode,omitempty"`
 	HealthScan       string               `json:"healthScan,omitempty"`
 	Operation        string               `json:"operation,omitempty"`
 	PageSize         int                  `json:"pageSize,omitempty"`
@@ -58,6 +67,7 @@ type KnowledgeRequest struct {
 	RestoreRevision  string               `json:"restoreRevision,omitempty"`
 	RestoreSection   string               `json:"restoreSection,omitempty"`
 	Capture          *NotebookCapture     `json:"capture,omitempty"`
+	CaptureParent    string               `json:"captureParent,omitempty"`
 	Workspace        *NotebookWorkspace   `json:"workspace,omitempty"`
 	Access           *KnowledgeAccess     `json:"access,omitempty"`
 	Rule             *KnowledgeRule       `json:"rule,omitempty"`
@@ -75,6 +85,7 @@ type KnowledgeRequest struct {
 	Object           string               `json:"object"`
 	Revision         string               `json:"revision"`
 	At               string               `json:"at,omitempty"`
+	Explain          bool                 `json:"explain,omitempty"`
 	Field            KnowledgeField       `json:"field"`
 	Value            any                  `json:"value,omitempty"`
 	Target           string               `json:"target,omitempty"`
@@ -85,6 +96,8 @@ type KnowledgeRequest struct {
 }
 
 type KnowledgeEvent struct {
+	Template       *NotebookTemplate    `json:"template,omitempty"`
+	EditorLayout   *EditorLayout        `json:"editorLayout,omitempty"`
 	DatabaseAction *DatabaseAction      `json:"databaseAction,omitempty"`
 	RecordLayout   *RecordLayout        `json:"recordLayout,omitempty"`
 	Project        *ProjectRequest      `json:"project,omitempty"`
@@ -147,51 +160,74 @@ type KnowledgeObject struct {
 }
 
 type KnowledgeResult struct {
-	Connector       *OpenAIGrant           `json:"connector,omitempty"`
-	ConnectorToken  string                 `json:"connectorToken,omitempty"`
-	Impact          *PropertyImpact        `json:"impact,omitempty"`
-	Provenance      []PropertyChange       `json:"provenance,omitempty"`
-	NextPage        int                    `json:"nextPage,omitempty"`
-	DashboardCopies []DashboardCopy        `json:"dashboardCopies,omitempty"`
-	DashboardCopy   *DashboardCopy         `json:"dashboardCopy,omitempty"`
-	DamagedCopies   int                    `json:"damagedCopies,omitempty"`
-	Checkpoint      *DatabaseCheckpoint    `json:"checkpoint,omitempty"`
-	Spatial         *DatabaseSpatial       `json:"spatial,omitempty"`
-	Kit             *KitResult             `json:"kit,omitempty"`
-	Record          *RecordPage            `json:"record,omitempty"`
-	TimeLog         *TimeLog               `json:"timeLog,omitempty"`
-	Project         *DatabaseProject       `json:"project,omitempty"`
-	Widgets         []DashboardResult      `json:"widgets,omitempty"`
-	Report          *DatabaseReport        `json:"report,omitempty"`
-	Tasks           []WorkspaceTask        `json:"tasks,omitempty"`
-	Batch           *DatabaseBatchResult   `json:"batch,omitempty"`
-	Database        *DatabaseDescription   `json:"database,omitempty"`
-	Manuscripts     []Manuscript           `json:"manuscripts,omitempty"`
-	Draft           *ManuscriptDraft       `json:"draft,omitempty"`
-	Health          *KnowledgeHealth       `json:"health,omitempty"`
-	Workspace       NotebookWorkspace      `json:"workspace"`
-	Destinations    []WorkspaceDestination `json:"destinations,omitempty"`
-	Access          KnowledgeAccess        `json:"access"`
-	Client          string                 `json:"client"`
-	Rules           []KnowledgeRule        `json:"rules"`
-	Runs            []KnowledgeRun         `json:"runs,omitempty"`
-	Plan            string                 `json:"plan,omitempty"`
-	Collections     []KnowledgeCollection  `json:"collections"`
-	Summary         *KnowledgeSummary      `json:"summary,omitempty"`
-	Groups          []KnowledgeSummary     `json:"groups,omitempty"`
-	PreviewID       string                 `json:"previewID,omitempty"`
-	Schemas         []KnowledgeSchema      `json:"schemas"`
-	Notebook        string                 `json:"notebook"`
-	Revision        string                 `json:"revision"`
-	Fields          []KnowledgeField       `json:"fields"`
-	Objects         []KnowledgeObject      `json:"objects"`
-	Total           int                    `json:"total"`
-	History         []KnowledgeEvent       `json:"history,omitempty"`
+	CheckpointAudit  *CheckpointAudit       `json:"checkpointAudit,omitempty"`
+	CaptureDocument  *CaptureDocument       `json:"captureDocument,omitempty"`
+	Templates        []NotebookTemplate     `json:"templates,omitempty"`
+	TemplateSource   string                 `json:"templateSource,omitempty"`
+	TemplateDocument *TemplateDocument      `json:"templateDocument,omitempty"`
+	EditorLayout     *EditorLayoutResult    `json:"editorLayout,omitempty"`
+	Embed            *ReusableEmbed         `json:"embed,omitempty"`
+	Connector        *OpenAIGrant           `json:"connector,omitempty"`
+	ConnectorToken   string                 `json:"connectorToken,omitempty"`
+	Impact           *PropertyImpact        `json:"impact,omitempty"`
+	Provenance       []PropertyChange       `json:"provenance,omitempty"`
+	Calculation      []CalculationStep      `json:"calculation,omitempty"`
+	NextPage         int                    `json:"nextPage,omitempty"`
+	DashboardCopies  []DashboardCopy        `json:"dashboardCopies,omitempty"`
+	DashboardCopy    *DashboardCopy         `json:"dashboardCopy,omitempty"`
+	DamagedCopies    int                    `json:"damagedCopies,omitempty"`
+	Checkpoint       *DatabaseCheckpoint    `json:"checkpoint,omitempty"`
+	Spatial          *DatabaseSpatial       `json:"spatial,omitempty"`
+	Kit              *KitResult             `json:"kit,omitempty"`
+	Record           *RecordPage            `json:"record,omitempty"`
+	TimeLog          *TimeLog               `json:"timeLog,omitempty"`
+	Project          *DatabaseProject       `json:"project,omitempty"`
+	Widgets          []DashboardResult      `json:"widgets,omitempty"`
+	Report           *DatabaseReport        `json:"report,omitempty"`
+	Tasks            []WorkspaceTask        `json:"tasks,omitempty"`
+	Batch            *DatabaseBatchResult   `json:"batch,omitempty"`
+	Database         *DatabaseDescription   `json:"database,omitempty"`
+	Manuscripts      []Manuscript           `json:"manuscripts,omitempty"`
+	Draft            *ManuscriptDraft       `json:"draft,omitempty"`
+	Health           *KnowledgeHealth       `json:"health,omitempty"`
+	Workspace        NotebookWorkspace      `json:"workspace"`
+	Destinations     []WorkspaceDestination `json:"destinations,omitempty"`
+	Access           KnowledgeAccess        `json:"access"`
+	Client           string                 `json:"client"`
+	Rules            []KnowledgeRule        `json:"rules"`
+	Runs             []KnowledgeRun         `json:"runs,omitempty"`
+	Plan             string                 `json:"plan,omitempty"`
+	Collections      []KnowledgeCollection  `json:"collections"`
+	Summary          *KnowledgeSummary      `json:"summary,omitempty"`
+	Groups           []KnowledgeSummary     `json:"groups,omitempty"`
+	PreviewID        string                 `json:"previewID,omitempty"`
+	Schemas          []KnowledgeSchema      `json:"schemas"`
+	Notebook         string                 `json:"notebook"`
+	Revision         string                 `json:"revision"`
+	Fields           []KnowledgeField       `json:"fields"`
+	Objects          []KnowledgeObject      `json:"objects"`
+	Total            int                    `json:"total"`
+	History          []KnowledgeEvent       `json:"history,omitempty"`
 }
 
 var knowledgeLock sync.Mutex
 
 func KnowledgeRead(action string) bool {
+	if action == "verify_database_checkpoints" {
+		return true
+	}
+	if action == "preview_capture" {
+		return true
+	}
+	if action == "templates" || action == "preview_template" {
+		return true
+	}
+	if action == "editor_layout" {
+		return true
+	}
+	if action == "embed" || action == "preview_embed" || action == "embed_sources" {
+		return true
+	}
 	if action == "openai_status" {
 		return true
 	}
@@ -269,15 +305,19 @@ func knowledgeCrypt(box string, data []byte, seal bool) ([]byte, error) {
 	return util.DecryptWithAAD(key, data, aad)
 }
 
-func readKnowledge(path, box string) (*knowledgeJournal, error) {
+func readKnowledgeData(path, box string) ([]byte, error) {
 	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return &knowledgeJournal{Version: 1, Notebook: box}, nil
-	}
 	if err != nil {
 		return nil, err
 	}
-	raw, err := knowledgeCrypt(box, data, false)
+	return knowledgeCrypt(box, data, false)
+}
+
+func readKnowledge(path, box string) (*knowledgeJournal, error) {
+	raw, err := readKnowledgeData(path, box)
+	if os.IsNotExist(err) {
+		return &knowledgeJournal{Version: 1, Notebook: box}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -310,6 +350,8 @@ func (j *knowledgeJournal) save(path string) error {
 }
 
 type knowledgeState struct {
+	templates       map[string]NotebookTemplate
+	editorLayouts   map[string]EditorLayout
 	databaseActions map[string]map[string]DatabaseAction
 	recordLayouts   map[string]*RecordLayout
 	projects        map[string]*ProjectRequest
@@ -336,6 +378,30 @@ func (s *knowledgeState) apply(e KnowledgeEvent) error {
 	}
 	id := e.Field.ID
 	switch e.Action {
+	case "save_template":
+		if e.Template == nil || !e.Template.valid() {
+			return errors.New("invalid notebook template event")
+		}
+		if s.templates == nil {
+			s.templates = map[string]NotebookTemplate{}
+		}
+		if e.Template.Default {
+			for id, t := range s.templates {
+				if t.Default {
+					t.Default = false
+					s.templates[id] = t
+				}
+			}
+		}
+		s.templates[e.Template.ID] = *e.Template
+	case "save_editor_layout":
+		if e.EditorLayout == nil || !e.EditorLayout.valid() || !ast.IsNodeIDPattern(e.Object) {
+			return errors.New("invalid editor layout event")
+		}
+		if s.editorLayouts == nil {
+			s.editorLayouts = map[string]EditorLayout{}
+		}
+		s.editorLayouts[e.Object] = *e.EditorLayout
 	case "save_database_action":
 		if e.DatabaseAction == nil || !ast.IsNodeIDPattern(e.DatabaseAction.ID) || !strings.HasPrefix(e.Object, "database:") {
 			return errors.New("invalid action definition")
@@ -346,7 +412,11 @@ func (s *knowledgeState) apply(e KnowledgeEvent) error {
 		if s.databaseActions[e.Object] == nil {
 			s.databaseActions[e.Object] = map[string]DatabaseAction{}
 		}
-		s.databaseActions[e.Object][e.DatabaseAction.ID] = *e.DatabaseAction
+		action := *e.DatabaseAction
+		if action.Trigger == "schedule" {
+			action.source = e.Source
+		}
+		s.databaseActions[e.Object][e.DatabaseAction.ID] = action
 	case "save_record_layout":
 		if e.RecordLayout == nil || !strings.HasPrefix(e.Object, "database:") {
 			return errors.New("invalid record layout event")
@@ -689,8 +759,19 @@ func (s *knowledgeState) change(req KnowledgeRequest, source string) (KnowledgeE
 		}
 	}
 	switch req.Action {
+	case "save_template":
+		t, err := s.templateChange(req)
+		if err != nil {
+			return event, err
+		}
+		event.Template = t
+	case "save_editor_layout":
+		if req.EditorLayout == nil || !req.EditorLayout.valid() {
+			return event, errors.New("invalid editor layout")
+		}
+		event.EditorLayout = req.EditorLayout
 	case "save_database_action":
-		action, err := s.actionChange(req)
+		action, err := s.actionChange(req, source)
 		if err != nil {
 			return event, err
 		}
@@ -917,6 +998,11 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	if !ast.IsNodeIDPattern(req.Notebook) {
 		return nil, ErrInvalidID
 	}
+	// The block tree is published before the text index. Finish pending
+	// indexing before taking notebook locks so new passages are searchable.
+	if req.Action == "embed_sources" {
+		sql.FlushQueue()
+	}
 	knowledgeLock.Lock()
 	defer knowledgeLock.Unlock()
 	box := req.Notebook
@@ -934,6 +1020,9 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	if IsEncryptedBox(box) && !IsBoxUnlocked(box) {
 		return nil, errors.New("unlock notebook first")
 	}
+	if req.Action == "editor_layout" {
+		return readEditorLayout(path, req, source)
+	}
 	j, err := readKnowledge(path, box)
 	if err != nil {
 		return nil, err
@@ -945,7 +1034,7 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	if !access.allows(source, req.Action) {
 		return nil, errors.New("notebook knowledge access denied")
 	}
-	if req.Action == "openai_status" || req.Action == "openai_grant" || req.Action == "openai_revoke" {
+	if req.Action == "openai_status" || req.Action == "openai_grant" || req.Action == "openai_grant_document" || req.Action == "openai_revoke" {
 		if source != "local-ui" || req.At != "" {
 			return nil, errors.New("use the local desktop to manage connections")
 		}
@@ -958,6 +1047,19 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 		if _, e := os.Lstat(kitPath(box)); !os.IsNotExist(e) {
 			return nil, errors.New("resume pending workspace kit before editing notebook metadata")
 		}
+	}
+	if req.Action == "embed_sources" {
+		res := &KnowledgeResult{Notebook: box, Client: source, Access: access}
+		return res, passageSources(req, res)
+	}
+	if req.Action == "embed" || req.Action == "preview_embed" || req.Action == "apply_embed" {
+		res := &KnowledgeResult{Notebook: box, Client: source, Access: access}
+		if req.Action != "apply_embed" {
+			return res, readReusableEmbed(req, res)
+		}
+		ReleaseBoxReadLock(box)
+		locked = false
+		return res, writeReusableEmbed(req, res)
 	}
 	if req.Action == "tasks" || req.Action == "set_task" {
 		res := &KnowledgeResult{Notebook: box, Client: source, Access: access}
@@ -973,6 +1075,56 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	var filing *CaptureDocument
+	if req.Action == "preview_capture" || req.Action == "file_capture" {
+		res := &KnowledgeResult{Notebook: box, Revision: s.revision, Client: source, Access: access}
+		if err = s.captureDocument(req, res); err != nil {
+			return nil, err
+		}
+		if !write {
+			return res, nil
+		}
+		filing = res.CaptureDocument
+		if !filing.Resume {
+			ReleaseBoxReadLock(box)
+			locked = false
+			err = createReviewedDocument(filing.tree(box))
+			if err != nil {
+				return nil, err
+			}
+			HoldBoxReadLock(box)
+			locked = true
+			if _, err = knowledgePath(box); err != nil {
+				return nil, err
+			}
+			current, readErr := readKnowledge(path, box)
+			if readErr != nil || len(current.Events) == 0 || current.Events[len(current.Events)-1].Revision != s.revision {
+				return nil, errors.New("document saved; refresh the inbox to finish filing")
+			}
+			if exists, checkErr := filing.existing(box); checkErr != nil || !exists {
+				return nil, errors.New("document saved; inspect the document before filing")
+			}
+		}
+		c := *s.captures[req.Object]
+		c.State, c.FiledUnder = "filed", filing.ID
+		req.Action, req.Capture = "capture", &c
+	}
+	if req.Action == "preview_template" || req.Action == "create_from_template" {
+		res := &KnowledgeResult{Notebook: box, Revision: s.revision, Client: source, Access: access}
+		tree, err := s.prepareTemplate(req, res)
+		if err != nil {
+			return nil, err
+		}
+		if write {
+			ReleaseBoxReadLock(box)
+			locked = false
+			if err = createReviewedDocument(tree); err != nil {
+				return nil, err
+			}
+			res.Plan = ""
+		}
+		return res, nil
+	}
 	if req.Action == "save_dashboard" || req.Action == "preview_dashboard" || req.Action == "dashboard_copies" || req.Action == "dashboard" && req.Dashboard.Copy != "" {
 		return s.dashboardCopy(req, source)
 	}
@@ -985,6 +1137,9 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	o, err := s.identity(box, req.Object)
 	if err != nil {
 		return nil, err
+	}
+	if req.Action == "save_editor_layout" && o.Kind != "document" && o.Kind != "notebook" {
+		return nil, errors.New("choose a document or notebook for the editor layout")
 	}
 	if req.Action == "provenance" {
 		return j.propertyChanges(req, source, s, o)
@@ -1082,11 +1237,31 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 		}
 		return &KnowledgeResult{Notebook: box, Client: source, Revision: s.revision, Project: project}, nil
 	}
+	if req.Action == "verify_database_checkpoints" || req.Action == "recover_database_checkpoint" {
+		if o.Kind != "database" || o.Unavailable || req.At != "" {
+			return nil, errors.New("select a live database")
+		}
+		audit, e := auditCheckpoints(box, o.NativeID)
+		if e != nil {
+			return nil, e
+		}
+		res := &KnowledgeResult{Notebook: box, Client: source, Revision: s.revision}
+		if write {
+			cp, e := recoverCheckpoint(req, o.NativeID, audit)
+			if e != nil {
+				return nil, e
+			}
+			res.Checkpoint = &cp
+		} else {
+			res.CheckpointAudit = audit
+		}
+		return res, nil
+	}
 	if req.Action == "save_database_checkpoint" {
 		if o.Kind != "database" || o.Unavailable || req.At != "" {
 			return nil, errors.New("select a live database")
 		}
-		cp, err := saveDatabaseCheckpoint(box, o.NativeID, req.CheckpointName, req.DatabaseRevision)
+		cp, err := retainDatabaseVersion(box, o.NativeID, req.CheckpointName, req.DatabaseRevision, req.HistoryCapture)
 		if err != nil {
 			return nil, err
 		}
@@ -1201,6 +1376,9 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 			o = s.captureObject(event.Object)
 		}
 		if err = j.save(path); err != nil {
+			if filing != nil {
+				return nil, errors.New("document saved; refresh the inbox to finish filing")
+			}
 			return nil, err
 		}
 		if event.Access != nil && event.Access.MCP == "off" {
@@ -1209,6 +1387,18 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	}
 	result := &KnowledgeResult{Access: access, Client: source, Notebook: box, Revision: s.revision, Fields: []KnowledgeField{}, Objects: []KnowledgeObject{}}
 	result.Impact = impact
+	result.CaptureDocument = filing
+	if req.Action == "templates" || req.Action == "save_template" {
+		if write {
+			req.Document = ""
+		}
+		return result, s.templateList(req, result)
+	}
+	if req.Action == "save_editor_layout" {
+		result.EditorLayout = s.editorLayout(box, o.ID)
+		util.BroadcastByType("protyle", "editorLayout", 0, "", o.ID)
+		return result, nil
+	}
 	result.Workspace = s.workspace
 	result.Workspace.normalizeLists()
 	if req.Action == "time_change" || req.Action == "time_log" {
@@ -1378,26 +1568,55 @@ func Knowledge(req KnowledgeRequest, source string) (*KnowledgeResult, error) {
 	knowledgeTitles(box, result.Objects)
 	result.Total = 1
 	if req.Action == "history" {
-		for _, e := range j.Events {
-			if req.At == "initial" {
-				break
+		// Keep the unpaged contract for existing clients. Page through the
+		// replayed prefix, not the current tip, without copying skipped entries.
+		paged := req.Page != 0 || req.PageSize != 0
+		if req.Page < 0 || req.Page > 1000000 || req.PageSize < 0 || req.PageSize > 100 {
+			return nil, errors.New("invalid history page or size")
+		}
+		if req.Page > 1 && req.At == "" {
+			return nil, errors.New("use at with the first page revision")
+		}
+		if paged {
+			result.Total = 0
+			if req.PageSize == 0 {
+				req.PageSize = 25
+			}
+		}
+		page := max(1, req.Page)
+		start := (page - 1) * req.PageSize
+		end := len(j.Events)
+		if req.At == "initial" {
+			end = 0
+		} else if req.At != "" {
+			end = slices.IndexFunc(j.Events, func(e KnowledgeEvent) bool { return e.Revision == req.At }) + 1
+		}
+		for i := end - 1; i >= 0; i-- {
+			e := j.Events[i]
+			if req.Kind == "capture" && (e.Capture == nil || e.Object != o.ID) {
+				continue
 			}
 			if e.Object == o.ID || e.Target == o.ID || e.Action == "link" && o.ID == knowledgeRelationshipID(e.Revision) || e.Action == "define" || e.Action == "schema" || e.Action == "collection" || e.Action == "rule" || e.Field.Inherit && (e.Object == box || e.Object == o.Document || e.Object == o.Parent) || slices.ContainsFunc(e.Runs, func(run KnowledgeRun) bool {
 				return slices.ContainsFunc(run.Changes, func(change KnowledgeEffect) bool {
 					return change.Object == o.ID || s.fields[change.Field].Inherit && (change.Object == box || change.Object == o.Document || change.Object == o.Parent)
 				})
 			}) {
+				if paged {
+					result.Total++
+					if result.Total <= start || len(result.History) >= req.PageSize {
+						continue
+					}
+				}
 				if e.Action == "link" {
 					e.RelationshipID = knowledgeRelationshipID(e.Revision)
 				}
 				e.Manuscript = nil
 				result.History = append(result.History, e)
 			}
-			if req.At == e.Revision {
-				break
-			}
 		}
-		slices.Reverse(result.History)
+		if paged && result.Total > start+req.PageSize {
+			result.NextPage = page + 1
+		}
 	}
 	return result, nil
 }

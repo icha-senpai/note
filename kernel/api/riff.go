@@ -113,6 +113,21 @@ func resetRiffCards(c *gin.Context) {
 		}
 	}
 
+	if _, checked := arg["scheduleRevision"]; checked {
+		if len(blockIDs) != 1 {
+			ret.Code, ret.Msg = -1, "select one card"
+			return
+		}
+		cardID, _ := arg["cardID"].(string)
+		expected, _ := arg["scheduleRevision"].(string)
+		reset := &model.CardReset{CardID: cardID, ScheduleRevision: expected}
+		if err := model.ResetCurrentFlashcard(deckID, blockIDs[0], reset); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+		ret.Data = map[string]string{"scheduleRevision": reset.ScheduleRevision}
+		return
+	}
 	if err := model.ResetFlashcards(typ, id, deckID, blockIDs); err != nil {
 		ret.Code, ret.Msg = -1, err.Error()
 	}
@@ -196,8 +211,8 @@ func reviewRiffCard(c *gin.Context) {
 		return
 	}
 
-	deckID := arg["deckID"].(string)
-	cardID := arg["cardID"].(string)
+	deckID, _ := arg["deckID"].(string)
+	cardID, _ := arg["cardID"].(string)
 	value, ok := arg["rating"].(float64)
 	if !ok || value < 1 || value > 4 || value != float64(int(value)) {
 		ret.Code, ret.Msg = -1, "expected a rating from 1 to 4"
@@ -205,6 +220,17 @@ func reviewRiffCard(c *gin.Context) {
 	}
 	rating := int(value)
 	reviewedCardIDs := getReviewedCards(arg)
+	if _, checked := arg["scheduleRevision"]; checked || arg["correction"] != nil {
+		expected, _ := arg["scheduleRevision"].(string)
+		correction, _ := arg["correction"].(bool)
+		next, err := model.ReviewCurrentFlashcard(deckID, cardID, riff.Rating(rating), reviewedCardIDs, expected, correction)
+		if err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+		ret.Data = map[string]string{"scheduleRevision": next}
+		return
+	}
 	err := model.ReviewFlashcard(deckID, cardID, riff.Rating(rating), reviewedCardIDs)
 	if err != nil {
 		ret.Code = -1

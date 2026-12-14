@@ -117,9 +117,10 @@ func Filter(viewable Viewable, attrView *AttributeView, rollupFurtherCollections
 	collectLeafColumnIndexes([]*ViewFilter{root}, fields, colIndexByColumn)
 
 	var items []Item
+	lookup := RollupIndex{}
 	for _, item := range collection.GetItems() {
 		values := item.GetValues()
-		if evalNode(root, values, colIndexByColumn, attrView, item.GetID(), rollupFurtherCollections, cachedAttrViews) {
+		if lookup.evalNode(root, values, colIndexByColumn, attrView, item.GetID(), rollupFurtherCollections, cachedAttrViews) {
 			items = append(items, item)
 		}
 	}
@@ -187,6 +188,10 @@ func collectLeafColumnIndexes(nodes []*ViewFilter, fields []Field, colIndexByCol
 }
 
 func evalNode(node *ViewFilter, values []*Value, colIndexByColumn map[string]int, attrView *AttributeView, itemID string, rollupFurtherCollections map[string]Collection, cachedAttrViews map[string]*AttributeView) bool {
+	return RollupIndex(nil).evalNode(node, values, colIndexByColumn, attrView, itemID, rollupFurtherCollections, cachedAttrViews)
+}
+
+func (idx RollupIndex) evalNode(node *ViewFilter, values []*Value, colIndexByColumn map[string]int, attrView *AttributeView, itemID string, rollupFurtherCollections map[string]Collection, cachedAttrViews map[string]*AttributeView) bool {
 	if nil == node {
 		return false
 	}
@@ -199,14 +204,14 @@ func evalNode(node *ViewFilter, values []*Value, colIndexByColumn map[string]int
 		switch node.Combination {
 		case FilterCombinationOr:
 			for _, child := range node.Filters {
-				if evalNode(child, values, colIndexByColumn, attrView, itemID, rollupFurtherCollections, cachedAttrViews) {
+				if idx.evalNode(child, values, colIndexByColumn, attrView, itemID, rollupFurtherCollections, cachedAttrViews) {
 					return true
 				}
 			}
 			return false
 		default:
 			for _, child := range node.Filters {
-				if !evalNode(child, values, colIndexByColumn, attrView, itemID, rollupFurtherCollections, cachedAttrViews) {
+				if !idx.evalNode(child, values, colIndexByColumn, attrView, itemID, rollupFurtherCollections, cachedAttrViews) {
 					return false
 				}
 			}
@@ -219,10 +224,10 @@ func evalNode(node *ViewFilter, values []*Value, colIndexByColumn map[string]int
 		return false
 	}
 
-	return evalLeaf(node, values, index, attrView, itemID, rollupFurtherCollections, cachedAttrViews)
+	return idx.evalLeaf(node, values, index, attrView, itemID, rollupFurtherCollections, cachedAttrViews)
 }
 
-func evalLeaf(filter *ViewFilter, values []*Value, index int, attrView *AttributeView, itemID string, rollupFurtherCollections map[string]Collection, cachedAttrViews map[string]*AttributeView) bool {
+func (idx RollupIndex) evalLeaf(filter *ViewFilter, values []*Value, index int, attrView *AttributeView, itemID string, rollupFurtherCollections map[string]Collection, cachedAttrViews map[string]*AttributeView) bool {
 	if 0 > index || index >= len(values) {
 		return false
 	}
@@ -238,7 +243,7 @@ func evalLeaf(filter *ViewFilter, values []*Value, index int, attrView *Attribut
 		return false
 	}
 
-	return values[index].Filter(filter, attrView, itemID, rollupFurtherCollections, cachedAttrViews)
+	return values[index].filterIndexed(idx, filter, attrView, itemID, rollupFurtherCollections, cachedAttrViews)
 }
 
 func remapFilterColumns(nodes []*ViewFilter, keyIDMap map[string]string) []*ViewFilter {
@@ -391,6 +396,13 @@ func PruneInvalidColumnFilters(filters []*ViewFilter, validColumns map[string]bo
 }
 
 func (value *Value) Filter(filter *ViewFilter, attrView *AttributeView, itemID string, rollupFurtherCollections map[string]Collection, cachedAttrViews map[string]*AttributeView) bool {
+	return value.filterIndexed(nil, filter, attrView, itemID, rollupFurtherCollections, cachedAttrViews)
+}
+
+func (value *Value) filterIndexed(idx RollupIndex, filter *ViewFilter, attrView *AttributeView, itemID string, rollupFurtherCollections map[string]Collection, cachedAttrViews map[string]*AttributeView) bool {
+	if value != nil && value.Rollup != nil && value.Rollup.Unavailable {
+		return false
+	}
 	if nil == filter || (nil == filter.Value && nil == filter.RelativeDate) {
 		return true
 	}
@@ -420,28 +432,23 @@ func (value *Value) Filter(filter *ViewFilter, attrView *AttributeView, itemID s
 			return false
 		}
 
-		relVal := attrView.GetValue(relKey.ID, itemID)
+		relations, _ := attrView.GetKeyValues(relKey.ID)
+		relVal := idx.Lookup(relations, itemID)
 		if nil == relVal || nil == relVal.Relation {
 			return false
 		}
 
-		destAv := cachedAttrViews[relKey.Relation.AvID]
-		if nil == destAv {
-			destAv, _ = ParseAttributeView(relKey.Relation.AvID)
-			if nil != destAv {
-				cachedAttrViews[relKey.Relation.AvID] = destAv
-			}
-		}
-		if nil == destAv {
+		destAv := attrView.RelatedDatabase(relKey.Relation.AvID, cachedAttrViews)
+		if nil == destAv || attrView.IsHistoricalProjection() && !destAv.HasCapturedRows(relVal.Relation.BlockIDs) {
 			return false
 		}
 
-		destKey, _ := destAv.GetKey(key.Rollup.KeyID)
-		if nil == destKey {
+		column, _ := destAv.GetKeyValues(key.Rollup.KeyID)
+		if column == nil {
 			return false
 		}
 
-		value.Rollup.BuildContents(destAv.KeyValues, destKey, relVal, key.Rollup.Calc, rollupFurtherCollections[key.ID])
+		value.Rollup.BuildIndexed(idx, column, column.Key, relVal, key.Rollup.Calc, rollupFurtherCollections[key.ID])
 
 		switch filter.Qualifier {
 		case FilterQuantifierUndefined, FilterQuantifierAny:

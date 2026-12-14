@@ -1,5 +1,6 @@
 const fs = require("fs");
 const childProcess = require("child_process");
+const {randomBytes} = require("crypto");
 const net = require("net");
 const path = require("path");
 const {chromium, expect} = require("./playwright");
@@ -109,13 +110,19 @@ const launchScribli = async (testInfo, options = {}) => {
     fs.mkdirSync(workspace, {recursive: true});
     fs.mkdirSync(appData, {recursive: true});
     fs.mkdirSync(configDir, {recursive: true});
+    if (options.localSnapshots) {
+        const conf = path.join(workspace, "conf");
+        fs.mkdirSync(conf);
+        fs.writeFileSync(path.join(conf, "conf.json"), JSON.stringify({repo: {key: randomBytes(32).toString("base64")}}), {flag: "wx"});
+    }
     if (options.workspaceArg === false) {
         fs.writeFileSync(path.join(configDir, "workspace.json"), JSON.stringify([workspace]));
     }
 
     const port = await getFreePort();
     const cdpPort = await getFreePort();
-    const electronPath = require("electron");
+    const packaged = process.env.SCRIBLI_TEST_EXECUTABLE;
+    const electronPath = packaged ? path.resolve(packaged) : require("electron");
     const outLogPath = path.join(artifactDir, "electron.out.log");
     const errLogPath = path.join(artifactDir, "electron.err.log");
     const outLog = fs.openSync(outLogPath, "a");
@@ -123,14 +130,17 @@ const launchScribli = async (testInfo, options = {}) => {
     const env = {
         ...process.env,
         APPDATA: appData,
-        NODE_ENV: "development",
+        NODE_ENV: packaged ? "production" : "development",
+        SCRIBLI_SKIP_PROTOCOL_REGISTRATION: "1",
+        SCRIBLI_TEST_PROFILE: appData,
         SCRIBLI_CONFIG_DIR: configDir,
         SCRIBLI_WORKSPACE_PATH: workspace,
     };
     delete env.ELECTRON_RUN_AS_NODE;
 
     const args = [
-        "./electron/main.js",
+        ...(packaged ? [] : ["./electron/main.js"]),
+        ...(options.accessibility ? ["--force-renderer-accessibility"] : []),
         `--remote-debugging-port=${cdpPort}`,
         `--port=${port}`,
     ];
@@ -139,7 +149,7 @@ const launchScribli = async (testInfo, options = {}) => {
     }
 
     const electronProcess = childProcess.spawn(electronPath, args, {
-        cwd: appRoot,
+        cwd: packaged ? path.dirname(electronPath) : appRoot,
         env,
         stdio: ["ignore", outLog, errLog],
         windowsHide: false,
@@ -160,6 +170,12 @@ const launchScribli = async (testInfo, options = {}) => {
                 fs.closeSync(fd);
             } catch (error) {
                 // Ignore duplicate close errors during failed launches.
+            }
+        }
+        if (preserveArtifacts && /kernel .*expected \[false\]/.test(readTail(outLogPath))) {
+            for (const file of [path.join(configDir, "kernel.log"), path.join(workspace, "temp", "scribli.log")]) {
+                const tail = readTail(file);
+                if (tail) fs.writeFileSync(path.join(artifactDir, path.basename(file)), tail);
             }
         }
         // Preserve diagnostics, never the workspace, profile or extracted binaries.

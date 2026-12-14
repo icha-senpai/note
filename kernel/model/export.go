@@ -2820,6 +2820,7 @@ func exportTree(tree *parse.Tree, wysiwyg, keepFold, avHiddenCol bool,
 	ret = tree
 	id := tree.Root.ID
 
+	expandReusableEmbeds(ret, tree.Box)
 	depth := 0
 	resolveEmbedR(ret.Root, blockEmbedMode, luteEngine, &[]string{}, &depth)
 
