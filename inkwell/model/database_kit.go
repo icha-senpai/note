@@ -63,15 +63,16 @@ type KitRollup struct {
 }
 
 type KitView struct {
-	Filters []*av.ViewFilter           `json:"filters,omitempty"`
-	Colors  []*av.ConditionalColorRule `json:"colors,omitempty"`
-	Name    string                     `json:"name"`
-	Type    av.LayoutType              `json:"type"`
-	Date    string                     `json:"date,omitempty"`
-	Group   *av.ViewGroup              `json:"group,omitempty"`
-	Sorts   []*av.ViewSort             `json:"sorts,omitempty"`
-	Columns []string                   `json:"columns,omitempty"`
-	Hidden  []string                   `json:"hidden,omitempty"`
+	Projection *av.Projection             `json:"projection,omitempty"`
+	Filters    []*av.ViewFilter           `json:"filters,omitempty"`
+	Colors     []*av.ConditionalColorRule `json:"colors,omitempty"`
+	Name       string                     `json:"name"`
+	Type       av.LayoutType              `json:"type"`
+	Date       string                     `json:"date,omitempty"`
+	Group      *av.ViewGroup              `json:"group,omitempty"`
+	Sorts      []*av.ViewSort             `json:"sorts,omitempty"`
+	Columns    []string                   `json:"columns,omitempty"`
+	Hidden     []string                   `json:"hidden,omitempty"`
 }
 
 type KitRequest struct {
@@ -265,6 +266,20 @@ func kitView(v KitView, ids map[string]string, keys map[string]*av.Key, order []
 		c.ID = ast.NewNodeID()
 	}
 	view.ConditionalColors = v.Colors
+	if av.IsProjection(v.Type) {
+		p := av.Projection{Kind: v.Type}
+		if v.Projection != nil {
+			p = *v.Projection
+		}
+		if p.Kind != v.Type || !p.Remap(func(key string) string { return ids[key] }) {
+			return nil, errors.New("unmapped kit projection")
+		}
+		view.Projection = &p
+		view.LayoutType = av.LayoutTypeTable
+		v.Type = av.LayoutTypeTable
+	} else if v.Projection != nil {
+		return nil, av.ErrWrongLayoutType
+	}
 	switch v.Type {
 	case av.LayoutTypeGallery:
 		view.Gallery = av.NewLayoutGallery()
@@ -525,6 +540,11 @@ func (t *kitTarget) extend(spec KitDatabase, targets map[string]*kitTarget) ([]b
 		}
 	}
 	for _, v := range db.Views[len(t.db.Views):] {
+		if v.Projection != nil {
+			if err = validateProjection(db, v, v.Projection); err != nil {
+				return nil, nil, err
+			}
+		}
 		if err = av.ValidateConditionalColors(db, v.ConditionalColors); err != nil {
 			return nil, nil, err
 		}
@@ -618,7 +638,12 @@ func (s *knowledgeState) exportKit(box string, ids []string, out *KitResult) (Wo
 			if v == nil {
 				return kit, errors.New("invalid view")
 			}
-			view := KitView{Name: v.Name, Type: v.LayoutType}
+			view := KitView{Name: v.Name, Type: v.Layout()}
+			if v.Projection != nil {
+				p := *v.Projection
+				p.Remap(ref)
+				view.Projection = &p
+			}
 			if v.Calendar != nil {
 				view.Date = v.Calendar.DateKeyID
 			}

@@ -19,4 +19,16 @@ func TestCalendarRenderingIncludesEntriesBeyondTablePage(t *testing.T) {
 	if err != nil || len(table.Rows) != 36 || table.RowCount != 36 || index != 35 || offset != 0 {
 		t.Fatalf("calendar lost later-page entries or target: rows=%d index=%d offset=%d error=%v", len(table.Rows), index, offset, err)
 	}
+	view.LayoutType = av.LayoutTypeTable
+	for _, kind := range av.Layouts() {
+		if !av.IsProjection(kind) {
+			continue
+		}
+		view.Projection = &av.Projection{Kind: kind}
+		table.BaseInstance = av.NewViewBaseInstance(view)
+		i, offset, err := renderViewableInstance(table, view, database, 1, 10, false, "item-35")
+		if err != nil || len(table.Rows) != 36 || i != 35 || offset != 0 || av.RenderedLayout(table) != kind {
+			t.Fatalf("%s lost layout or later-page entries: %v", kind, err)
+		}
+	}
 }

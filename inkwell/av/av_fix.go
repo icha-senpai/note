@@ -26,7 +26,8 @@ import (
 
 const PresentationSpec = 6
 const ValidationSpec = 7
-const CurrentSpec = 8
+const FormulaSpec = 8
+const CurrentSpec = 9
 
 const MaxFilterNestingDepth = 3
 
@@ -40,9 +41,15 @@ func UpgradeSpec(av *AttributeView) {
 	upgradeSpec3(av)
 	upgradeSpec4(av)
 	upgradeSpec5(av)
+	for _, view := range av.Views {
+		if view != nil && view.Projection != nil {
+			av.Spec = CurrentSpec
+			return
+		}
+	}
 	for _, column := range av.KeyValues {
 		if column.Key != nil && column.Key.Formula != "" {
-			av.Spec = CurrentSpec
+			av.Spec = FormulaSpec
 			return
 		}
 	}

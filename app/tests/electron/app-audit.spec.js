@@ -389,6 +389,7 @@ test("Workspace kits remap timestamp calendars without copying source records", 
         const fields = ["created", "updated"].map(type => ({id: type, type, name: `Record ${type}`, [type]: {includeTime: type === "updated"}}));
         const views = fields.map(({type}) => ({name: `By ${type}`, type: "calendar", date: type,
             filters: [{column: type, operator: ">=", value: {type, [type]: {content: cutoff, isNotEmpty: true}}}]}));
+        views.push({name: "Activity", type: "feed", projection: {kind: "feed", date: "updated"}});
         const definition = {version: 1, name: "Journal", databases: [{id: "log", name: "Log", fields, views}]};
         const invalid = JSON.parse(JSON.stringify(definition));
         invalid.databases[0].fields[0].formula = "1";
@@ -406,6 +407,7 @@ test("Workspace kits remap timestamp calendars without copying source records", 
         const copy = await read(id);
         expect(copy.records).toBe(0);
         const row = await database("item_add", {id, content: "Destination only", detached: true});
+        expect(copy.views.find(v => v.name === "Activity")).toMatchObject({layout: "feed", projection: {kind: "feed", date: copy.fields.find(f => f.type === "updated").id}});
         for (const {type} of fields) {
             const field = copy.fields.find(f => f.type === type);
             expect(field.id).not.toBe(before.fields.find(f => f.type === type).id);
@@ -955,6 +957,26 @@ test("Project timeline reviews cascades, preserves task IDs and compares capture
         await expect(explorer.getByLabel("Baseline")).toHaveValue(baseline);
         await expect(explorer.locator("table tr").filter({hasText: "Editorial"}).last().locator("td")).toHaveText(["Editorial", "3", "6", "0"]);
         expect((await client("time_log")).timeLog.totals).toEqual(corrected.timeLog.totals);
+        await page.keyboard.press("Escape");
+        await expect(explorer).toHaveCount(0);
+        const gantt = await database("view_add", {id, layout: "gantt"});
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        await block.locator(`.item[data-id="${gantt.viewID}"]`).click();
+        const planner = block.locator(".av__project");
+        await planner.locator("summary").first().click();
+        await expect(planner.locator(".project-baseline")).toHaveCount(3);
+        await planner.getByLabel("Checkpoint name").fill("Before reschedule");
+        await planner.getByText("Capture baseline").click();
+        await expect(planner.getByLabel("Baseline").locator("option:checked")).toContainText("Before reschedule");
+        await planner.getByLabel("Reschedule task").selectOption(ids[0]);
+        await planner.getByLabel("Shift by days").fill("1");
+        await planner.getByLabel("Push overlapping successors").check();
+        const snapshot = fs.readFileSync(file);
+        await planner.getByText("Preview changes").click();
+        await expect(planner.getByText("Apply (2)")).toBeVisible();
+        expect(fs.readFileSync(file).equals(snapshot)).toBe(true);
+        await planner.getByText("Apply (2)").click();
+        await expect.poll(async () => (await read()).tasks.map(t => t.slip)).toEqual([4, 4, 10]);
         await link(0, 2);
         const cyclic = await read();
         expect(cyclic.tasks.every(t => t.cycle)).toBe(true);
@@ -1489,6 +1511,165 @@ test("Reviewed edits advance the Updated calendar for changed records only", asy
         await database("apply_cells", {id, batch: {...undo, plan: (await http("preview_cells", undo)).plan}});
         await expect(grid.locator("[data-calendar-row]")).toHaveCount(0);
         expect(fs.readFileSync(file).equals(original)).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Native projections share records and retain per-tab settings across desktop, HTTP and MCP", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = scribli.notebook || (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "View register", "Shared records");
+        const blockID = await newNodeID(scribli);
+        const {id, viewID: original} = await db("create", {name: "Places", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const field = async (name, type) => (await db("key_add", {id, name, type})).keyID;
+        const lat = await field("Latitude", "number");
+        const lon = await field("Longitude", "number");
+        const date = await field("Visit", "date");
+        const parent = await field("Parent", "relation");
+        await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+            action: "updateAttrViewColRelation", avID: id, keyID: parent, id, isTwoWay: false, format: "Parent"
+        }]}]});
+        const first = (await db("item_add", {id, content: "Origin", detached: true})).itemID;
+        const second = (await db("item_add", {id, content: "Destination", detached: true})).itemID;
+        const set = (itemID, keyID, type, value) => db("item_update", {id, itemID, keyID, value: JSON.stringify({type, [type]: value})});
+        await set(first, lat, "number", {content: 0, isNotEmpty: true});
+        await set(first, lon, "number", {content: 0, isNotEmpty: true});
+        await set(first, date, "date", {content: Date.now(), isNotEmpty: true});
+        await set(second, parent, "relation", {blockIDs: [first]});
+        const gallery = (await db("view_add", {id, layout: "gallery"})).viewID;
+        const board = (await db("view_add", {id, layout: "kanban"})).viewID;
+        await db("view_select", {id, blockID, viewID: gallery});
+        const read = async () => (await db("describe", {id})).database;
+        const names = ["List", "Timeline", "Gantt", "Chart", "Pivot", "Map", "Graph", "Hierarchy", "Form", "Dashboard", "Feed"];
+        expect((await read()).layouts).toHaveLength(15);
+        await openDoc(scribli, host, "View register");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        let chart;
+        for (const name of names) {
+            const layout = name.toLowerCase();
+            await block.locator(".av__header").hover();
+            const choice = page.locator(".b3-menu__item:visible").getByText(name, {exact: true});
+            await block.locator('[data-type="av-add"]').click();
+            await choice.click();
+            const body = block.locator(`.av__projection[data-layout="${layout}"]`);
+            await expect(body).toBeVisible();
+            await page.locator('.av__panel [data-type="close"]').first().click({position: {x: 5, y: 5}});
+            const viewID = await block.locator(".av__views .item--focus").getAttribute("data-id");
+            const result = await db("render", {id, viewID, pageSize: 1});
+            expect(result.layout).toBe(layout);
+            expect(result.rows.map(r => r.id).sort()).toEqual([first, second].sort());
+            expect((await api("/api/av/renderAttributeView", {id, viewID, pageSize: 1})).viewType).toBe(layout);
+            if (layout === "chart") {
+                chart = viewID;
+                await body.locator("[data-role=chart]").selectOption("line");
+                await expect.poll(async () => (await db("render", {id, viewID})).projection.chart).toBe("line");
+            }
+            if (["chart", "map", "graph", "dashboard"].includes(layout)) await expect(body.locator("canvas").first()).toBeVisible();
+            if (layout === "dashboard") {
+                await body.getByText("Arrange widgets").click();
+                await body.getByText("Add widget", {exact: true}).click();
+                const metric = body.locator("[data-arrange]").last();
+                await metric.getByLabel("Widget name").fill("Total longitude");
+                await metric.getByLabel("Metric").selectOption(lon);
+                await metric.getByLabel("Full width").check();
+                await metric.getByLabel("Widget height").press("Home");
+                await metric.getByText("Move up").click();
+                await body.locator("[data-arrange]").first().getByLabel("Row field").selectOption((await read()).fields.find(f => f.type === "block").id);
+                await body.getByText("Save dashboard layout").click();
+                await expect(body.locator(".av__metric")).toHaveText("24");
+                const stored = (await db("render", {id, viewID})).projection;
+                expect(stored.widgets[1]).toMatchObject({style: "metric", measure: lon, name: "Total longitude", height: 140, wide: true});
+                const invalid = {revision: (await read()).revision, schema: {action: "projection", viewID,
+                    projection: {kind: "dashboard", widgets: [stored.widgets[1], stored.widgets[1]]}}};
+                await expect(db("preview_cells", {id, batch: invalid})).rejects.toThrow(/duplicate ID/);
+                await body.locator(".av__matrix tbody tr").first().locator("button").click();
+                await expect(body.locator(".av__widgets .av__entry")).toHaveCount(1);
+                await body.getByText("Reset dashboard filters").click();
+                await expect(body.locator(".av__widgets .av__entry")).toHaveCount(2);
+            }
+            if (layout === "map") await expect(body.locator(`[data-view-row="${first}"]`)).not.toContainText("Not plotted");
+            if (layout === "hierarchy") await expect(body.locator(`details [data-view-row="${second}"]`)).toBeVisible();
+            if (layout === "gantt") await expect(body).toContainText("Predecessors");
+            if (layout === "timeline") await expect(body.locator(".av__track button")).toHaveCount(1);
+            if (layout === "form") {
+                await body.getByLabel("Records", {exact: true}).selectOption(first);
+                const form = body.locator(`[data-record="record:${id}:${first}"]`);
+                await form.getByLabel("Longitude").fill("24");
+                await form.getByText("Preview changes").click();
+                await form.getByText("Apply (1)").click();
+                await expect.poll(async () => (await db("record", {id, itemID: first})).record.cells[lon].value).toBe(24);
+            }
+            if (layout === "pivot") await expect(body.locator("table tr").last()).toContainText("2");
+            if (layout === "feed" || layout === "list") await expect(body).toContainText("Origin");
+        }
+        const apply = async schema => {
+            const batch = {revision: (await read()).revision, schema};
+            const {plan} = (await db("preview_cells", {id, batch})).batch;
+            await api("/api/knowledge/call", {action: "apply_cells", notebook, object: `database:${id}`, batch: {...batch, plan}});
+        };
+        await apply({action: "projection", viewID: chart, projection: {kind: "chart", chart: "bar", measure: lat}});
+        await apply({action: "view_query", viewID: chart, filters: [{column: lat, operator: "=", value: {type: "number", number: {content: 0, isNotEmpty: true}}}]});
+        const saved = await db("render", {id, viewID: chart});
+        expect(saved.projection.measure).toBe(lat);
+        expect(saved.rows.map(r => r.id)).toEqual([first]);
+        expect((await db("render", {id, viewID: original})).rows).toHaveLength(2);
+        await block.locator(`.av__views .item[data-id="${board}"]`).click();
+        await expect(block.locator(".av__kanban").first()).toBeVisible();
+        await block.locator(`.av__views .item[data-id="${chart}"]`).click();
+        await expect(block.locator("[data-role=measure]")).toHaveValue(lat);
+        await block.locator(".av__matrix tr").last().locator("button").click();
+        await expect(block.locator(`[data-view-row="${first}"]`)).toBeVisible();
+        const copy = await db("view_add", {id, copyViewID: chart, name: "Copy"});
+        await db("view_update", {id, viewID: copy.viewID, previousID: "", name: "First chart"});
+        expect((await read()).views[0]).toMatchObject({id: copy.viewID, name: "First chart", layout: "chart", projection: saved.projection});
+        await apply({action: "view_query", viewID: copy.viewID, filters: []});
+        expect((await db("render", {id, viewID: copy.viewID})).rows).toHaveLength(2);
+        expect((await db("render", {id, viewID: chart})).rows).toHaveLength(1);
+        await db("view_layout", {id, blockID, layout: "list"});
+        await expect(block.locator(".av__projection[data-layout=list]")).toBeVisible();
+        await db("view_group", {id, blockID, keyID: lat});
+        await expect(block.locator(`.av__projection details [data-view-row="${first}"]`)).toBeVisible();
+        expect((await db("render", {id, viewID: chart})).rows.map(r => r.id)).toEqual([first]);
+        await block.locator(`.av__views .item[data-id="${original}"]`).click();
+        await expect(block.locator(`.av__row[data-id="${first}"]`)).toBeVisible();
+        await block.locator('.av__views .item[data-av-type="form"]').click();
+        await expect(block.locator(".record-page h2")).toBeVisible();
+        await block.locator('[data-type="av-add-more"]').click();
+        await block.getByPlaceholder("Record title").fill("Third stop");
+        await block.getByPlaceholder("Record title").press("Enter");
+        await expect(block.locator(".record-page h2")).toHaveText("Third stop");
+        await page.reload({waitUntil: "domcontentloaded"});
+        await page.waitForFunction(() => Boolean(window.scribli?.layout?.centerLayout?.children?.length && window.openFileByURL));
+        await openDoc(scribli, host, "View register");
+        await expect(block.locator('.av__projection[data-layout="form"]')).toBeVisible();
+        await block.locator(`.av__views .item[data-id="${copy.viewID}"]`).click();
+        await expect(block.locator("[data-role=measure]")).toHaveValue(lat);
+        await expect(block.locator(".av__matrix tr").last()).toContainText("0");
+        // Start a separate engine from the persisted database alone, without editor or in-memory state.
+        const file = path.join("storage", "av", `${id}.json`);
+        const persisted = fs.readFileSync(path.join(scribli.workspace, "data", file));
+        const clean = await launchScribli(testInfo, {workspaceArg: false});
+        try {
+            const dest = path.join(clean.workspace, "data", file);
+            fs.mkdirSync(path.dirname(dest), {recursive: true});
+            fs.writeFileSync(dest, persisted, {flag: "wx"});
+            const fresh = await branchClient(clean.page, {}, "database");
+            const result = await fresh("render", {id, viewID: copy.viewID});
+            expect(result).toMatchObject({layout: "chart", projection: {kind: "chart", measure: lat}});
+            expect(result.rows).toHaveLength(3);
+            expect((await fresh("view_list", {id})).items[0].id).toBe(copy.viewID);
+            expect(fs.readFileSync(dest).equals(persisted)).toBe(true);
+        } finally {
+            await clean.close({preserveArtifacts: true});
+        }
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -4887,6 +5068,10 @@ test("Local OpenAI connector scopes search and fetch to desktop consent and revo
             const codex = await codexConnector(scribli.artifactDir, port, full);
             try {
                 expect(codex.names).toEqual(expectedTools.map(tool => tool.name).sort());
+                const db = await codex.call("database", {action: "create", notebook, name: "Connector views"});
+                const tab = await codex.call("database", {action: "view_add", id: db.id, layout: "timeline"});
+                const rendered = await standard("tools/call", {name: "database", arguments: {action: "render", id: db.id, viewID: tab.viewID}});
+                expect(rendered.structuredContent).toMatchObject({layout: "timeline", projection: {kind: "timeline"}});
                 const draft = await codex.call("document", {action: "create", notebook, path: "/Codex draft", markdown: "Original"});
                 await expect.poll(() => checkBlockExists(scribli, draft.id)).toBeTruthy();
                 await codex.call("document", {action: "update", id: draft.id, markdown: "Codex revision"});
@@ -5259,6 +5444,10 @@ test("Document branches keep private Canvas originals and copies inside the note
         expect((await api("/api/canvas/call", {action: "list", ...lookup})).structuredContent.total).toBe(0);
         expect(fs.readFileSync(path.join(workspace, "data", notebook, "storage", "canvas", `${fork}.canvas`)).includes(databaseID)).toBe(false);
         const privateItem = (await db("item_add", {id: databaseID, content: "Hidden balance", detached: true})).itemID;
+        const privateView = await db("view_add", {id: databaseID, layout: "dashboard", name: "Confidential summary"});
+        const privateRender = () => db("render", {id: databaseID, viewID: privateView.viewID});
+        expect((await privateRender()).layout).toBe("dashboard");
+        expect(fs.readFileSync(dbFile).includes("Confidential summary")).toBe(false);
         const privateRef = `record:${databaseID}:${privateItem}`;
         await surface.locator("[data-type=canvas-add-record]").click();
         await picker.locator("[data-type=reference-search]").fill("Hidden balance");
@@ -5278,11 +5467,13 @@ test("Document branches keep private Canvas originals and copies inside the note
         const deniedID = await newNodeID(scribli);
         await expect(db("create", {id: deniedID, name: "Closed ledger"})).rejects.toThrow();
         await expect(db("search", {keyword: "Private ledger"})).rejects.toThrow();
+        await expect(privateRender()).rejects.toThrow();
         for (const scope of ["", notebook]) {
             expect(fs.existsSync(path.join(workspace, "data", scope, "storage", "av", `${deniedID}.json`))).toBe(false);
         }
         await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
         await expect.poll(async () => (await db("search", {keyword: "Private ledger"})).count).toBe(1);
+        expect((await privateRender()).rows.map(r => r.id)).toContain(privateItem);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }

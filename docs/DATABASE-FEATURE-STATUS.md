@@ -37,7 +37,7 @@ The notebook explorer resolves embedded native database IDs, not copies. Each da
 | Workflow | Desktop | HTTP | MCP |
 | --- | --- | --- | --- |
 | Inventory and source memberships | Database explorer | Knowledge `describe_database`, `memberships` | Database `describe`, `memberships` |
-| Current records | Embedded views | AV `renderAttributeView` | Database `render` across four native layouts |
+| Current records | Embedded views | AV `renderAttributeView` | Database `render` across [15 native layouts](API-MCP-SURFACE.md#native-database-tabs) |
 | Stored history | History and snapshot views | AV history and snapshot renderers | Database `history`, `snapshot` |
 | Schema and cells | Editor transactions | AV key, cell and batch routes | Database key and item actions; no general bulk preview contract yet |
 | Filters, ordering and templates | Native view editor | AV filter/sort and create-item routes, transactions | Partial; not all editor operations have dedicated actions |

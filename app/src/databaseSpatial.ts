@@ -20,7 +20,7 @@ export interface Spatial {
 
 type XY = [number, number];
 
-const chart = (host: HTMLElement, view: Spatial, map: boolean, select: (p: Point) => void) => {
+export const spatialChart = (host: HTMLElement, view: Spatial, map: boolean, select: (p: Point) => void) => {
     const frame = document.createElement("div");
     frame.className = "database-spatial__frame";
     host.append(frame);
@@ -222,7 +222,7 @@ export const databaseSpatial = (root: HTMLElement, db: {id: string; name: string
                     button(row, other ? edge.toTitle : edge.fromTitle, () => open(other ? edge.to : edge.from));
                 }
             };
-            const plot = map || view.nodes.length <= 250 && view.links.length <= 1000 ? chart(output, view, map, select) : null;
+            const plot = map || view.nodes.length <= 250 && view.links.length <= 1000 ? spatialChart(output, view, map, select) : null;
             if (plot) {
                 button(tools, lang.zoomIn, () => plot.zoom(1.5));
                 button(tools, lang.zoomOut, () => plot.zoom(1 / 1.5));

@@ -1,4 +1,6 @@
 import {checkpointLabel, type Checkpoint} from "./databaseReport";
+import {fetchSyncPost} from "./util/fetch";
+import {isBrowser} from "./util/functions";
 interface Dates {
     start: string;
     end: string;
@@ -53,8 +55,46 @@ export interface ProjectTime {
 const day = (s: string) => Date.parse(`${s}T00:00:00Z`) / 86400000;
 const range = (d: Dates) => d.start === d.end ? d.start : `${d.start} - ${d.end}`;
 
+export const inlineProject = (host: HTMLElement, notebook: string, id: string, config: IAVProjection, open: (item: string) => void) => {
+    const lang = window.scribli.languages;
+    const panel = document.createElement("details");
+    panel.className = "av__project";
+    const title = document.createElement("summary");
+    title.textContent = lang.projectPlanning;
+    const main = document.createElement("div");
+    panel.append(title, main);
+    host.append(panel);
+    const request = async (action: string, args: object) => {
+        const response = await fetchSyncPost(isBrowser() ? "/api/knowledge/call" : "/api/knowledge/desktop",
+            {notebook, action, object: action.startsWith("time_") ? notebook : `database:${id}`, ...args});
+        if (response.code) throw new Error(response.msg);
+        return response.data;
+    };
+    let loaded = false;
+    panel.ontoggle = async () => {
+        if (!panel.open || loaded) return;
+        loaded = true;
+        try {
+            const db: ProjectSource = (await request("describe_database", {})).database;
+            if (!main.isConnected) return;
+            main.replaceChildren();
+            const hint = document.createElement("p");
+            hint.textContent = lang.projectWholeDatabase;
+            main.append(hint);
+            const project = {...db.project};
+            if (config.date && db.fields.some(f => f.id === config.date && f.type === "date")) project.schedule = config.date;
+            if (!project.schedule) project.schedule = db.fields.find(f => f.type === "date")?.id;
+            if (config.relation) project.predecessors = config.relation;
+            databaseProject(main, {...db, project}, request, () => main.isConnected, open);
+        } catch (error) {
+            loaded = false;
+            main.textContent = error.message;
+        }
+    };
+};
+
 export const databaseProject = (main: HTMLElement, db: ProjectSource,
-                                request: (action: string, args: object) => Promise<{project: Project; batch: {plan: string}; revision: string; timeLog: ProjectTime}>,
+                                request: (action: string, args: object) => Promise<{project: Project; batch: {plan: string}; revision: string; timeLog: ProjectTime; checkpoint?: Checkpoint}>,
                                 active: () => boolean, open: (item: string) => void) => {
     const lang = window.scribli.languages;
     const add = <T extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: T, text = "") => {
@@ -259,7 +299,9 @@ export const databaseProject = (main: HTMLElement, db: ProjectSource,
     tracker.ontoggle = () => {
         if (tracker.open && current) showTime(current).catch(error => { clockStatus.textContent = error.message; });
     };
-    controls.onchange = load;
+    controls.onchange = event => {
+        if (event.target instanceof HTMLSelectElement) void load();
+    };
     button(controls, lang.refresh, load);
     const save = button(controls, lang.projectSave, async () => {
         if (!current) return;
@@ -276,6 +318,26 @@ export const databaseProject = (main: HTMLElement, db: ProjectSource,
         }
     });
     save.hidden = window.scribli.config.readonly;
+    if (!window.scribli.config.readonly) {
+        const name = add(add(controls, "label", lang.reportCheckpointName), "input");
+        name.className = "b3-text-field fn__block";
+        const retain = button(controls, lang.projectKeepBaseline, async () => {
+            if (!current || !name.value.trim()) return;
+            const token = version;
+            retain.disabled = true;
+            try {
+                const {checkpoint} = await request("save_database_checkpoint", {checkpointName: name.value.trim(), databaseRevision: current.revision});
+                if (!active() || version !== token) return;
+                baseline.add(new Option(checkpointLabel(checkpoint), checkpoint.id, true, true));
+                name.value = "";
+                await load();
+            } catch (error) {
+                if (active() && version === token) status.textContent = error.message;
+            } finally {
+                retain.disabled = false;
+            }
+        });
+    }
     editor.oninput = () => {
         version++;
         review.replaceChildren();

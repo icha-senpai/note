@@ -161,8 +161,8 @@ export const renderKanban = async (options: {
         return;
     }
     prepareAVLocate(options.blockElement, data, resetData);
-    if (data.viewType === "table") {
-        options.blockElement.setAttribute("data-av-type", "table");
+    if ("columns" in data.view) {
+        options.blockElement.setAttribute("data-av-type", data.viewType);
         avRender(options.blockElement, options.protyle, options.cb, options.renderAll, data);
         return;
     }

@@ -9,11 +9,66 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/icha-senpai/note/inkwell/av"
 )
 
 var databaseNumberFormats = []av.NumberFormat{"", "commas", "percent", "USD", "CNY", "EUR", "GBP", "JPY", "RUB", "INR", "KRW", "TRY", "CAD", "CHF", "THB", "AUD", "HKD", "TWD", "MOP", "SGD", "NZD", "ILS", "SKK"}
+
+func validateProjection(db *av.AttributeView, view *av.View, p *av.Projection) error {
+	if p == nil || !av.IsProjection(p.Kind) || view.Layout() != p.Kind {
+		return av.ErrWrongLayoutType
+	}
+	if !slices.Contains([]string{"", "bar", "line", "pie"}, p.Chart) ||
+		!slices.Contains([]string{"", "list", "timeline", "pivot"}, p.Widget) {
+		return errors.New("unknown chart or dashboard widget")
+	}
+	columns, _ := viewColumns(view)
+	if len(p.Widgets) > 12 || p.Widgets != nil && (p.Kind != "dashboard" || len(p.Widgets) == 0) {
+		return errors.New("dashboard requires 1 to 12 widgets")
+	}
+	seen := map[string]bool{}
+	for _, w := range p.Widgets {
+		if strings.TrimSpace(w.ID) == "" || len(w.ID) > 80 || seen[w.ID] || len(w.Name) > 320 ||
+			w.Height != 0 && (w.Height < 140 || w.Height > 800) ||
+			!slices.Contains([]string{"list", "timeline", "pivot", "bar", "line", "pie", "metric"}, w.Style) {
+			return errors.New("invalid dashboard widget or duplicate ID")
+		}
+		seen[w.ID] = true
+		if err := validateProjectionFields(db, columns, map[string]string{"category": w.Category, "measure": w.Measure, "series": w.Series, "date": w.Date}); err != nil {
+			return err
+		}
+	}
+	return validateProjectionFields(db, columns, map[string]string{"date": p.Date, "relation": p.Relation, "latitude": p.Latitude, "longitude": p.Longitude, "category": p.Category, "series": p.Series, "measure": p.Measure})
+}
+
+func validateProjectionFields(db *av.AttributeView, columns []string, bindings map[string]string) error {
+	for role, id := range bindings {
+		if id == "" {
+			continue
+		}
+		field, err := db.GetKey(id)
+		if err != nil || field == nil || !slices.Contains(columns, id) {
+			return errors.New("unknown view field: " + role)
+		}
+		switch role {
+		case "date":
+			if !av.CalendarDateType(field.Type) {
+				return errors.New("expected date field")
+			}
+		case "relation":
+			if field.Type != av.KeyTypeRelation {
+				return errors.New("expected relation field")
+			}
+		case "latitude", "longitude", "measure":
+			if field.Type != av.KeyTypeNumber {
+				return errors.New("expected number field: " + role)
+			}
+		}
+	}
+	return nil
+}
 
 func preparePresentation(raw []byte, db *av.AttributeView, edit DatabaseFieldEdit) ([]byte, []DatabaseDelta, string, error) {
 	fail := func(msg string) ([]byte, []DatabaseDelta, string, error) { return nil, nil, "", errors.New(msg) }
@@ -72,6 +127,26 @@ func preparePresentation(raw []byte, db *av.AttributeView, edit DatabaseFieldEdi
 			view, _ := views[i].(map[string]any)
 			if view == nil {
 				return fail("missing view definition")
+			}
+			if edit.Action == "projection" {
+				if err := validateProjection(db, v, edit.Projection); err != nil {
+					return nil, nil, "", err
+				}
+				if reflect.DeepEqual(v.Projection, edit.Projection) || edit.Colors != nil {
+					return fail("supply changed projection settings only")
+				}
+				delta = DatabaseDelta{KeyID: v.ID, Before: v.Projection, After: edit.Projection}
+				config, _ := view["projection"].(map[string]any)
+				for _, key := range []string{"date", "relation", "latitude", "longitude", "category", "series", "measure", "chart", "widget", "widgets"} {
+					delete(config, key)
+				}
+				data, err := json.Marshal(edit.Projection)
+				if err != nil || json.Unmarshal(data, &config) != nil {
+					return fail("invalid view settings")
+				}
+				view["projection"] = config
+				root["spec"] = av.CurrentSpec
+				continue
 			}
 			if edit.Action == "calendar" {
 				if v.LayoutType != av.LayoutTypeCalendar || edit.DateKey == nil || edit.Colors != nil {

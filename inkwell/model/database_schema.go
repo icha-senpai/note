@@ -17,6 +17,7 @@ import (
 )
 
 type DatabaseFieldEdit struct {
+	Projection   *av.Projection              `json:"projection,omitempty"`
 	DateKey      *string                     `json:"dateKey,omitempty"`
 	Columns      *[]string                   `json:"columns,omitempty"`
 	Hidden       *[]string                   `json:"hidden,omitempty"`
@@ -119,7 +120,10 @@ func prepareDatabaseSchema(raw []byte, db *av.AttributeView, edit DatabaseFieldE
 	if edit.Action != "calendar" && edit.DateKey != nil {
 		return fail("review calendar field separately")
 	}
-	if edit.Action == "calendar" || edit.Action == "colors" || edit.Action == "format" || edit.Action == "view_query" || edit.Action == "view_columns" {
+	if (edit.Action == "projection") != (edit.Projection != nil) {
+		return fail("review projection settings separately")
+	}
+	if edit.Action == "projection" || edit.Action == "calendar" || edit.Action == "colors" || edit.Action == "format" || edit.Action == "view_query" || edit.Action == "view_columns" {
 		return preparePresentation(raw, db, edit)
 	}
 	if edit.ViewID != "" || edit.Colors != nil || edit.NumberFormat != nil {
@@ -269,7 +273,7 @@ func prepareDatabaseSchema(raw []byte, db *av.AttributeView, edit DatabaseFieldE
 	key := av.NewKey(edit.NewID, edit.Name, "", edit.Type)
 	if edit.Formula != "" {
 		key.Formula = edit.Formula
-		root["spec"] = av.CurrentSpec
+		root["spec"] = max(db.Spec, av.FormulaSpec)
 	}
 	if edit.Type == av.KeyTypeRollup {
 		ref := edit.Lookup

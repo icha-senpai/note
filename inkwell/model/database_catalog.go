@@ -241,6 +241,7 @@ type DatabaseViewDescription struct {
 	ID                string                     `json:"id"`
 	Name              string                     `json:"name"`
 	Layout            av.LayoutType              `json:"layout"`
+	Projection        *av.Projection             `json:"projection,omitempty"`
 	PageSize          int                        `json:"pageSize"`
 	GroupKey          string                     `json:"groupKey,omitempty"`
 	DateKey           string                     `json:"dateKey,omitempty"`
@@ -255,7 +256,7 @@ type DatabaseItemLabel struct {
 func describeDatabase(box string, o KnowledgeObject, includeItems bool) (*DatabaseDescription, error) {
 	d := &DatabaseDescription{Version: 1, SupportedSpec: av.CurrentSpec, History: "sparse",
 		FieldTypes: []av.KeyType{av.KeyTypeBlock, av.KeyTypeText, av.KeyTypeNumber, av.KeyTypeDate, av.KeyTypeSelect, av.KeyTypeMSelect, av.KeyTypeURL, av.KeyTypeEmail, av.KeyTypePhone, av.KeyTypeMAsset, av.KeyTypeTemplate, av.KeyTypeCreated, av.KeyTypeUpdated, av.KeyTypeCheckbox, av.KeyTypeRelation, av.KeyTypeRollup, av.KeyTypeLineNumber},
-		Layouts:    []av.LayoutType{av.LayoutTypeTable, av.LayoutTypeGallery, av.LayoutTypeKanban, av.LayoutTypeCalendar}}
+		Layouts:    av.Layouts()}
 	if o.ID == box {
 		return d, nil
 	}
@@ -324,7 +325,7 @@ func describeDatabase(box string, o KnowledgeObject, includeItems bool) (*Databa
 		if view == nil {
 			continue
 		}
-		v := DatabaseViewDescription{ID: view.ID, Name: view.Name, Layout: view.LayoutType, PageSize: view.PageSize}
+		v := DatabaseViewDescription{ID: view.ID, Name: view.Name, Layout: view.Layout(), Projection: view.Projection, PageSize: view.PageSize}
 		v.Columns, v.Hidden = viewColumns(view)
 		v.ConditionalColors = view.ConditionalColors
 		v.Filters, v.Sorts = view.Filters, view.Sorts

@@ -91,6 +91,13 @@ func TestCalendarCloneRemapsPresentationFields(t *testing.T) {
 	if database.Views[0].ConditionalColors[0].Filter.Column != date.ID {
 		t.Fatal("clone changed source rule")
 	}
+	view.LayoutType = LayoutTypeTable
+	view.Projection = &Projection{Kind: "timeline", Date: date.ID}
+	UpgradeSpec(database)
+	clone = database.Clone()
+	if database.Spec != 9 || clone.Views[0].Projection.Date == "" || clone.Views[0].Projection.Date != clone.Views[0].Calendar.DateKeyID || view.Projection.Date != date.ID {
+		t.Fatal("timeline compatibility barrier or field remap missing")
+	}
 }
 
 func TestConditionalColorValidation(t *testing.T) {

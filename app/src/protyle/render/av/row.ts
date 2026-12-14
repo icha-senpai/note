@@ -776,6 +776,7 @@ export const insertRows = (options: {
     protyle: IProtyle,
     count: number,
     previousID: string,
+    title?: string,
     groupID?: string
 }) => {
     const avID = options.blockElement.getAttribute("data-av-id");
@@ -788,7 +789,7 @@ export const insertRows = (options: {
             itemID: Lute.NewNodeID(),
             id: newNodeID,
             isDetached: true,
-            content: "",
+            content: options.title || "",
         });
     });
     const newUpdated = dayjs().format("YYYYMMDDHHmmss");
@@ -820,7 +821,7 @@ export const insertRows = (options: {
             previousId: options.previousID,
             groupID: options.groupID
         });
-    } else if (options.blockElement.getAttribute("data-av-type") !== "calendar") {
+    } else if (options.blockElement.getAttribute("data-av-type") === "table") {
         insertAttrViewBlockAnimation({
             protyle: options.protyle,
             blockElement: options.blockElement,

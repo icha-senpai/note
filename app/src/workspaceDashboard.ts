@@ -36,7 +36,8 @@ const button = (parent: HTMLElement, text: string, run: () => void) => {
     return el;
 };
 
-export const arrangeWidgets = (parent: Element, widgets: Widget[], redraw: () => void) => {
+export const arrangeWidgets = <T extends Pick<Widget, "id" | "name" | "wide" | "height"> & {object?: string}>(
+    parent: Element, widgets: T[], redraw: () => void, configure?: (row: HTMLElement, widget: T) => void) => {
     const lang = window.scribli.languages;
     for (const [index, widget] of widgets.entries()) {
         const row = document.createElement("div");
@@ -48,6 +49,7 @@ export const arrangeWidgets = (parent: Element, widgets: Widget[], redraw: () =>
         title.setAttribute("aria-label", lang.widgetName);
         title.value = widget.name;
         title.oninput = () => { widget.name = title.value; };
+        configure?.(row, widget);
         const wide = add(add(row, "label", lang.widgetWide), "input");
         wide.type = "checkbox";
         wide.checked = !!widget.wide;

@@ -356,6 +356,13 @@ export const getSwitcherHTML = (views: IAVView[], viewId: string) => {
 </div>`;
 };
 
+const projectionIcons: Record<TAVProjection, string> = {
+    list: "iconList", timeline: "iconClock", gantt: "iconOrderedList", chart: "iconLine",
+    pivot: "iconDatabase", map: "iconLanguage", graph: "iconGraph", hierarchy: "iconGroups",
+    form: "iconEdit", dashboard: "iconLayout", feed: "iconHistory"
+};
+export const projections = Object.keys(projectionIcons) as TAVProjection[];
+
 export const addView = (protyle: IProtyle, blockElement: Element) => {
     const id = Lute.NewNodeID();
     const avID = blockElement.getAttribute("data-av-id");
@@ -422,6 +429,13 @@ export const addView = (protyle: IProtyle, blockElement: Element) => {
         transaction(protyle, [{action: "addAttrViewView", avID, layout: "calendar", id, blockID: blockElement.getAttribute("data-node-id")}],
             [{action: "removeAttrViewView", avID, id, blockID: blockElement.getAttribute("data-node-id")}]);
     }});
+    projections.forEach(layout => addMenu.addItem({
+        icon: getViewIcon(layout), label: getViewName(layout), click() {
+            const blockID = blockElement.getAttribute("data-node-id");
+            transaction(protyle, [{action: "addAttrViewView", avID, layout, id, blockID}],
+                [{action: "removeAttrViewView", avID, id, blockID}]);
+        }
+    }));
     viewElement.classList.add("av__views--show");
     const addRect = viewElement.querySelector('.block__icon[data-type="av-add"]')?.getBoundingClientRect();
     addMenu.open({
@@ -431,6 +445,7 @@ export const addView = (protyle: IProtyle, blockElement: Element) => {
 };
 
 export const getViewIcon = (type: string) => {
+    if (projections.includes(type as TAVProjection)) return projectionIcons[type as TAVProjection];
     switch (type) {
         case "calendar":
             return "iconCalendar";
@@ -444,6 +459,7 @@ export const getViewIcon = (type: string) => {
 };
 
 export const getViewName = (type: string) => {
+    if (projections.includes(type as TAVProjection)) return window.scribli.languages["_attrView"][type];
     switch (type) {
         case "calendar":
             return window.scribli.languages.calendar;
@@ -457,7 +473,7 @@ export const getViewName = (type: string) => {
 };
 
 export const getFieldsByData = (data: IAV) => {
-    return ["table", "calendar"].includes(data.viewType) ? (data.view as IAVTable).columns : (data.view as IAVGallery).fields;
+    return "columns" in data.view ? data.view.columns : (data.view as IAVGallery).fields;
 };
 
 export const dragoverTab = (event: DragEvent) => {

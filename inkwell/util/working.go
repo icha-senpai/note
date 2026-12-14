@@ -44,7 +44,7 @@ import (
 var Mode = "prod"
 
 const (
-	Ver       = "5.0.0"
+	Ver       = "5.1.0"
 	IsInsider = false
 )
 

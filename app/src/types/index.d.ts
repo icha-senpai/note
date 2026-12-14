@@ -43,6 +43,7 @@ type TOperation =
     | "setAttrViewFilters"
     | "setAttrViewSorts"
     | "setAttrViewCalendar"
+    | "setAttrViewProjection"
     | "setAttrViewConditionalColors"
     | "setAttrViewColCalc"
     | "updateAttrViewColNumberFormat"
@@ -100,7 +101,32 @@ type TEventBus = "ws-main" | "sync-start" | "sync-end" | "sync-fail" |
     "lock-screen" |
     "code-language-update" | "code-language-change" |
     "inkwell-plugin-state-change" | "kernel-plugin-state-change"
-type TAVView = "table" | "gallery" | "kanban" | "calendar"
+type TAVProjection = "list" | "timeline" | "gantt" | "chart" | "pivot" | "map" | "graph" | "hierarchy" | "form" | "dashboard" | "feed";
+type TAVView = "table" | "gallery" | "kanban" | "calendar" | TAVProjection;
+interface IAVProjection {
+    widgets?: IAVWidget[];
+    kind: TAVProjection;
+    date?: string;
+    relation?: string;
+    latitude?: string;
+    longitude?: string;
+    category?: string;
+    measure?: string;
+    series?: string;
+    chart?: string;
+    widget?: string;
+}
+interface IAVWidget {
+    id: string;
+    name: string;
+    style: string;
+    height?: number;
+    wide?: boolean;
+    category?: string;
+    measure?: string;
+    series?: string;
+    date?: string;
+}
 type TAVAlign = "" | "left" | "center" | "right"
 type TAVCol =
     "text"
@@ -870,6 +896,7 @@ interface IAVView {
 }
 
 interface IAVTable extends IAVView {
+    projection?: IAVProjection;
     columns: IAVColumn[],
     rows: IAVRow[],
     rowCount: number,
@@ -998,6 +1025,7 @@ interface IAVCell {
 }
 
 interface IAVCellValue {
+    createdAt?: number;
     computed?: boolean;
     formulaError?: string;
     formulaEmpty?: boolean;
@@ -1019,6 +1047,8 @@ interface IAVCellValue {
     mAsset?: IAVCellAssetValue[]
     block?: {
         content: string,
+        created?: number,
+        updated?: number,
         id?: string,
         icon?: string
     }

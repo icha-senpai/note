@@ -59,6 +59,14 @@ func databaseColorFilterSchema() ToolSchema {
 	}}
 }
 
+func databaseLayouts() []string {
+	var names []string
+	for _, layout := range av.Layouts() {
+		names = append(names, string(layout))
+	}
+	return names
+}
+
 var DatabaseTool = &Tool{
 	Name:        "database",
 	Description: "Attribute view (database) operations. Actions: create(name, id?, blockID?), search(keyword), get(id), render(id, viewID?, query?, page=1, pageSize=50), keys(id), key_add(id, name, type, icon?, prev?), key_remove(id, keyID, removeRelationDest?), item_add(id, blockID?, content?, viewID?, groupID?, previousID?, detached?, ignoreDefaultFill?), item_remove(id, itemIDs comma-separated), item_update(id, keyID, itemID, value as JSON string), view_list(id), view_add(id, name?, layout?), view_remove(id, viewID), view_update(id, viewID, name?, desc?, icon?, pageSize?, hideName?), view_layout(id, blockID, layout) changes a bound view's layout, view_group(id, blockID, keyID?, order?, hideEmpty?) sets grouping/group-by on a bound view (empty keyID clears), unused(), clean(id?).",
@@ -115,7 +123,17 @@ var DatabaseTool = &Tool{
 				"actionID": {Type: "string", Description: "Execute saved action instead of explicit changes. Use preview_cells then apply_cells with plan."}, "itemID": {Type: "string", Description: "Required only for button actions"},
 				"revision": {Type: "string", Description: "Native database revision from describe"},
 				"schema": {Type: "object", Description: "Review a single field change instead of cell edits. Apply and undo require manage. Convert copies to a new field, retaining the original. Validate takes keyID and validation instead of name.", Required: []string{"action"}, Properties: map[string]Property{
-					"action":  {Type: "string", Enum: []string{"create", "rename", "convert", "validate", "formula", "colors", "format", "view_query", "view_columns", "calendar"}},
+					"action": {Type: "string", Enum: []string{"create", "rename", "convert", "validate", "formula", "colors", "format", "view_query", "view_columns", "calendar", "projection"}},
+					"projection": {Type: "object", Description: "Replace settings on viewID with matching kind. Use field IDs. Omit measure for count, supply a numeric field for sum.", Properties: map[string]Property{
+						"kind": {Type: "string", Enum: databaseLayouts()[4:]}, "category": {Type: "string"}, "measure": {Type: "string"}, "series": {Type: "string"},
+						"relation": {Type: "string"}, "date": {Type: "string"}, "latitude": {Type: "string"}, "longitude": {Type: "string"},
+						"chart": {Type: "string", Enum: []string{"bar", "line", "pie"}}, "widget": {Type: "string", Enum: []string{"list", "timeline", "pivot"}},
+						"widgets": {Type: "array", Description: "Dashboard: 1-12 ordered widgets with unique IDs. Height in pixels, 140-800. Use field IDs.", Items: &Property{Type: "object", Properties: map[string]Property{
+							"id": {Type: "string"}, "name": {Type: "string"}, "wide": {Type: "boolean"}, "height": {Type: "integer"},
+							"style":   {Type: "string", Enum: []string{"bar", "line", "pie", "pivot", "metric", "list", "timeline"}},
+							"measure": {Type: "string"}, "category": {Type: "string"}, "series": {Type: "string"}, "date": {Type: "string"},
+						}}},
+					}},
 					"viewID":  {Type: "string", Description: "Native view ID for colors, view_query, view_columns or calendar from describe.database.views"},
 					"dateKey": {Type: "string", Description: "calendar: date, created or updated field ID in this view. Empty string returns to the first eligible column. Read effectiveDateKey to verify."},
 					"columns": {Type: "array", Items: &Property{Type: "string"}, Description: "view_columns: list every saved view column ID exactly once in display order, including hidden fields. Omit to preserve order."},
@@ -151,8 +169,9 @@ var DatabaseTool = &Tool{
 			"notebook":           {Type: "string", Description: "Required for describe and memberships. For create, selects the open notebook's storage and requires manage access. For search, restricts results to placed databases in that notebook."},
 			"created":            {Type: "string", Description: "History version time in Unix seconds for history. Uncaptured data is unavailable, not live."},
 			"snapshot":           {Type: "string", Description: "Repository index ID for snapshot; returns the saved default view."},
-			"layout":             {Type: "string", Description: "View layout: table/kanban/gallery/calendar (for view_add, view_layout)", Enum: []string{"table", "kanban", "gallery", "calendar"}},
+			"layout":             {Type: "string", Description: "Native view layout for view_add or view_layout", Enum: databaseLayouts()},
 			"viewID":             {Type: "string", Description: "View ID (for render, item_add, view_remove, view_update)"},
+			"copyViewID":         {Type: "string", Description: "view_add: duplicate this view with its settings and the same records, instead of supplying layout"},
 			"desc":               {Type: "string", Description: "View description (for view_update)"},
 			"order":              {Type: "string", Description: "Group order for view_group: asc/desc (default asc)", Enum: []string{"asc", "desc"}},
 			"hideEmpty":          {Type: "boolean", Description: "Hide empty groups (for view_group) or hide the database name (for view_update)"},
@@ -171,7 +190,7 @@ var DatabaseTool = &Tool{
 			"blockID":            {Type: "string", Description: "Block ID — for create = block to bind; item_add = row block to bind; view_layout/view_group = bound block owning the target view"},
 			"content":            {Type: "string", Description: "Block column text content (for item_add, optional)"},
 			"groupID":            {Type: "string", Description: "Group ID for positioning (for item_add, optional)"},
-			"previousID":         {Type: "string", Description: "Previous item ID for positioning (for item_add, optional)"},
+			"previousID":         {Type: "string", Description: "Previous item for item_add, or previous view for view_update. Empty moves the view to the beginning."},
 			"detached":           {Type: "boolean", Description: "Create detached row (for item_add, optional)"},
 			"ignoreDefaultFill":  {Type: "boolean", Description: "Skip filling default values (for item_add, optional)"},
 			"itemID":             {Type: "string", Description: "Item ID (for item_update)"},
@@ -599,7 +618,7 @@ func databaseViewList(args map[string]any) (CallToolResult, error) {
 		item := map[string]any{
 			"id":        v.ID,
 			"name":      v.Name,
-			"layout":    string(v.LayoutType),
+			"layout":    string(v.Layout()),
 			"pageSize":  v.PageSize,
 			"itemCount": len(v.ItemIDs),
 		}
@@ -620,7 +639,7 @@ func databaseViewList(args map[string]any) (CallToolResult, error) {
 				"hideEmpty": v.Group.HideEmpty,
 			}
 		}
-		sb.WriteString(fmt.Sprintf("- %s [%s] (viewID: %s, items: %d)\n", v.Name, v.LayoutType, v.ID, len(v.ItemIDs)))
+		sb.WriteString(fmt.Sprintf("- %s [%s] (viewID: %s, items: %d)\n", v.Name, v.Layout(), v.ID, len(v.ItemIDs)))
 		items = append(items, item)
 	}
 	return structuredTextResult(sb.String(), map[string]any{
@@ -640,7 +659,17 @@ func databaseViewAdd(args map[string]any) (CallToolResult, error) {
 	}
 
 	layout, _ := args["layout"].(string)
-	view, err := model.AppendDatabaseView(attrView, ast.NewNodeID(), av.LayoutType(layout))
+	var view *av.View
+	var err error
+	if source, ok := args["copyViewID"]; ok {
+		id, _ := source.(string)
+		if id == "" || layout != "" {
+			return errorResult("supply copyViewID without layout"), nil
+		}
+		view, err = model.DuplicateDatabaseView(attrView, id, ast.NewNodeID())
+	} else {
+		view, err = model.AppendDatabaseView(attrView, ast.NewNodeID(), av.LayoutType(layout))
+	}
 	if err != nil {
 		return errorResult(err.Error()), nil
 	}
@@ -656,12 +685,12 @@ func databaseViewAdd(args map[string]any) (CallToolResult, error) {
 	}
 	model.ReloadAttrView(attrView.ID)
 
-	return structuredTextResult(fmt.Sprintf("view added: %s [%s] (viewID: %s)", view.Name, view.LayoutType, view.ID), map[string]any{
+	return structuredTextResult(fmt.Sprintf("view added: %s [%s] (viewID: %s)", view.Name, view.Layout(), view.ID), map[string]any{
 		"action": "view_add",
 		"id":     attrView.ID,
 		"viewID": view.ID,
 		"name":   view.Name,
-		"layout": string(view.LayoutType),
+		"layout": string(view.Layout()),
 	}), nil
 }
 
@@ -720,6 +749,16 @@ func databaseViewUpdate(args map[string]any) (CallToolResult, error) {
 	}
 
 	changed := map[string]any{}
+	if previous, ok := args["previousID"]; ok {
+		prev, valid := previous.(string)
+		if !valid {
+			return errorResult("expected a previous view ID"), nil
+		}
+		if err := model.MoveDatabaseView(attrView, viewID, prev); err != nil {
+			return errorResult(err.Error()), nil
+		}
+		changed["previousID"] = prev
+	}
 	if name, exists := args["name"]; exists {
 		if s, ok := name.(string); ok && strings.TrimSpace(s) != "" {
 			view.Name = strings.TrimSpace(s)
@@ -965,7 +1004,7 @@ func databaseGet(args map[string]any) (CallToolResult, error) {
 	}
 	sb.WriteString(fmt.Sprintf("\nViews (%d):\n", len(attrView.Views)))
 	for _, v := range attrView.Views {
-		sb.WriteString(fmt.Sprintf("- %s (%s, pageSize: %d)\n", v.Name, v.LayoutType, v.PageSize))
+		sb.WriteString(fmt.Sprintf("- %s (%s, pageSize: %d)\n", v.Name, v.Layout(), v.PageSize))
 	}
 	return structuredTextResult(sb.String(), map[string]any{
 		"action": "get",
@@ -1042,13 +1081,16 @@ func databaseRender(args map[string]any) (CallToolResult, error) {
 	}
 	out := map[string]any{
 		"action": action,
-		"spec":   db.Spec, "layout": viewable.GetType(),
+		"spec":   db.Spec, "layout": av.RenderedLayout(viewable),
 		"id":       id,
 		"viewID":   viewID,
 		"query":    maybeRedactSensitiveText(args, query),
 		"page":     page,
 		"pageSize": pageSize,
 		"rows":     rows,
+	}
+	if table, ok := viewable.(*av.Table); ok && table.Projection != nil {
+		out["projection"] = table.Projection
 	}
 	if table, ok := viewable.(*av.Table); ok && table.GetType() == av.LayoutTypeCalendar {
 		var eligible []string
@@ -1256,7 +1298,7 @@ func databaseViewSummaries(attrView *av.AttributeView) []map[string]any {
 		views = append(views, map[string]any{
 			"id":         view.ID,
 			"name":       view.Name,
-			"layoutType": string(view.LayoutType),
+			"layoutType": string(view.Layout()),
 			"pageSize":   view.PageSize,
 		})
 	}

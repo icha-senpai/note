@@ -1,0 +1,110 @@
+.av__projection {
+  --rule: var(--b3-border-color);
+  --ink: var(--b3-theme-on-surface);
+  --accent: var(--b3-theme-primary);
+  padding: 8px 4px 16px;
+  white-space: normal;
+  overflow: auto;
+  max-height: min(76vh, 940px);
+  font-size: 14px;
+  line-height: 1.55;
+  border-top: 1px solid var(--rule);
+
+  .av__dimensions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+    &:empty, &[hidden] { display: none; }
+    label { font-size: 12px; color: var(--ink); }
+    select { display: block; max-width: 180px; margin-top: 4px; }
+  }
+
+  summary { cursor: pointer; padding: 5px 0; }
+  .av__branch, .av__feed {
+    border-left: 1px solid var(--rule);
+    padding-left: 14px;
+    margin: 3px 0 6px 6px;
+  }
+  .av__feed { border-color: var(--accent); margin-bottom: 18px; }
+  .av__entry, .av__schedule {
+    display: flex;
+    align-items: center;
+    gap: 6px 14px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--rule);
+    padding: 5px 0;
+    span { color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+    &:hover { background: var(--b3-list-hover); }
+  }
+  .av__record {
+    background: transparent;
+    border: none;
+    border-left: 3px solid transparent;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+    padding: 4px 8px;
+    overflow-wrap: anywhere;
+    &:hover, &:focus-visible { color: var(--accent); text-decoration: underline; }
+  }
+  .av__entry .av__record { flex: 1 0 32%; }
+  .av__axis { text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .av__schedule {
+    display: grid;
+    grid-template-columns: minmax(100px, 30%) 1fr;
+    small { display: block; color: var(--ink); }
+  }
+  .av__track {
+    min-width: 0;
+    background: repeating-linear-gradient(90deg, var(--rule) 0 1px, transparent 1px 10%);
+    button {
+      display: block;
+      height: 14px;
+      min-width: 4px;
+      padding: 0;
+      background: var(--accent);
+      border: 0;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    small { text-align: center; font-variant-numeric: tabular-nums; }
+  }
+  .av__matrix {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+    td, th { border: 1px solid var(--rule); padding: 3px 8px; text-align: right; }
+    td:first-child { text-align: left; }
+    tr:last-child, th { background: var(--b3-list-hover); font-weight: 600; }
+  }
+  .av__project, .av__arrange:not(:empty) {
+    margin-bottom: 12px;
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+    padding: 8px 12px;
+    summary { color: var(--accent); font-weight: 600; }
+    .database-report__controls { margin-bottom: 12px; }
+    p { color: var(--ink); font-size: 13px; }
+    select { max-width: 100%; }
+  }
+  .av__arrange [data-arrange] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--rule);
+    select { max-width: 150px; }
+  }
+  .av__metric { display: block; margin: 16px auto; font-size: 32px; font-variant-numeric: tabular-nums; }
+  .av__widgets {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+    > div { overflow: auto; padding: 12px; border: 1px solid var(--rule); border-radius: 8px; }
+    strong { display: block; margin-bottom: 8px; }
+  }
+  .database-spatial__frame { overflow: auto; max-height: 450px; }
+}

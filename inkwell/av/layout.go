@@ -47,6 +47,7 @@ type BaseValue struct {
 
 type BaseInstance struct {
 	ProjectionType    LayoutType              `json:"-"`
+	Projection        *Projection             `json:"projection,omitempty"`
 	Calendar          *CalendarConfig         `json:"calendar,omitempty"`
 	ConditionalColors []*ConditionalColorRule `json:"conditionalColors,omitempty"`
 	ItemColors        map[string]string       `json:"itemColors,omitempty"`
@@ -84,7 +85,7 @@ func NewViewBaseInstance(view *View) *BaseInstance {
 		wrapField = view.Kanban.WrapField
 	}
 	return &BaseInstance{
-		ProjectionType: view.LayoutType, Calendar: view.Calendar, ConditionalColors: view.ConditionalColors,
+		ProjectionType: view.LayoutType, Projection: view.Projection, Calendar: view.Calendar, ConditionalColors: view.ConditionalColors,
 		ID:               view.ID,
 		Icon:             view.Icon,
 		Name:             view.Name,

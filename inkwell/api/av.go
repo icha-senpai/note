@@ -851,7 +851,7 @@ func renderSnapshotAttributeView(c *gin.Context) {
 			Name:             v.Name,
 			Desc:             v.Desc,
 			HideAttrViewName: v.HideAttrViewName,
-			Type:             v.LayoutType,
+			Type:             v.Layout(),
 			PageSize:         v.PageSize,
 		})
 	}
@@ -859,7 +859,7 @@ func renderSnapshotAttributeView(c *gin.Context) {
 	ret.Data = map[string]any{
 		"name":              attrView.Name,
 		"id":                attrView.ID,
-		"viewType":          view.GetType(),
+		"viewType":          av.RenderedLayout(view),
 		"viewID":            view.GetID(),
 		"views":             views,
 		"view":              view,
@@ -929,7 +929,7 @@ func renderHistoryAttributeView(c *gin.Context) {
 			Name:             v.Name,
 			Desc:             v.Desc,
 			HideAttrViewName: v.HideAttrViewName,
-			Type:             v.LayoutType,
+			Type:             v.Layout(),
 			PageSize:         v.PageSize,
 		})
 	}
@@ -937,7 +937,7 @@ func renderHistoryAttributeView(c *gin.Context) {
 	ret.Data = map[string]any{
 		"name":              attrView.Name,
 		"id":                attrView.ID,
-		"viewType":          view.GetType(),
+		"viewType":          av.RenderedLayout(view),
 		"viewID":            view.GetID(),
 		"views":             views,
 		"view":              view,
@@ -1046,7 +1046,7 @@ func renderAttrView(blockID, avID, viewID, query string, page, pageSize int, gro
 			Name:             v.Name,
 			Desc:             v.Desc,
 			HideAttrViewName: v.HideAttrViewName,
-			Type:             v.LayoutType,
+			Type:             v.Layout(),
 			PageSize:         v.PageSize,
 		})
 	}
@@ -1054,7 +1054,7 @@ func renderAttrView(blockID, avID, viewID, query string, page, pageSize int, gro
 	retData := map[string]any{
 		"name":              attrView.Name,
 		"id":                attrView.ID,
-		"viewType":          view.GetType(),
+		"viewType":          av.RenderedLayout(view),
 		"viewID":            view.GetID(),
 		"views":             views,
 		"view":              view,

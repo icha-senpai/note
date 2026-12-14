@@ -19,6 +19,7 @@ import {clearSelect} from "../../util/clear";
 import {showMessage} from "../../../dialog/message";
 import {renderKanban} from "./kanban/render";
 import {renderCalendar} from "./calendar";
+import {renderProjection} from "./projection";
 import {bindAvSearch} from "./search";
 import {getBodyVirtualData, initVirtualScroll} from "./virtualScroll";
 import {beginAVRender, finishAVLocate, getAVLocateParams, isCurrentAVRender, prepareAVLocate, setAVLocateRequest} from "./locate";
@@ -549,6 +550,10 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
             continue;
         }
         prepareAVLocate(e, data, resetData);
+        if ((data.view as IAVTable).projection) {
+            renderProjection(e, protyle, data, cb);
+            continue;
+        }
         if (data.viewType === "calendar") {
             renderCalendar(e, protyle, data, cb);
             continue;
@@ -563,6 +568,7 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
             await renderKanban({blockElement: e, protyle, cb, renderAll, data});
             continue;
         }
+        e.dataset.avType = "table";
         const view = data.view as IAVTable;
         if (view.groups?.length > 0) {
             renderGroupTable({blockElement: e, protyle, cb, renderAll, data, resetData});
@@ -626,11 +632,11 @@ const isItemInData = (data: IAV, itemID: string): boolean => {
     const view = data.view as IAVTable & IAVGallery;
     if (view.groups?.length > 0) {
         return view.groups.some((group: IAVTable & IAVGallery) => {
-            const items = data.viewType === "table" ? group.rows : group.cards;
+            const items = group.rows || group.cards;
             return items?.some((item: IAVRow | IAVGalleryItem) => item.id === itemID);
         });
     }
-    const items = ["table", "calendar"].includes(data.viewType) ? view.rows : view.cards;
+    const items = view.rows || view.cards;
     return items?.some((item: IAVRow | IAVGalleryItem) => item.id === itemID);
 };
 
@@ -943,6 +949,10 @@ export const refreshAV = (protyle: IProtyle, operation: IOperation) => {
                 }
             }
             const hasGhost = item.querySelector('[data-type="ghost"]');
+            if (operation.action === "insertAttrViewBlock" && item.dataset.avType === "form" &&
+                operation.blockID === item.dataset.nodeId && operation.srcs?.length === 1) {
+                item.dataset.newFormRow = operation.srcs[0].itemID;
+            }
             avRender(item, protyle, (data: IAV) => {
                 if (operation.action === "insertAttrViewBlock" && operation.context?.ignoreTip !== "true") {
                     if (operation.context?.message) {

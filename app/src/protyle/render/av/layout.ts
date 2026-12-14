@@ -3,7 +3,7 @@ import {Constants} from "../../../constants";
 import {fetchSyncPost} from "../../../util/fetch";
 import {setPosition} from "../../../util/setPosition";
 import {getCardAspectRatio} from "./gallery/util";
-import {getFieldsByData} from "./view";
+import {getFieldsByData, getViewIcon, getViewName, projections} from "./view";
 
 export const getLayoutHTML = (data: IAV) => {
     let html = "";
@@ -63,6 +63,9 @@ export const getLayoutHTML = (data: IAV) => {
     <button class="b3-menu__separator"></button>
     <button class="b3-menu__item" data-type="nobg">
         <div class="av__layout">
+            ${projections.map(type => `<div data-type="set-layout" data-view-type="${type}" class="av__layout-item${data.viewType === type ? " av__layout-item--select" : ""}">
+                <svg><use xlink:href="#${getViewIcon(type)}"></use></svg><div class="fn__hr"></div><div>${getViewName(type)}</div>
+            </div>`).join("")}
             <div data-type="set-layout" data-view-type="calendar" class="av__layout-item${data.viewType === "calendar" ? " av__layout-item--select" : ""}">
                 <svg><use xlink:href="#iconCalendar"></use></svg><div class="fn__hr"></div><div>${window.scribli.languages.calendar}</div>
             </div>
@@ -181,7 +184,7 @@ export const bindLayoutEvent = (options: {
         });
         options.data.view.wrapField = checked;
     });
-    if (options.data.viewType === "table") {
+    if (!["gallery", "kanban"].includes(options.data.viewType)) {
         return;
     }
     const toggleFitElement = options.menuElement.querySelector('.b3-switch[data-type="toggle-gallery-fit"]') as HTMLInputElement;
@@ -248,7 +251,7 @@ export const updateLayout = async (options: {
     target: HTMLElement
 }) => {
     if (options.target.classList.contains("av__layout-item--select") || options.target.dataset.load === "true") {
-        return;
+        return options.data;
     }
     options.target.dataset.load = "true";
     options.target.parentElement.querySelector(".av__layout-item--select").classList.remove("av__layout-item--select");

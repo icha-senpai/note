@@ -351,6 +351,9 @@
     }
     button:first-child { white-space: normal; text-align: start; }
   }
+}
+
+.database-catalog, .av__project {
   .project-axis {
     display: flex;
     justify-content: space-between;
@@ -394,6 +397,9 @@
     select { margin-top: 4px; }
   }
 
+}
+
+.database-catalog {
   .database-report__chart {
     overflow: auto;
     max-height: 42vh;

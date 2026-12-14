@@ -23,7 +23,16 @@ func (tx *Transaction) doSetAttrViewPresentation(operation *Operation) *TxErr {
 		} else {
 			payload, marshalErr := gulu.JSON.MarshalJSON(operation.Data)
 			err = marshalErr
-			if err == nil && operation.Action == "setAttrViewCalendar" {
+			if err == nil && operation.Action == "setAttrViewProjection" {
+				config := &av.Projection{}
+				err = gulu.JSON.UnmarshalJSON(payload, config)
+				if err == nil {
+					err = validateProjection(database, view, config)
+				}
+				if err == nil {
+					view.Projection = config
+				}
+			} else if err == nil && operation.Action == "setAttrViewCalendar" {
 				config := &av.CalendarConfig{}
 				err = gulu.JSON.UnmarshalJSON(payload, config)
 				if err == nil && config.DateKeyID != "" {

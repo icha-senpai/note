@@ -218,7 +218,7 @@ const editor = (row: HTMLElement, f: Field, value: unknown, change: (v: unknown)
     }
 };
 
-export const openRecordPage = async (box: string, recordID: string, host?: HTMLElement) => {
+export const openRecordPage = async (box: string, recordID: string, host?: HTMLElement, forceInline = false) => {
     const lang = window.scribli.languages;
     const [, id, itemID] = recordID.split(":");
     let dialog: Dialog;
@@ -232,7 +232,7 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
     };
     window.addEventListener("scribli:closeNotebook", close);
     const surface = (mode: string) => {
-        if (host && mode === "inline") {
+        if (host && (forceInline || mode === "inline")) {
             host.replaceChildren();
             window.removeEventListener("scribli:closeNotebook", close);
             return add(host, "div");
@@ -259,7 +259,7 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
             root.replaceChildren();
             delete root.dataset.record;
             dialog?.destroy();
-            void openRecordPage(box, recordID, host);
+            void openRecordPage(box, recordID, host, forceInline);
         };
         add(root, "h2", record.title || itemID);
         button(root, lang.refresh, reload);

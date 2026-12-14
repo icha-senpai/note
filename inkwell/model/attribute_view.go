@@ -1057,14 +1057,28 @@ func ChangeAttrViewLayout(blockID, avID string, newLayout av.LayoutType) (err er
 		return
 	}
 
-	if newLayout == view.LayoutType {
+	if newLayout == view.Layout() {
 		return
 	}
 
+	requested := newLayout
+	if av.IsProjection(newLayout) {
+		newLayout = av.LayoutTypeTable
+	}
 	if newLayout != av.LayoutTypeTable && newLayout != av.LayoutTypeGallery && newLayout != av.LayoutTypeKanban && newLayout != av.LayoutTypeCalendar {
 		return av.ErrWrongLayoutType
 	}
 	oldLayout := view.LayoutType
+	oldDisplay := view.Layout()
+	view.Projection = nil
+	if av.IsProjection(requested) {
+		view.Projection = &av.Projection{Kind: requested}
+	}
+	if av.IsProjection(oldDisplay) || av.IsProjection(requested) {
+		if view.Name == av.GetAttributeViewI18n(string(oldDisplay)) {
+			view.Name = av.GetAttributeViewI18n(string(requested))
+		}
+	}
 	view.LayoutType = newLayout
 	if newLayout == av.LayoutTypeCalendar && view.Calendar == nil {
 		view.Calendar = &av.CalendarConfig{}
@@ -2119,7 +2133,7 @@ func SearchAttributeView(keyword string, excludeAvIDs []string, currentAvID, cur
 				AvName:     tmpResult.AvName,
 				ViewName:   view.Name,
 				ViewID:     view.ID,
-				ViewLayout: view.LayoutType,
+				ViewLayout: view.Layout(),
 				BlockID:    node.ID,
 				HPath:      hPath,
 			}
@@ -3308,15 +3322,22 @@ func (tx *Transaction) doSortAttrViewView(operation *Operation) (ret *TxErr) {
 		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
 	}
 
-	view := attrView.GetView(operation.ID)
-	if nil == view {
-		logging.LogErrorf("get view failed: %s", operation.BlockID)
-		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
+	if err = MoveDatabaseView(attrView, operation.ID, operation.PreviousID); err != nil {
+		return &TxErr{code: TxErrHandleAttributeView, id: avID, msg: err.Error()}
 	}
-	viewID := view.ID
-	previousViewID := operation.PreviousID
+	if err = av.SaveAttributeView(attrView); err != nil {
+		return &TxErr{code: TxErrCodeWriteTree, msg: err.Error(), id: avID}
+	}
+	return
+}
+
+func MoveDatabaseView(attrView *av.AttributeView, viewID, previousViewID string) error {
+	view := attrView.GetView(viewID)
+	if view == nil || previousViewID != "" && attrView.GetView(previousViewID) == nil {
+		return av.ErrViewNotFound
+	}
 	if viewID == previousViewID {
-		return
+		return nil
 	}
 
 	var index, previousIndex int
@@ -3336,12 +3357,7 @@ func (tx *Transaction) doSortAttrViewView(operation *Operation) (ret *TxErr) {
 		}
 	}
 	attrView.Views = util.InsertElem(attrView.Views, previousIndex, view)
-
-	if err = av.SaveAttributeView(attrView); err != nil {
-		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
-		return &TxErr{code: TxErrCodeWriteTree, msg: err.Error(), id: avID}
-	}
-	return
+	return nil
 }
 
 func (tx *Transaction) doRemoveAttrViewView(operation *Operation) (ret *TxErr) {
@@ -3463,10 +3479,26 @@ func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr
 		return &TxErr{code: TxErrHandleAttributeView, id: avID}
 	}
 
-	masterView := attrView.GetView(operation.PreviousID)
+	view, err := DuplicateDatabaseView(attrView, operation.PreviousID, operation.ID)
+	if err == nil {
+		err = av.SaveAttributeView(attrView)
+	}
+	if err == nil {
+		err = SetDatabaseBlockView(operation.BlockID, avID, view.ID)
+	}
+	if err != nil {
+		return &TxErr{code: TxErrHandleAttributeView, msg: err.Error(), id: avID}
+	}
+	return nil
+}
+
+func DuplicateDatabaseView(attrView *av.AttributeView, sourceID, id string) (*av.View, error) {
+	if !ast.IsNodeIDPattern(id) || attrView.GetView(id) != nil {
+		return nil, ErrInvalidID
+	}
+	masterView := attrView.GetView(sourceID)
 	if nil == masterView {
-		logging.LogErrorf("get master view failed: %s", avID)
-		return &TxErr{code: TxErrHandleAttributeView, id: avID}
+		return nil, av.ErrViewNotFound
 	}
 
 	var view *av.View
@@ -3477,9 +3509,11 @@ func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr
 		view = av.NewGalleryView()
 	case av.LayoutTypeKanban:
 		view = av.NewKanbanView()
+	default:
+		return nil, av.ErrWrongLayoutType
 	}
 
-	view.ID = operation.ID
+	view.ID = id
 	attrView.Views = append(attrView.Views, view)
 
 	view.Icon = masterView.Icon
@@ -3559,30 +3593,25 @@ func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr
 	}
 
 	view.Calendar = masterView.Calendar
+	if masterView.Projection != nil {
+		copy := *masterView.Projection
+		view.Projection = &copy
+	}
 	view.ConditionalColors = masterView.ConditionalColors
-	view.ItemIDs = masterView.ItemIDs
+	view.ItemIDs = slices.Clone(masterView.ItemIDs)
 
 	if nil != masterView.Group {
 		view.Group = &av.ViewGroup{}
 		if copyErr := copier.Copy(view.Group, masterView.Group); nil != copyErr {
 			logging.LogErrorf("copy group failed: %s", copyErr)
-			return &TxErr{code: TxErrHandleAttributeView, id: avID, msg: copyErr.Error()}
+			return nil, copyErr
 		}
 
 		view.GroupItemIDs = masterView.GroupItemIDs
 		regenAttrViewGroups(attrView)
 	}
 
-	if err = av.SaveAttributeView(attrView); err != nil {
-		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
-		return &TxErr{code: TxErrHandleAttributeView, msg: err.Error(), id: avID}
-	}
-	if operation.BlockID != "" {
-		if err = SetDatabaseBlockView(operation.BlockID, avID, view.ID); err != nil {
-			return &TxErr{code: TxErrHandleAttributeView, msg: err.Error(), id: avID}
-		}
-	}
-	return
+	return view, nil
 }
 
 func (tx *Transaction) doAddAttrViewView(operation *Operation) (ret *TxErr) {
@@ -3626,6 +3655,10 @@ func AppendDatabaseView(attrView *av.AttributeView, viewID string, layout av.Lay
 		layout = av.LayoutTypeTable
 	}
 
+	requested := layout
+	if av.IsProjection(layout) {
+		layout = av.LayoutTypeTable
+	}
 	var view *av.View
 	switch layout {
 	case av.LayoutTypeTable, av.LayoutTypeCalendar:
@@ -3686,6 +3719,10 @@ func AppendDatabaseView(attrView *av.AttributeView, viewID string, layout av.Lay
 		view.LayoutType = layout
 		view.Calendar = &av.CalendarConfig{}
 		view.Name = av.GetAttributeViewI18n("calendar")
+	}
+	if av.IsProjection(requested) {
+		view.Projection = &av.Projection{Kind: requested}
+		view.Name = av.GetAttributeViewI18n(string(requested))
 	}
 	view.ItemIDs = slices.Clone(firstView.ItemIDs)
 	view.ID = viewID

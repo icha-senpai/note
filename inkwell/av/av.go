@@ -249,6 +249,7 @@ type View struct {
 	Sorts             []*ViewSort             `json:"sorts,omitempty"`
 	PageSize          int                     `json:"pageSize"`
 	LayoutType        LayoutType              `json:"type"`
+	Projection        *Projection             `json:"projection,omitempty"`
 	Table             *LayoutTable            `json:"table,omitempty"`
 	Gallery           *LayoutGallery          `json:"gallery,omitempty"`
 	Kanban            *LayoutKanban           `json:"kanban,omitempty"`
@@ -1157,6 +1158,14 @@ func (av *AttributeView) Clone() (ret *AttributeView) {
 		remapFilterColumns(view.Filters, keyIDMap)
 		if view.Calendar != nil {
 			view.Calendar.DateKeyID = keyIDMap[view.Calendar.DateKeyID]
+		}
+		if p := view.Projection; p != nil {
+			p.Remap(func(id string) string {
+				if keyIDMap[id] == "" {
+					return id // Keep a missing binding unresolved instead of selecting an unrelated field.
+				}
+				return keyIDMap[id]
+			})
 		}
 		for _, rule := range view.ConditionalColors {
 			if rule != nil {

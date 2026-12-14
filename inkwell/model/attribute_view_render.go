@@ -544,10 +544,9 @@ func renderViewableInstance(viewable av.Viewable, view *av.View, attrView *av.At
 		if targetIndex >= 0 {
 			targetOffset = start
 		}
-		if view.LayoutType == av.LayoutTypeCalendar {
+		if view.LayoutType == av.LayoutTypeCalendar || view.Projection != nil {
 			targetOffset = 0
-		}
-		if view.LayoutType != av.LayoutTypeCalendar {
+		} else {
 			table.Rows = table.Rows[start:end]
 		}
 	case av.LayoutTypeGallery:
