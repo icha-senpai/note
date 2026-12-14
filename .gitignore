@@ -15,10 +15,11 @@ app/build
 output/playwright/
 app/src/types/dist
 app/kernel*
-app/Scribli-Kernel
-kernel/.cache/
-kernel/.codex-*/
-kernel/.codex-smoke*/
+app/inkwell*
+app/Inkwell
+inkwell/.cache/
+inkwell/.codex-*/
+inkwell/.codex-smoke*/
 **/.cache/
 **/.codex-*/
 **/.codex-smoke*/
@@ -30,6 +31,7 @@ tmp/
 # Local-only configuration and inventory data
 /inv.json
 /kernel/model/conf.json
+/inkwell/model/conf.json
 
 # Test binary, build with `go test -c`
 *.test

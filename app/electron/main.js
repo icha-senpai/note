@@ -46,6 +46,7 @@ const {
 const path = require("path");
 const fs = require("fs");
 const {randomBytes} = require("node:crypto");
+const {monitorDefender} = require("./defender");
 const markdownArgs = process.argv.slice(1).filter(arg => !arg.startsWith("--inspect=") && !arg.startsWith("--remote-debugging-port="));
 if (!electron.app.isPackaged) markdownArgs.shift();
 if (markdownArgs[0] === "--scribli-markdown" || (markdownArgs.length === 1 && /\.(md|markdown|mdown)$/i.test(markdownArgs[0]) && !markdownArgs[0].startsWith("-"))) {
@@ -63,6 +64,7 @@ const {
 
 process.noAsar = true;
 const appDir = path.dirname(app.getAppPath());
+let checkDefender;
 const isDevEnv = process.env.NODE_ENV === "development";
 const appVer = app.getVersion();
 const confDir = process.env.SCRIBLI_CONFIG_DIR || path.join(app.getPath("home"), ".config", "scribli");
@@ -76,15 +78,15 @@ const systemShutdownExitTimeout = 30000;
 const safeModeReasons = new Set(["abnormal-exit", "killed", "crashed", "oom", "memory-eviction"]);
 const noSafeModeReasons = new Set(["clean-exit", "launch-failed", "integrity-failure"]);
 const expectedRendererExitIds = new Set();
-const expectedKernelExitPorts = new Set();
+const expectedInkwellExitPorts = new Set();
 const handledCrashWebContents = new Set();
-const kernelProcesses = new Map();
+const inkwellProcesses = new Map();
 const branchApprovalKeys = new Map();
 let bootWindow;
 let latestActiveWindow;
 let firstOpen = false;
 let workspaces = []; // workspaceDir, id, port, webContentsId, browserWindow, tray, hideShortcut
-let kernelPort = 6806;
+let inkwellPort = 6806;
 let resetWindowStateOnRestart = false;
 let openAsHidden = false;
 let systemShutdownState = systemShutdownNone;
@@ -103,6 +105,20 @@ remote.initialize();
 // Windows can resolve the roaming folder independently of a child process's
 // APPDATA. Keep isolated desktop tests out of the installed app's profile.
 const testProfile = process.env.SCRIBLI_TEST_PROFILE;
+const backgroundTest = Boolean(testProfile && path.isAbsolute(testProfile) && process.env.SCRIBLI_CONFIG_DIR &&
+    process.env.SCRIBLI_WORKSPACE_PATH && process.env.SCRIBLI_SKIP_PROTOCOL_REGISTRATION === "1" &&
+    process.env.SCRIBLI_TEST_BACKGROUND === "1");
+if (backgroundTest) {
+    // Keep native keyboard input with the person using the desktop. CDP
+    // supplies renderer focus independently of the operating system.
+    app.on("browser-window-created", (_, win) => {
+        win.setFocusable(false);
+        win.setSkipTaskbar(true);
+        win.webContents.setBackgroundThrottling(false);
+        win.on("show", () => win.hide());
+        win.on("focus", () => console.error("Background test window received native focus"));
+    });
+}
 if (testProfile && path.isAbsolute(testProfile) && process.env.SCRIBLI_CONFIG_DIR && process.env.SCRIBLI_WORKSPACE_PATH) {
     app.setPath("userData", testProfile);
     app.setPath("sessionData", testProfile);
@@ -383,11 +399,11 @@ const exitApp = (port, errorWindowId) => {
 
 const localServer = "https://127.0.0.1";
 
-const getServer = (port = kernelPort) => {
+const getServer = (port = inkwellPort) => {
     return localServer + ":" + port;
 };
 
-const requestKernelExit = (port, options = {}, signal) => {
+const requestInkwellExit = (port, options = {}, signal) => {
     if (!port) {
         return Promise.resolve();
     }
@@ -405,7 +421,7 @@ const requestKernelExit = (port, options = {}, signal) => {
         body: JSON.stringify(exitOptions),
         signal,
     }).catch((error) => {
-        writeLog("shutdown kernel failed [port=" + port + "]: " + error);
+        writeLog("shutdown Inkwell failed [port=" + port + "]: " + error);
     });
 };
 
@@ -416,17 +432,17 @@ const getSystemShutdownPorts = () => {
             ports.add(workspaceItem.port);
         }
     });
-    if (bootWindow && !bootWindow.isDestroyed() && kernelPort) {
-        ports.add(kernelPort);
+    if (bootWindow && !bootWindow.isDestroyed() && inkwellPort) {
+        ports.add(inkwellPort);
     }
     return Array.from(ports);
 };
 
-const requestGracefulKernelExit = async (port) => {
+const requestGracefulInkwellExit = async (port) => {
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(), systemShutdownExitTimeout);
     try {
-        const response = await requestKernelExit(port, {
+        const response = await requestInkwellExit(port, {
             force: false,
             setCurrentWorkspace: false,
             execInstallPkg: 1,
@@ -465,7 +481,7 @@ const resetSystemShutdown = (ports) => {
             showWindow(workspace.browserWindow);
         }
     });
-    if (bootWindow && !bootWindow.isDestroyed() && ports.includes(kernelPort)) {
+    if (bootWindow && !bootWindow.isDestroyed() && ports.includes(inkwellPort)) {
         showWindow(bootWindow);
     }
 };
@@ -486,13 +502,13 @@ const beginGracefulSystemShutdown = () => {
     gracefulSystemShutdownPromise = Promise.all(ports.map(async (port) => {
         return {
             port,
-            success: await requestGracefulKernelExit(port),
+            success: await requestGracefulInkwellExit(port),
         };
     })).then((results) => {
         const succeededPorts = results.filter((item) => item.success).map((item) => item.port);
         const failedPorts = results.filter((item) => !item.success).map((item) => item.port);
         succeededPorts.forEach((port) => exitApp(port));
-        if (bootWindow && !bootWindow.isDestroyed() && succeededPorts.includes(kernelPort)) {
+        if (bootWindow && !bootWindow.isDestroyed() && succeededPorts.includes(inkwellPort)) {
             bootWindow.destroy();
         }
 
@@ -518,7 +534,7 @@ const beginForcedSystemShutdown = () => {
     systemShutdownState = systemShutdownForced;
     keepAppOpenDuringSystemShutdown = false;
     getSystemShutdownPorts().forEach((port) => {
-        requestKernelExit(port, {
+        requestInkwellExit(port, {
             force: true,
             setCurrentWorkspace: false,
         });
@@ -526,7 +542,7 @@ const beginForcedSystemShutdown = () => {
 };
 
 if (process.platform === "win32") {
-    // On Windows shutdown, restart, or logout, delay session end until the kernel exits cleanly.
+    // On Windows shutdown, restart, or logout, delay session end until the Inkwell exits cleanly.
     app.on("browser-window-created", (event, window) => {
         window.on("query-session-end", (sessionEvent) => {
             writeLog("query-session-end");
@@ -575,7 +591,7 @@ const showErrorWindow = (titleZh, titleEn, content, emoji = "⚠️") => {
     return errWindow.id;
 };
 
-const initMainWindow = (currentKernelPort = kernelPort) => {
+const initMainWindow = (currentInkwellPort = inkwellPort) => {
     if (!app.isReady()) {
         writeLog("initMainWindow: app not ready, skipping");
         return;
@@ -658,6 +674,7 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
     const currentWindow = new BrowserWindow({
         title: "Scribli",
         show: false,
+        focusable: !backgroundTest,
         width: windowState.width,
         height: windowState.height,
         minWidth: 493,
@@ -666,6 +683,8 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
         fullscreen: windowState.fullscreen,
         trafficLightPosition: {x: 8, y: 8},
         webPreferences: {
+            offscreen: backgroundTest,
+            backgroundThrottling: !backgroundTest,
             nodeIntegration: true,
             webviewTag: true,
             webSecurity: false,
@@ -690,9 +709,9 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
     // system proxy configurations, which prevents loadURL from running and leaves the main window stuck on boot.
     // Force-load the main UI after at most five seconds whether setProxy completes or not.
     const loadMainURL = () => {
-        currentWindow.loadURL(getServer(currentKernelPort) + "/stage/build/app/?v=" + Date.now());
+        currentWindow.loadURL(getServer(currentInkwellPort) + "/stage/build/app/?v=" + Date.now());
     };
-    net.fetch(getServer(currentKernelPort) + "/api/system/getNetwork", {method: "POST"}).then((response) => {
+    net.fetch(getServer(currentInkwellPort) + "/api/system/getNetwork", {method: "POST"}).then((response) => {
         return response.json();
     }).then((response) => {
         const setProxyDone = setProxy(`${response.data.proxy.scheme}://${response.data.proxy.host}:${response.data.proxy.port}`, currentWindow.webContents);
@@ -713,7 +732,7 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
     // 
     currentWindow.webContents.session.webRequest.onBeforeSendHeaders((details, cb) => {
         // The session is shared by windows from multiple workspaces. Only the
-        // top-level editor may send an approval to its own kernel.
+        // top-level editor may send an approval to its own inkwell.
         if (details.method === "POST" && (details.url.endsWith("/api/history/approveBranch") || details.url.endsWith("/api/knowledge/desktop")) &&
             details.frame && details.frame === details.webContents?.mainFrame) {
             const target = new URL(details.url);
@@ -804,7 +823,7 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
     workspaces.push({
         browserWindow: currentWindow,
         webContentsId: currentWindow.webContents.id,
-        port: currentKernelPort,
+        port: currentInkwellPort,
     });
     // Add a timeout fallback after loadURL. If the frontend app bundle fails to load or initialize,
     // scribli-ready-to-show may never arrive; destroy the boot window and show the main window instead of hanging.
@@ -819,7 +838,9 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
     }, 60000);
     ipcMain.once("scribli-ready-to-show", () => {
         clearTimeout(readyToShowTimeout); // Clear the timeout after the normal signal arrives.
-        if (isOpenAsHidden()) {
+        if (backgroundTest) {
+            writeLog("Background test renderer ready");
+        } else if (isOpenAsHidden()) {
             currentWindow.minimize();
         } else {
             currentWindow.show();
@@ -836,7 +857,7 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
 };
 
 const showWindow = (wnd) => {
-    if (!wnd || wnd.isDestroyed()) {
+    if (backgroundTest || !wnd || wnd.isDestroyed()) {
         return;
     }
 
@@ -846,7 +867,7 @@ const showWindow = (wnd) => {
     wnd.show();
 };
 
-const initKernel = (workspace, port, lang, safeMode) => {
+const initInkwell = (workspace, port, lang, safeMode) => {
     return new Promise(async (resolve) => {
         bootWindow = new BrowserWindow({
             show: false,
@@ -864,24 +885,36 @@ const initKernel = (workspace, port, lang, safeMode) => {
         if (isDevEnv) {
             bootIndex = path.join(appDir, "electron", "boot.html");
         }
-        bootWindow.loadFile(bootIndex, {query: {v: appVer, port: kernelPort}});
-        if (openAsHidden) {
+        bootWindow.loadFile(bootIndex, {query: {v: appVer, port: inkwellPort}});
+        if (backgroundTest) {
+            bootWindow.webContents.setBackgroundThrottling(false);
+        } else if (openAsHidden) {
             bootWindow.minimize();
         } else {
             bootWindow.show();
         }
 
-        const kernelName = "win32" === process.platform ? "Scribli-Kernel.exe" : "Scribli-Kernel";
-        const kernelPath = path.join(appDir, "kernel", kernelName);
-        if (!fs.existsSync(kernelPath)) {
-            showErrorWindow("Kernel program is missing", "Kernel program is missing", `<div>The kernel program was not found. Please reinstall Scribli and add Scribli Kernel to your antivirus trust list if needed.</div><div><i>${kernelPath}</i></div>`);
+        const inkwellName = "win32" === process.platform ? "Inkwell.exe" : "Inkwell";
+        const inkwellPath = path.join(appDir, "inkwell", inkwellName);
+        if (!checkDefender && process.platform === "win32" && !testProfile && Notification.isSupported()) {
+            const install = app.isPackaged ? path.dirname(process.execPath) : path.dirname(inkwellPath);
+            checkDefender = monitorDefender(path.join(app.getPath("userData"), "defender-notices.json"),
+                () => [install, ...workspaces.map(item => item.workspaceDir).filter(Boolean)],
+                [inkwellPath, process.execPath], () => {
+                    const lang = require(path.join(app.isPackaged ? appDir : app.getAppPath(), "appearance", "langs", "en.json"));
+                    new Notification({title: "Scribli", body: lang.defenderAction}).show();
+                });
+        }
+        if (!fs.existsSync(inkwellPath)) {
+            void checkDefender?.();
+            showErrorWindow("Inkwell program is missing", "Inkwell program is missing", `<div>The Inkwell program was not found. Check the installation or reinstall Scribli.</div><div><i>${inkwellPath}</i></div>`);
             bootWindow.destroy();
             resolve(false);
             return;
         }
 
         if (port && "" !== port) {
-            kernelPort = port;
+            inkwellPort = port;
         } else if (workspaces.length > 0) {
             const getAvailablePort = () => {
                 // https://gist.github.com/mikeal/1840641
@@ -889,25 +922,25 @@ const initKernel = (workspace, port, lang, safeMode) => {
                     const server = gNet.createServer();
                     server.on("error", error => {
                         writeLog(error);
-                        kernelPort = "";
+                        inkwellPort = "";
                         portReject();
                     });
                     server.listen(0, () => {
-                        kernelPort = server.address().port;
-                        server.close(() => portResolve(kernelPort));
+                        inkwellPort = server.address().port;
+                        server.close(() => portResolve(inkwellPort));
                     });
                 });
             };
             await getAvailablePort();
         }
-        writeLog("got kernel port [" + kernelPort + "]");
-        if (!kernelPort) {
+        writeLog("got Inkwell port [" + inkwellPort + "]");
+        if (!inkwellPort) {
             bootWindow.destroy();
             resolve(false);
             return;
         }
-        const currentKernelPort = kernelPort;
-        const cmds = ["serve", "--port", currentKernelPort, "--wd", appDir, "--attach-ui"];
+        const currentInkwellPort = inkwellPort;
+        const cmds = ["serve", "--port", currentInkwellPort, "--wd", appDir, "--attach-ui"];
         if (isDevEnv && workspaces.length === 0) {
             cmds.push("--mode", "dev");
         }
@@ -920,33 +953,34 @@ const initKernel = (workspace, port, lang, safeMode) => {
         if (safeMode) {
             cmds.push("--safe-mode", "true");
         }
-        let cmd = `ui version [${appVer}], booting kernel [${kernelPath} ${cmds.join(" ")}]`;
+        let cmd = `ui version [${appVer}], booting Inkwell [${inkwellPath} ${cmds.join(" ")}]`;
         writeLog(cmd);
         const approvalKey = randomBytes(32).toString("hex");
-        const kernelProcess = childProcess.spawn(kernelPath, cmds, {
+        const inkwellProcess = childProcess.spawn(inkwellPath, cmds, {
             env: {...process.env, SCRIBLI_BRANCH_APPROVAL: approvalKey},
-            detached: false, // Do not launch the desktop kernel process in detached mode.
+            detached: false, // Do not launch the desktop Inkwell process in detached mode.
             stdio: "ignore",
         },);
 
-        const kernelPortKey = currentKernelPort.toString();
-        kernelProcesses.set(kernelPortKey, kernelProcess);
-        branchApprovalKeys.set(kernelPortKey, approvalKey);
-        writeLog("booted kernel process [pid=" + kernelProcess.pid + ", port=" + currentKernelPort + "]");
-        kernelProcess.on("error", (error) => {
-            if (kernelProcesses.get(kernelPortKey) === kernelProcess) {
-                branchApprovalKeys.delete(kernelPortKey);
-                kernelProcesses.delete(kernelPortKey);
+        const inkwellPortKey = currentInkwellPort.toString();
+        inkwellProcesses.set(inkwellPortKey, inkwellProcess);
+        branchApprovalKeys.set(inkwellPortKey, approvalKey);
+        writeLog("booted Inkwell process [pid=" + inkwellProcess.pid + ", port=" + currentInkwellPort + "]");
+        inkwellProcess.on("error", (error) => {
+            if (inkwellProcesses.get(inkwellPortKey) === inkwellProcess) {
+                branchApprovalKeys.delete(inkwellPortKey);
+                inkwellProcesses.delete(inkwellPortKey);
             }
-            writeLog(`kernel spawn failed [port=${currentKernelPort}]: ${error.message}`);
+            writeLog(`Inkwell spawn failed [port=${currentInkwellPort}]: ${error.message}`);
         });
-        kernelProcess.on("close", (code, signal) => {
-            if (kernelProcesses.get(kernelPortKey) === kernelProcess) {
-                branchApprovalKeys.delete(kernelPortKey);
-                kernelProcesses.delete(kernelPortKey);
+        inkwellProcess.on("close", (code, signal) => {
+            if (inkwellProcesses.get(inkwellPortKey) === inkwellProcess) {
+                branchApprovalKeys.delete(inkwellPortKey);
+                inkwellProcesses.delete(inkwellPortKey);
             }
-            const expectedExit = expectedKernelExitPorts.delete(kernelPortKey);
-            writeLog(`kernel [pid=${kernelProcess.pid}, port=${currentKernelPort}] exited with code [${code}], signal [${signal}], expected [${expectedExit}]`);
+            const expectedExit = expectedInkwellExitPorts.delete(inkwellPortKey);
+            if (!expectedExit) void checkDefender?.();
+            writeLog(`Inkwell [pid=${inkwellProcess.pid}, port=${currentInkwellPort}] exited with code [${code}], signal [${signal}], expected [${expectedExit}]`);
             if (0 !== code && !expectedExit) {
                 let errorWindowId;
                 switch (code) {
@@ -954,29 +988,29 @@ const initKernel = (workspace, port, lang, safeMode) => {
                         errorWindowId = showErrorWindow("The database is unavailable", "The database is unavailable", "<div>Cannot access the database file. Please check workspace/temp/scribli.log for detailed error information.</div>");
                         break;
                     case 21:
-                        errorWindowId = showErrorWindow("Failed to listen to port " + currentKernelPort, "Failed to listen to port " + currentKernelPort, "<div>Failed to listen to port " + currentKernelPort + ". Please make sure Scribli has network permissions and is not blocked by firewalls or antivirus software.</div>");
+                        errorWindowId = showErrorWindow("Failed to listen to port " + currentInkwellPort, "Failed to listen to port " + currentInkwellPort, "<div>Check that port " + currentInkwellPort + " is available and Scribli has permission to use it.</div>");
                         break;
                     case 24: // The workspace is locked; try switching to the first open workspace.
                         if (workspaces && 0 < workspaces.length) {
                             showWindow(workspaces[0].browserWindow);
                         }
 
-                        errorWindowId = showErrorWindow("The workspace is locked", "The workspace is locked", "<div>The workspace is being used. End the Scribli-Kernel process in Task Manager or restart the operating system, then start Scribli again.</div>");
+                        errorWindowId = showErrorWindow("The workspace is locked", "The workspace is locked", "<div>The workspace is being used. End the Inkwell process in Task Manager or restart the operating system, then start Scribli again.</div>");
                         break;
                     case 25:
                         errorWindowId = showErrorWindow("Failed to create workspace directory", "Failed to create workspace directory", "<div>Insufficient permissions for the workspace folder. Please check workspace/temp/scribli.log for detailed error information.</div>");
                         break;
                     case 26:
-                        errorWindowId = showErrorWindow("Potential data corruption avoided", "Potential data corruption avoided", "<div>Files in the workspace are currently opened or locked by third-party software such as sync software or antivirus tools. Continuing could corrupt data, so Scribli Kernel shut down safely.</div><div>Move the workspace to another path, stop sync software from syncing the workspace, and add the workspace to your antivirus trust list if needed.</div>", "🚒");
+                        errorWindowId = showErrorWindow("Potential data corruption avoided", "Potential data corruption avoided", "<div>Workspace files are locked. Inkwell shut down to prevent data corruption. Close other programs using the workspace and try again.</div>", "🚒");
                         break;
                     case 0:
                         break;
                     default:
-                        errorWindowId = showErrorWindow("The kernel exited for unknown reasons", "The kernel exited for unknown reasons", `<div>Scribli Kernel exited for unknown reasons [code=${code}]. Try restarting the operating system, then start Scribli again. If the issue continues, check whether antivirus software is blocking Scribli Kernel.</div>`);
+                        errorWindowId = showErrorWindow("Inkwell exited for unknown reasons", "Inkwell exited for unknown reasons", `<div>Inkwell exited for unknown reasons [code=${code}]. Try restarting Scribli.</div>`);
                         break;
                 }
 
-                exitApp(currentKernelPort, errorWindowId);
+                exitApp(currentInkwellPort, errorWindowId);
                 bootWindow.destroy();
                 resolve(false);
             }
@@ -984,17 +1018,17 @@ const initKernel = (workspace, port, lang, safeMode) => {
 
         let apiData;
         let count = 0;
-        writeLog("checking kernel version");
+        writeLog("checking Inkwell version");
         for (; ;) {
             try {
-                const apiResult = await net.fetch(getServer(currentKernelPort) + "/api/system/version");
+                const apiResult = await net.fetch(getServer(currentInkwellPort) + "/api/system/version");
                 apiData = await apiResult.json();
                 break;
             } catch (e) {
-                writeLog("get kernel version failed: " + e.message);
+                writeLog("get Inkwell version failed: " + e.message);
                 if (14 < ++count) {
-                    writeLog("get kernel ver failed");
-                    showErrorWindow("Failed to obtain kernel service port", "Failed to obtain kernel service port", "<div>Failed to obtain kernel service port. Please ensure Scribli has network permissions and is not blocked by firewalls or antivirus software.</div>");
+                    writeLog("get Inkwell version failed");
+                    showErrorWindow("Failed to obtain Inkwell service port", "Failed to obtain Inkwell service port", "<div>Check that Inkwell is running and Scribli has permission to use the local network.</div>");
                     bootWindow.destroy();
                     resolve(false);
                     return;
@@ -1004,10 +1038,10 @@ const initKernel = (workspace, port, lang, safeMode) => {
         }
 
         if (0 === apiData.code) {
-            writeLog("got kernel version [" + apiData.data + "]");
+            writeLog("got Inkwell version [" + apiData.data + "]");
             if (!isDevEnv && apiData.data !== appVer) {
-                writeLog(`kernel [${apiData.data}] is running, shutdown it now and then start kernel [${appVer}]`);
-                requestKernelExit(currentKernelPort);
+                writeLog(`Inkwell [${apiData.data}] is running, shutdown it now and then start Inkwell [${appVer}]`);
+                requestInkwellExit(currentInkwellPort);
                 bootWindow.destroy();
                 resolve(false);
             } else {
@@ -1020,27 +1054,27 @@ const initKernel = (workspace, port, lang, safeMode) => {
                     if (Date.now() - bootShowStart > bootTimeout) {
                         writeLog("boot progress timeout after " + bootTimeout + "ms, exiting boot");
                         showErrorWindow("Boot timeout", "Boot timeout",
-                            "<div>Kernel boot timed out. Please check workspace/temp/scribli.log for details, or try restarting Scribli.</div>");
-                        requestKernelExit(currentKernelPort);
+                            "<div>Inkwell boot timed out. Please check workspace/temp/scribli.log for details, or try restarting Scribli.</div>");
+                        requestInkwellExit(currentInkwellPort);
                         bootWindow.destroy();
                         resolve(false);
                         progressing = true;
                         break;
                     }
                     try {
-                        const progressResult = await net.fetch(getServer(currentKernelPort) + "/api/system/bootProgress");
+                        const progressResult = await net.fetch(getServer(currentInkwellPort) + "/api/system/bootProgress");
                         const progressData = await progressResult.json();
                         if (progressData.data.progress >= 100) {
-                            // After the kernel finishes, wait for the animation fast-forward tail (200ms).
+                            // After the inkwell finishes, wait for the animation fast-forward tail (200ms).
                             await sleep(200);
-                            resolve(currentKernelPort);
+                            resolve(currentInkwellPort);
                             progressing = true;
                         } else {
                             await sleep(100);
                         }
                     } catch (e) {
                         writeLog("get boot progress failed: " + e.message);
-                        requestKernelExit(currentKernelPort);
+                        requestInkwellExit(currentInkwellPort);
                         bootWindow.destroy();
                         resolve(false);
                         progressing = true;
@@ -1048,7 +1082,7 @@ const initKernel = (workspace, port, lang, safeMode) => {
                 }
             }
         } else {
-            writeLog(`get kernel version failed: ${apiData.code}, ${apiData.msg}`);
+            writeLog(`get Inkwell version failed: ${apiData.code}, ${apiData.msg}`);
             resolve(false);
         }
     });
@@ -1091,7 +1125,7 @@ app.whenReady().then(() => {
 
         handledCrashWebContents.add(webContents.id);
         writeAppCrashMarker(workspace, details);
-        requestKernelExit(workspace.port, {
+        requestInkwellExit(workspace.port, {
             force: true,
             setCurrentWorkspace: false,
         });
@@ -1368,7 +1402,7 @@ app.whenReady().then(() => {
                 }
                 break;
             case "registerGlobalShortcut":
-                if (data.accelerator) {
+                if (!backgroundTest && data.accelerator) {
                     globalShortcut.unregister(hotKey2Electron(data.accelerator));
                     globalShortcut.register(hotKey2Electron(data.accelerator), () => {
                         BrowserWindow.getAllWindows().forEach(itemB => {
@@ -1423,7 +1457,7 @@ app.whenReady().then(() => {
                 }
                 break;
             case "focus":
-                if (!currentWindow) {
+                if (!currentWindow || backgroundTest) {
                     return;
                 }
                 currentWindow.focus();
@@ -1596,9 +1630,9 @@ app.whenReady().then(() => {
             }
         });
         if (!foundWorkspace) {
-            initKernel(data.workspace, "", "").then((startedKernelPort) => {
-                if (startedKernelPort) {
-                    initMainWindow(startedKernelPort);
+            initInkwell(data.workspace, "", "").then((startedInkwellPort) => {
+                if (startedInkwellPort) {
+                    initMainWindow(startedInkwellPort);
                 }
             });
         }
@@ -1620,6 +1654,7 @@ app.whenReady().then(() => {
         const workspaceItem = workspaces.find((item) => event.sender.id === item.webContentsId);
         if (workspaceItem) {
             workspaceItem.workspaceDir = data.workspaceDir;
+            void checkDefender?.();
             let tray;
             if ("win32" === process.platform || "linux" === process.platform) {
                     // System tray.
@@ -1641,7 +1676,7 @@ app.whenReady().then(() => {
         await net.fetch(getServer(data.port) + "/api/system/uiproc?pid=" + process.pid, {method: "POST"});
     });
     ipcMain.on("scribli-hotkey", (event, data) => {
-        if (!data.hotkeys || data.hotkeys.length === 0) {
+        if (backgroundTest || !data.hotkeys || data.hotkeys.length === 0) {
             return;
         }
         workspaces.find(workspaceItem => {
@@ -1753,9 +1788,9 @@ app.whenReady().then(() => {
         firstOpenWindow.show();
         // Initial startup.
         ipcMain.on("scribli-first-init", (event, data) => {
-            initKernel(data.workspace, "", data.lang).then((startedKernelPort) => {
-                if (startedKernelPort) {
-                    initMainWindow(startedKernelPort);
+            initInkwell(data.workspace, "", data.lang).then((startedInkwellPort) => {
+                if (startedInkwellPort) {
+                    initMainWindow(startedInkwellPort);
                 }
             });
             firstOpenWindow.destroy();
@@ -1801,12 +1836,12 @@ app.whenReady().then(() => {
             },
         });
         safeModeWindow.show();
-        // Start the kernel after the user chooses a startup mode, and clear crash info only after successful boot.
+        // Start the Inkwell after the user chooses a startup mode, and clear crash info only after successful boot.
         ipcMain.on("scribli-select-workspace", (event, data) => {
-            initKernel(data.workspace, "", data.lang, data.safeMode).then((startedKernelPort) => {
-                if (startedKernelPort) {
+            initInkwell(data.workspace, "", data.lang, data.safeMode).then((startedInkwellPort) => {
+                if (startedInkwellPort) {
                     clearAppCrashInfo();
-                    initMainWindow(startedKernelPort);
+                    initMainWindow(startedInkwellPort);
                 }
             });
             safeModeWindow.destroy();
@@ -1845,11 +1880,11 @@ app.whenReady().then(() => {
             },
         });
         missingWorkspaceWindow.show();
-        // Start the kernel after workspace selection.
+        // Start the Inkwell after workspace selection.
         ipcMain.on("scribli-select-workspace", (event, data) => {
-            initKernel(data.workspace, "", data.lang).then((startedKernelPort) => {
-                if (startedKernelPort) {
-                    initMainWindow(startedKernelPort);
+            initInkwell(data.workspace, "", data.lang).then((startedInkwellPort) => {
+                if (startedInkwellPort) {
+                    initMainWindow(startedInkwellPort);
                 }
             });
             missingWorkspaceWindow.destroy();
@@ -1871,9 +1906,9 @@ app.whenReady().then(() => {
         if (lang) {
             writeLog("got arg [--lang=" + lang + "]");
         }
-        initKernel(workspace, port, lang, safeMode).then((startedKernelPort) => {
-            if (startedKernelPort) {
-                initMainWindow(startedKernelPort);
+        initInkwell(workspace, port, lang, safeMode).then((startedInkwellPort) => {
+            if (startedInkwellPort) {
+                initMainWindow(startedInkwellPort);
             }
         });
     }
@@ -1987,9 +2022,9 @@ app.on("second-instance", (event, argv) => {
         return;
     }
     if (workspace) {
-        initKernel(workspace, port, lang).then((startedKernelPort) => {
-            if (startedKernelPort) {
-                initMainWindow(startedKernelPort);
+        initInkwell(workspace, port, lang).then((startedInkwellPort) => {
+            if (startedInkwellPort) {
+                initMainWindow(startedInkwellPort);
             }
         });
         return;
@@ -2174,7 +2209,7 @@ const readAppCrashInfo = () => {
     }
 };
 
-// After safe-mode selection and successful kernel boot, delete the crash info used for this recovery.
+// After safe-mode selection and successful Inkwell boot, delete the crash info used for this recovery.
 const clearAppCrashInfo = () => {
     [appCrashMarkerPath, appCrashLogPath].forEach((filePath) => {
         try {

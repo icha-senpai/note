@@ -282,12 +282,12 @@ export const initBar = (app: App) => {
             } else {
                 html = window.scribli.languages._kernel[82].replace("%s", dayjs(response.data.synced).format("YYYY-MM-DD HH:mm")) + "<br>";
                 html += "&emsp;" + response.data.stat;
-                if (response.data.kernels.length > 0) {
+                if (response.data.inkwells.length > 0) {
                     html += "<br>";
-                    html += window.scribli.languages.currentKernel + "<br>";
-                    html += "&emsp;" + response.data.kernel + "/" + window.scribli.config.system.kernelVersion + " (" + window.scribli.config.system.os + "/" + window.scribli.config.system.name + ")<br>";
-                    html += window.scribli.languages.otherOnlineKernels + "<br>";
-                    response.data.kernels.forEach((item: {
+                    html += window.scribli.languages.currentInkwell + "<br>";
+                    html += "&emsp;" + response.data.inkwell + "/" + window.scribli.config.system.kernelVersion + " (" + window.scribli.config.system.os + "/" + window.scribli.config.system.name + ")<br>";
+                    html += window.scribli.languages.otherOnlineInkwells + "<br>";
+                    response.data.inkwells.forEach((item: {
                         os: string;
                         ver: string;
                         hostname: string;

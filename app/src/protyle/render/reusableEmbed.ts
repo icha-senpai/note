@@ -23,7 +23,7 @@ interface Response {
     embed: Placement;
     plan: string;
     revision: string;
-    objects: Array<{title: string; id: string}>;
+    objects: Array<{title: string; id: string; role?: string}>;
 }
 
 const request = async (protyle: IProtyle, action: string, args: object): Promise<Response> => {
@@ -34,7 +34,47 @@ const request = async (protyle: IProtyle, action: string, args: object): Promise
     return result.data;
 };
 
-export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
+export const showPassageUses = (protyle: IProtyle, target: string) => {
+    const l = window.scribli.languages;
+    const box = protyle.notebookId;
+    const close = (event: CustomEvent<string>) => { if (event.detail === box) dialog.destroy(); };
+    const dialog = new Dialog({
+        title: l.embedUses, width: "min(600px, 94vw)",
+        content: `<div class="b3-dialog__content reusable-uses"><div role="status"></div><div data-list></div>
+            <button class="b3-button b3-button--text" hidden>${l.loadMore}</button></div>`,
+        destroyCallback: () => window.removeEventListener("scribli:closeNotebook", close),
+    });
+    window.addEventListener("scribli:closeNotebook", close);
+    const root = dialog.element.querySelector(".reusable-uses");
+    const more = root.querySelector("button");
+    const status = root.querySelector("[role=status]");
+    const load = async (page: number) => {
+        more.hidden = true;
+        status.textContent = l.loading;
+        try {
+            const data = await request(protyle, "embed_sources", {target, page});
+            if (!root.isConnected) return;
+            status.textContent = data.objects.length || page > 1 ? "" : l.embedUnused;
+            for (const item of data.objects) {
+                const link = document.createElement("button");
+                link.className = "b3-button b3-button--text fn__block";
+                link.textContent = `${item.role === "pinned" ? l.embedPinned : l.embedLive} / ${item.title} / ${item.id.slice(-7)}`;
+                link.onclick = () => {
+                    dialog.destroy();
+                    window.openFileByURL(`scribli://blocks/${item.id}?focus=1`);
+                };
+                root.querySelector("[data-list]").append(link);
+            }
+            more.hidden = !data.nextPage;
+            more.onclick = () => load(data.nextPage);
+        } catch (error) {
+            status.textContent = error.message;
+        }
+    };
+    void load(1);
+};
+
+export const editReusableEmbed = (protyle: IProtyle, placement?: Placement, embedAfter = "", replace = false, pastPins = false) => {
     const l = window.scribli.languages;
     const doc = protyle.block.rootID;
     const box = protyle.notebookId;
@@ -42,7 +82,7 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
     let closed = false;
     const close = (event: CustomEvent<string>) => { if (event.detail === box) dialog.destroy(); };
     const dialog = new Dialog({
-        title: l.reusableEmbed,
+        title: pastPins ? l.embedPastPins : replace ? l.embedReplace : embedAfter ? l.embedInsertAfter : l.reusableEmbed,
         width: "min(720px, 92vw)",
         content: `<div class="b3-dialog__content reusable-editor">
             <div data-picker>
@@ -55,7 +95,7 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
                 <option value="pinned">${l.embedPinned}</option>
             </select>
             <div data-history>
-                <select class="b3-select" aria-label="${l.embedVersions}"></select>
+                <select class="b3-select" aria-label="${pastPins ? l.embedChoosePin : l.embedVersions}"></select>
                 <button type="button" class="b3-button b3-button--text" data-prev>${l.previous}</button>
                 <button type="button" class="b3-button b3-button--text" data-next>${l.next}</button>
             </div>
@@ -64,7 +104,7 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
             <strong data-label>${l.embedLatest}</strong><pre data-latest></pre>
         </div>
         <div class="b3-dialog__action"><button class="b3-button b3-button--cancel">${l.cancel}</button>
-        <button class="b3-button" disabled>${placement ? l.embedApply : l.embedInsert}</button></div>`,
+        <button class="b3-button" disabled>${placement ? l.embedApply : embedAfter ? l.embedInsertAfter : l.embedInsert}</button></div>`,
         destroyCallback: () => {
             closed = true;
             window.removeEventListener("scribli:closeNotebook", close);
@@ -80,8 +120,9 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
     const status = root.querySelector("[role=status]");
     const latest = root.querySelector("[data-latest]");
     const old = root.querySelector<HTMLElement>("[data-old]");
-    root.querySelector<HTMLElement>("[data-picker]").hidden = !!placement;
-    old.hidden = placement?.mode !== "pinned";
+    root.querySelector<HTMLElement>("[data-picker]").hidden = !!placement && !replace;
+    old.hidden = placement?.mode !== "pinned" && !replace && !pastPins;
+    if (replace) old.querySelector("pre").textContent = placement.markdown || l.refExpired;
     if (placement?.pinnedVersion) {
         const time = old.querySelector("time");
         const date = new Date(Number(placement.pinnedVersion.created) * 1000);
@@ -89,8 +130,10 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
         time.textContent = date.toLocaleString();
         time.title = placement.pinnedVersion.id;
     }
-    mode.value = placement?.mode || "live";
+    mode.value = pastPins ? "pinned" : placement?.mode || "live";
+    mode.hidden = pastPins;
     const args = () => ({document: doc, object: placement?.id, target: placement?.source || source.value, embedMode: mode.value,
+        embedAfter, embedReplacement: replace ? source.value : "", embedPastPins: pastPins,
         embedVersions: mode.value === "pinned", embedVersion: mode.value === "pinned" ? versions.value : "", page});
     const preview = async (find = false, sourcePage = 1) => {
         const current = ++version;
@@ -104,7 +147,7 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
                 const results = await request(protyle, "embed_sources", {search: term, page: sourcePage});
                 if (closed || current !== version) return;
                 if (sourcePage === 1) source.replaceChildren();
-                source.append(...results.objects.map(o => new Option(`${o.title.slice(0, 90)} / ${o.id}`, o.id)));
+                source.append(...results.objects.filter(o => !replace || o.id !== placement.source).map(o => new Option(`${o.title.slice(0, 90)} / ${o.id}`, o.id)));
                 more.classList.toggle("fn__none", !results.nextPage);
                 more.onclick = () => preview(true, results.nextPage);
                 if (results.objects.some(o => o.id === term)) source.value = term;
@@ -113,13 +156,18 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
             const input = args();
             const data = await request(protyle, "preview_embed", input);
             if (closed || current !== version) return;
-            old.querySelector("pre").textContent = data.embed.markdown;
+            if (!replace) old.querySelector("pre").textContent = data.embed.markdown;
             if (input.embedVersions) {
-                versions.replaceChildren(new Option(l.embedLatest, ""), ...(data.embed.versions || []).map(v =>
+                versions.replaceChildren(new Option(pastPins ? l.embedChoosePin : l.embedLatest, ""), ...(data.embed.versions || []).map(v =>
                     new Option(new Date(Number(v.created) * 1000).toLocaleString(), v.id)));
                 versions.value = input.embedVersion;
                 prev.disabled = page === 1;
                 next.disabled = page >= (data.embed.versionPages || 0);
+            }
+            if (pastPins && !input.embedVersion) {
+                status.textContent = data.embed.versions?.length ? l.embedChoosePin : l.historyNoPrevious;
+                root.querySelector("[data-label]").textContent = "";
+                return;
             }
             root.querySelector("[data-label]").textContent = input.embedVersion ? versions.selectedOptions[0].text : l.embedLatest;
             latest.textContent = data.embed.selectedMarkdown || data.embed.liveMarkdown;
@@ -163,7 +211,7 @@ export const editReusableEmbed = (protyle: IProtyle, placement?: Placement) => {
     next.onclick = () => selectPage(page + 1);
     source.onchange = mode.onchange = () => selectPage(1);
     versions.onchange = () => preview();
-    void preview(!placement);
+    void preview(!placement || replace);
 };
 
 export const renderReusableEmbed = (protyle: IProtyle, item: HTMLElement, done?: () => void) => {
@@ -206,6 +254,9 @@ export const renderReusableEmbed = (protyle: IProtyle, item: HTMLElement, done?:
                 bar.append(button(l.embedOpen, () => window.openFileByURL(`scribli://blocks/${e.source}?focus=1`)));
                 if (!protyle.disabled) bar.append(button(l.embedReview, () => editReusableEmbed(protyle, e)));
             }
+            if (!protyle.disabled) bar.append(button(l.embedReplace, () => editReusableEmbed(protyle, e, "", true)));
+            if (!protyle.disabled) bar.append(button(l.embedPastPins, () => editReusableEmbed(protyle, e, "", false, true)));
+            bar.append(button(l.embedUses, () => showPassageUses(protyle, e.source)));
             bar.append(button(l.refresh, load));
             content.replaceChildren(bar, body);
         } catch (error) {

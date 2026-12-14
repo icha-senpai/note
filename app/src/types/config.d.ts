@@ -44,7 +44,7 @@ declare namespace Config {
          */
         langs: ILang[];
         /**
-         * A list of the kernel server addresses
+         * A list of the Inkwell server addresses
          */
         serverAddrs: string[];
         /**
@@ -1458,7 +1458,7 @@ declare namespace Config {
     }
 
     /**
-     * A named secret. The value is AES-encrypted at rest on the kernel side.
+     * A named secret. The value is AES-encrypted at rest on the Inkwell side.
      */
     export interface ISecret {
         name: string;
@@ -1708,7 +1708,7 @@ declare namespace Config {
          */
         confDir: string;
         /**
-         * Kernel operating environment
+         * Inkwell operating environment
          * - `docker`: Docker container
          * - `android`: Android device
          * - `ios`: iOS device
@@ -1741,7 +1741,7 @@ declare namespace Config {
          */
         isMicrosoftStore: boolean;
         /**
-         * Kernel version number
+         * Inkwell version number
          */
         kernelVersion: string;
         /**
@@ -1792,7 +1792,7 @@ declare namespace Config {
     }
 
     /**
-     * Kernel operating environment
+     * Inkwell operating environment
      * - `docker`: Docker container
      * - `android`: Android device
      * - `ios`: iOS device

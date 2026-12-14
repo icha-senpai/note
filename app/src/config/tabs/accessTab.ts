@@ -9,7 +9,7 @@ import {showMessage} from "../../dialog/message";
 /// #if !BROWSER
 import {shell} from "electron";
 /// #endif
-import {saveExportFile} from "../../protyle/util/compatibility";
+import {isWindows, saveExportFile} from "../../protyle/util/compatibility";
 import {openByMobile} from "../../editor/openLink";
 import {genConfigItemMainHtml} from "../render/fragments";
 import {renderPublishAuthAccounts, savePublish, sendAccessSetting, updatePublishConfig} from "./accessRuntime";
@@ -349,6 +349,24 @@ const mountPublishAuthAccounts = (root: HTMLElement) => {
 
 export const registerAccessTab = (tab: SettingTabBuilder) => {
     registerAccessAuthGroup(tab);
+    /// #if !BROWSER
+    if (!isBrowser() && isWindows()) {
+        const lang = window.scribli.languages;
+        tab.group("windowsSecurity", lang.windowsSecurity).button({
+            id: "defenderSettings",
+            title: lang.defenderSettings,
+            desc: lang.defenderDescription,
+            label: lang.defenderOpen,
+            icon: "iconLock",
+            afterMount: (root) => {
+                root.querySelector("#defenderSettings")?.addEventListener("click", () => {
+                    void shell.openExternal("windowsdefender://threatsettings")
+                        .catch(() => showMessage(lang.defenderUnavailable, 5000, "error"));
+                });
+            },
+        });
+    }
+    /// #endif
     registerEncryptedNotebookGroup(tab);
     registerAccessServerGroup(tab);
     registerAccessPublishGroup(tab);

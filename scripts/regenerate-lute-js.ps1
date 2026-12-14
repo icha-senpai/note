@@ -4,8 +4,8 @@ Regenerates the browser Lute bundle used by Scribli's editor.
 
 .DESCRIPTION
 Lute's browser bundle is produced with GopherJS v1.21.0, which is tied to the
-Go 1.21 toolchain. Scribli's main kernel can use the Go version declared in
-kernel/go.mod; this script keeps the older Go version isolated under .tools
+Go 1.21 toolchain. Scribli's main inkwell can use the Go version declared in
+inkwell/go.mod; this script keeps the older Go version isolated under .tools
 only for regenerating app/stage/protyle/js/lute/lute.min.js.
 
 .PARAMETER KeepScratch

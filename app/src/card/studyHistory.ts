@@ -13,6 +13,7 @@ interface StudyBackup {
 }
 
 interface StudyResult {
+    sourceScan?: string;
     index?: {version: number; current: boolean; damaged?: boolean};
     activity?: {
         activeDays: number; reviews: number; overdue: number; new: number;
@@ -23,6 +24,9 @@ interface StudyResult {
     previous?: StudyBackup;
     backups?: StudyBackup[];
     changedSchedules: number;
+    mergedRevision?: string;
+    mergedReviews?: number;
+    reviewDiff?: {liveOnly: number; backupOnly: number; changed: number; unchanged: number};
     plan?: string;
     revision: string;
     decks: Array<{id: string; name: string; cards: number; due: number; reviews: number}>;
@@ -31,7 +35,7 @@ interface StudyResult {
     bytes: number;
     unavailableCards: number;
     unlinkedReviews: number;
-    cards: Array<{id: string; blockID: string; deckID: string; due: string; reps: number; lapses: number; reviews: number}>;
+    cards: Array<{id: string; blockID: string; notebook: string; document: string; deckID: string; due: string; reps: number; lapses: number; reviews: number}>;
     reviews: Array<{cardID: string; blockID: string; deckID: string; rating: number; reviewed: number; scheduledDays: number; elapsedDays: number}>;
     nextPage?: number;
     total: number;
@@ -43,6 +47,8 @@ export const openStudyHistory = () => {
     let seq = 0;
     let revision = "";
     let cardID = "";
+    let sourceID = "";
+    let sourceScan = "";
     let page = 1;
     const dialog = new Dialog({
         title: l.studyHistory,
@@ -60,6 +66,11 @@ export const openStudyHistory = () => {
                 <button class="b3-button b3-button--text" data-refresh>${l.refresh}</button>
                 <button class="b3-button b3-button--text fn__none" data-all>${l.studyAllCards}</button>
             </div>
+            <form class="fn__flex" data-source-filter>
+                <input class="b3-text-field fn__flex-1" type="search" placeholder="${l.studySource}" aria-label="${l.studySource}">
+                <button class="b3-button b3-button--text" type="submit">${l.search}</button>
+                <button class="b3-button b3-button--text" type="reset">${l.studyAllSources}</button>
+            </form>
             <p aria-live="polite" role="status"></p>
             <div class="ft__error" role="alert"></div>
             <section hidden data-activity>
@@ -86,6 +97,14 @@ export const openStudyHistory = () => {
                     <select class="b3-select fn__flex-1" style="min-width:0" aria-label="${l.studyBackups}"></select>
                     <button type="button" class="b3-button b3-button--outline" data-preview>${l.studyPreviewRestore}</button>
                 </div>
+                <div class="fn__flex fn__flex-wrap">
+                    <select class="b3-select" data-schedules aria-label="${l.studyScheduleChoice}">
+                        <option value="">${l.studyScheduleChoice}</option>
+                        <option value="live">${l.studyKeepLive}</option>
+                        <option value="backup">${l.studyKeepBackup}</option>
+                    </select>
+                    <button type="button" class="b3-button b3-button--outline" data-combine disabled>${l.studyPreviewMerge}</button>
+                </div>
                 <p role="status" aria-live="polite"></p>
                 <button type="button" class="b3-button fn__none" data-restore>${l.studyApplyRestore}</button>
             </details>
@@ -97,20 +116,26 @@ export const openStudyHistory = () => {
         </div>`,
     });
     const root = dialog.element.querySelector<HTMLElement>(".study-history");
+    const filter = root.querySelector<HTMLFormElement>("[data-source-filter]");
+    const input = filter.querySelector("input");
     const [deck, view] = Array.from(root.querySelectorAll("select"));
     const [refresh, all, prev, next] = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-refresh],[data-all],[data-prev],[data-next]"));
     const backups = root.querySelector("details");
     const selector = backups.querySelector("select");
     const name = backups.querySelector("input");
-    const [save, preview, restore] = Array.from(backups.querySelectorAll("button"));
+    const [save, preview, combine, restore] = Array.from(backups.querySelectorAll("button"));
+    const schedules = backups.querySelector<HTMLSelectElement>("[data-schedules]");
     const report = backups.querySelector("p[role=status]");
-    let review: {backupID: string; revision: string; plan: string};
+    let review: {backupID: string; revision: string; plan: string; schedules?: string};
     const invalidate = () => {
         review = undefined;
         restore.classList.add("fn__none");
         report.textContent = "";
     };
-    selector.onchange = invalidate;
+    selector.onchange = schedules.onchange = () => {
+        invalidate();
+        combine.disabled = !selector.value || !schedules.value;
+    };
     const status = root.querySelector("[role=status]");
     const alert = root.querySelector("[role=alert]");
     const table = root.querySelector("table");
@@ -129,7 +154,8 @@ export const openStudyHistory = () => {
         all.classList.toggle("fn__none", !cardID);
         next.disabled = prev.disabled = true;
         root.querySelector("span").textContent = "";
-        const result = await fetchSyncPost("/api/riff/study", {action, deckID, revision, page: target, cardID, days: Number(days.value)});
+        const result = await fetchSyncPost("/api/riff/study", {action, deckID, revision, page: target, cardID, days: Number(days.value),
+            sourceID, sourceScan: target > 1 ? sourceScan : ""});
         if (current !== seq) return;
         if (result.code !== 0) {
             status.textContent = "";
@@ -137,6 +163,7 @@ export const openStudyHistory = () => {
             return;
         }
         const data: StudyResult = result.data;
+        sourceScan = data.sourceScan || "";
         revision = data.revision;
         page = target;
         const names = new Map(data.decks.map(d => [d.id, d.name]));
@@ -144,6 +171,7 @@ export const openStudyHistory = () => {
         for (const d of data.decks) deck.add(new Option(`${d.name} (${d.due} ${l.flashcardDueCard})`, d.id));
         deck.value = deckID;
         status.textContent = `${l.studyStored}: ${data.storedCards} ${l.riffCard} / ${data.storedReviews} ${l.studyReviews}`;
+        if (sourceID) status.textContent += ` · ${l.studyFiltered}: ${sourceID}`;
         if (data.unavailableCards || data.unlinkedReviews) {
             alert.textContent = `${l.studyUnavailable}: ${data.unavailableCards} / ${l.studyUnlinked}: ${data.unlinkedReviews}`;
         }
@@ -212,7 +240,21 @@ export const openStudyHistory = () => {
                         if (backups.open) await manage("backups");
                     });
                 };
-                row([names.get(c.deckID), source(c.blockID), new Date(c.due).toLocaleString(), String(c.reps), String(c.lapses), history, restart]);
+                const origin = document.createElement("div");
+                origin.append(source(c.blockID));
+                for (const [label, id] of [[l.studySameNotebook, c.notebook], [l.studySameDocument, c.document]]) {
+                    if (!id) continue;
+                    const bySource = document.createElement("button");
+                    bySource.className = "b3-button b3-button--text";
+                    bySource.textContent = label;
+                    bySource.title = id;
+                    bySource.onclick = () => {
+                        input.value = id;
+                        filter.requestSubmit();
+                    };
+                    origin.append(bySource);
+                }
+                row([names.get(c.deckID), origin, new Date(c.due).toLocaleString(), String(c.reps), String(c.lapses), history, restart]);
             }
         } else {
             row([l.flashcardDeck, l.agentCatBlock, l.studyReviewed, l.studyRating, l.studyScheduled, l.studyElapsed], true);
@@ -261,35 +303,54 @@ export const openStudyHistory = () => {
         void load();
     };
     all.onclick = reset;
+    filter.onsubmit = event => {
+        event.preventDefault();
+        sourceID = input.value.trim().replace(/^scribli:\/\/blocks\/(\d{14}-[a-z0-9]{7})(?:\?.*)?$/, "$1");
+        reset();
+    };
+    filter.onreset = () => {
+        sourceID = "";
+        reset();
+    };
     deck.onchange = view.onchange = reset;
     refresh.onclick = () => {
         revision = "";
         deck.value = "";
         reset();
     };
-    const manage = async (action: "backups" | "backup" | "preview_restore" | "restore") => {
-        if (action === "restore" && !review) return;
-        const args = action === "restore" ? review : {backupID: selector.value, revision, name: name.value};
+    const manage = async (action: "backups" | "backup" | "preview_restore" | "restore" | "preview_merge" | "merge") => {
+        const applying = action === "restore" || action === "merge";
+        if (applying && !review) return;
+        const merging = action === "preview_merge";
+        const args = applying ? review : {backupID: selector.value, revision, name: name.value, schedules: merging ? schedules.value : undefined};
         invalidate();
         const current = seq;
-        save.disabled = preview.disabled = selector.disabled = true;
+        save.disabled = preview.disabled = selector.disabled = combine.disabled = schedules.disabled = true;
         try {
             const response = await fetchSyncPost("/api/riff/study", {action, ...args});
             if (response.code !== 0) throw new Error(response.msg);
             const data: StudyResult = response.data;
-            if (action === "preview_restore") {
+            if (action === "preview_restore" || merging) {
                 if (current !== seq || !backups.open) return;
-                report.textContent = `${l.studyChanged}: ${data.changedSchedules}. ${l.studyReviews}: ${data.storedReviews} → ${data.backup.reviews}. `;
-                if (data.backup.revision === data.revision) {
-                    report.append(l.studyIdentical);
+                report.textContent = `${l.studyChanged}: ${data.changedSchedules}. ${l.studyReviews}: ${data.storedReviews} → ${merging ? data.mergedReviews || 0 : data.backup.reviews}. `;
+                const diff = data.reviewDiff;
+                if (merging) {
+                    report.append(`${l.studyBackupOnly}: ${diff.backupOnly}. ${schedules.selectedOptions[0].text}. `);
+                } else if (diff) {
+                    report.append(`${l.studyLiveOnly}: ${diff.liveOnly}. ${l.studyBackupOnly}: ${diff.backupOnly}. ${l.studyReplaced}: ${diff.changed}. ${l.studyUnchanged}: ${diff.unchanged}. `);
+                }
+                if ((merging ? data.mergedRevision : data.backup.revision) === data.revision) {
+                    report.append(merging ? l.studyNoMerge : l.studyIdentical);
                     return;
                 }
-                report.append(l.studyRestoreWarning);
-                review = {backupID: data.backup.id, revision: data.revision, plan: data.plan};
+                report.append(merging ? l.studyMergeWarning : l.studyRestoreWarning);
+                if (window.scribli.config.readonly) return;
+                review = {backupID: data.backup.id, revision: data.revision, plan: data.plan, schedules: args.schedules};
+                restore.textContent = merging ? l.studyApplyMerge : l.studyApplyRestore;
                 restore.classList.remove("fn__none");
                 return;
             }
-            if (action === "restore") {
+            if (applying) {
                 revision = "";
                 cardID = deck.value = "";
                 await load();
@@ -300,7 +361,8 @@ export const openStudyHistory = () => {
             for (const b of (list.data as StudyResult).backups || []) {
                 selector.add(new Option(`${b.name} / ${new Date(b.created).toLocaleString()} / ${b.cards} ${l.riffCard} / ${b.reviews} ${l.studyReviews} / ${b.bytes} B`, b.id));
             }
-            if (action === "restore") {
+            schedules.value = "";
+            if (applying) {
                 selector.value = data.previous.id;
                 report.textContent = `${l.studyRecovered}: ${data.previous.name}`;
             } else if (action === "backup") {
@@ -313,6 +375,8 @@ export const openStudyHistory = () => {
         } finally {
             save.disabled = window.scribli.config.readonly;
             selector.disabled = preview.disabled = !selector.value;
+            schedules.disabled = !selector.value;
+            combine.disabled = !selector.value || !schedules.value;
         }
     };
     backups.ontoggle = () => {
@@ -321,6 +385,7 @@ export const openStudyHistory = () => {
     };
     save.onclick = () => manage("backup");
     preview.onclick = () => manage("preview_restore");
-    restore.onclick = () => manage("restore");
+    combine.onclick = () => manage("preview_merge");
+    restore.onclick = () => manage(review?.schedules ? "merge" : "restore");
     void load();
 };

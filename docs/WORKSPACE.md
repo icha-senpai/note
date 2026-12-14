@@ -4,11 +4,11 @@
 
 > This document describes how a Scribli workspace is organized on disk.
 > It complements [`SY-FORMAT.md`](./SY-FORMAT.md): the latter covers the **internal** JSON structure of a `.sy` file, while this one covers the **overall** file-system layout of the workspace.
-> All conclusions are verified against a real workspace and the kernel source.
+> All conclusions are verified against a real workspace and the Inkwell source.
 
 ## 0. In one sentence
 
-A Scribli workspace is a **self-describing** directory tree: notebooks, documents, and assets live on disk as files and directories. **The filename is the ID; the directory structure is the document hierarchy.** The file system contains the authoritative source content, while SQLite databases under `temp/` are rebuildable indexes and caches. Normal-notebook content is readable directly; encrypted-notebook content is ciphertext and must be accessed through the unlocked kernel.
+A Scribli workspace is a **self-describing** directory tree: notebooks, documents, and assets live on disk as files and directories. **The filename is the ID; the directory structure is the document hierarchy.** The file system contains the authoritative source content, while SQLite databases under `temp/` are rebuildable indexes and caches. Normal-notebook content is readable directly; encrypted-notebook content is ciphertext and must be accessed through the unlocked inkwell.
 
 ---
 
@@ -66,7 +66,7 @@ Workspace-root entries:
 
 | Entry | Purpose |
 | --- | --- |
-| `.lock` | Runtime lock preventing two kernels from opening the same workspace |
+| `.lock` | Runtime lock preventing two Inkwell instances from opening the same workspace |
 | `conf/` | Workspace-level config, appearance resources, and TLS material |
 | `data/` | **All notebook data** (the core of this document) |
 | `repo/` | Data-snapshot repo (used for sync/history) |
@@ -136,7 +136,7 @@ Code evidence:
 
 ### Top-level notebook document exception
 
-When the top-level notebook document feature is enabled, the kernel creates `<boxID>.sy` directly inside the notebook directory. Its document rootID is exactly the notebook ID, so the notebook and its top-level document share one ID.
+When the top-level notebook document feature is enabled, Inkwell creates `<boxID>.sy` directly inside the notebook directory. Its document rootID is exactly the notebook ID, so the notebook and its top-level document share one ID.
 
 The switch is stored at `fileTree.boxDocEnabled` in `conf/conf.json`. It defaults to enabled for new workspaces; an existing configuration that does not contain the field is initialized as disabled.
 
@@ -151,7 +151,7 @@ data/<boxID>/
 └── <docC>.sy        # Another logical child of <boxID>.sy
 ```
 
-The kernel maps virtual paths beginning with `/<boxID>/` back to the notebook's physical root. The top-level notebook document cannot be moved or deleted. After it has been created, disabling the feature hides it from normal UI and search results but does not remove its `.sy` file.
+Inkwell maps virtual paths beginning with `/<boxID>/` back to the notebook's physical root. The top-level notebook document cannot be moved or deleted. After it has been created, disabling the feature hides it from normal UI and search results but does not remove its `.sy` file.
 
 ---
 
@@ -188,7 +188,7 @@ The `BoxConf` struct:
 
 Read/write sites: `GetConf` / `SaveConf`. The path is hard-coded as `<DataDir>/<boxID>/.scribli/conf.json`.
 
-`boxDoc.json` contains a metadata spec version and the top-level document ID. At runtime the kernel derives that document ID directly from `box.ID`; the metadata file is retained so `.sy.zip` import can identify the source notebook's top-level document and remap it to the destination notebook ID.
+`boxDoc.json` contains a metadata spec version and the top-level document ID. At runtime Inkwell derives that document ID directly from `box.ID`; the metadata file is retained so `.sy.zip` import can identify the source notebook's top-level document and remap it to the destination notebook ID.
 
 Encrypted notebooks retain recovery metadata in `conf.json` and `notebook-crypt-backup.json`, but their `.sy`, notebook-local assets, and attribute-view definitions are ciphertext. See [ENCRYPTED-NOTEBOOK.md](./ENCRYPTED-NOTEBOOK.md) for the encryption boundary, database isolation, and recovery design.
 
@@ -256,7 +256,7 @@ Encrypted notebooks must use notebook-local assets. Their contents and `.names.j
 - A document's `.sy` filename (without `.sy`) = the document rootID.
 - A notebook's directory name = the notebook ID.
 - A top-level notebook document's filename and rootID both equal the notebook ID: `<boxID>.sy`.
-- The kernel enforces `filename ID == root.ID`; unencrypted documents are auto-corrected on mismatch, while encrypted documents reject the mismatch.
+- Inkwell enforces `filename ID == root.ID`; unencrypted documents are auto-corrected on mismatch, while encrypted documents reject the mismatch.
 
 These are physical identifiers. A notebook's display name comes from `BoxConf.name`, and a document's displayed title comes from its root attributes; neither display value has to match the NodeID format.
 
@@ -275,7 +275,7 @@ HPath is **not authoritative data stored in the `.sy` source file** — it is de
 1. Split the document's own relative path by `/`, drop the leading empty segment and the trailing self segment, yielding the **ID segments of each ancestor document**.
 2. For each ancestor ID, build `<ancestorID>.sy` and read its `title` via `DocIAL()` (a **streaming read of `Properties` only**, without parsing the whole tree). Encrypted `.sy` files must first be read and decrypted in full before the properties can be parsed.
 3. Join the titles with `/` and append the current document's title → an HPath like `/Parent/Child/Current`.
-4. If some ancestor `.sy` is missing, the kernel **auto-creates** an `Untitled` parent (issue #7376).
+4. If some ancestor `.sy` is missing, the Inkwell **auto-creates** an `Untitled` parent (issue #7376).
 
 > This is the fundamental reason "directory structure is data": **moving or renaming a file/directory directly changes the document's HPath and breadcrumbs** — because HPath is entirely derived from the directory chain.
 
@@ -285,7 +285,7 @@ The top-level notebook document is handled specially: its API HPath is `/`, its 
 
 ## 11. Notes on operating the file system directly
 
-> Consistent with [SY-FORMAT.md §0.5](./SY-FORMAT.md#05-when-to-readwrite-sy-directly-priority-order): **prefer HTTP API / MCP / CLI** for mutating data, so the kernel handles index synchronization. Direct file-system operations are only for bulk offline migration, cold init, and similar scenarios.
+> Consistent with [SY-FORMAT.md §0.5](./SY-FORMAT.md#05-when-to-readwrite-sy-directly-priority-order): **prefer HTTP API / MCP / CLI** for mutating data, so the Inkwell handles index synchronization. Direct file-system operations are only for bulk offline migration, cold init, and similar scenarios.
 
 Do not directly mutate encrypted-notebook persistent files. Raw file APIs reject reading, enumerating, or modifying encrypted-notebook directories. Offline inspection of protected content exposes ciphertext, although non-content metadata such as `conf.json` remains readable. Use the dedicated APIs after unlocking the notebook so encryption, authentication, and isolated indexes remain consistent.
 

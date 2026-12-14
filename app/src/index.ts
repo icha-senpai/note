@@ -234,7 +234,7 @@ export class App {
                             const {name, state} = data.data as { name: string, state: TKernelPluginState };
                             const plugin = this.plugins.find(p => p.name === name);
                             if (plugin) {
-                                plugin.kernel.state.code = state;
+                                plugin.inkwell.state.code = state;
                             }
                             break;
                         }

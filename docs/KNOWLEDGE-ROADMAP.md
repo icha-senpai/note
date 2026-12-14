@@ -1,5 +1,7 @@
 # Scribli knowledge roadmap
 
+See [release acceptance](RELEASE-ACCEPTANCE.md) for the requirement map, evidence and remaining checks.
+
 Approved direction, not a shipped feature list. The [database plan](DATABASE-ROADMAP.md) remains in scope. Notebooks, documents and blocks are first-class sources of knowledge, not implementation details of a database.
 
 ## Decisions
@@ -10,7 +12,7 @@ Approved direction, not a shipped feature list. The [database plan](DATABASE-ROA
 4. Typed, directional relationships connect notebooks, documents, blocks, assets, database records, Canvas and study material. Reuse one relationship model with reciprocal navigation and properties; respect notebook isolation in every projection.
 5. Pursue long-form, technical, academic and creative writing: manuscript and chapter management, focus and split views, metadata-safe source editing, custom layouts, citations, editorial comments and suggestions, track changes, writing goals, print layout and publication preparation.
 6. Start branching and proposed revisions now. Support independent alternatives, review against the original and current text, human or agent proposals, selective acceptance, conflict handling and recoverable history. Extend from text changes to structural and rich block editing without flattening native content.
-7. Functional parity across UI, HTTP and MCP is permanent for all meaningful product workflows. Share kernel rules, expose structured inputs and outputs, test across clients and document gaps. A rendering gesture need not have its own route. Authorization, redaction, encryption, previews and stale-write protection apply across clients.
+7. Functional parity across UI, HTTP and MCP is permanent for all meaningful product workflows. Share Inkwell rules, expose structured inputs and outputs, test across clients and document gaps. A rendering gesture need not have its own route. Authorization, redaction, encryption, previews and stale-write protection apply across clients.
 
 ## Delivery order
 
@@ -29,11 +31,26 @@ Interleave N, W and D with the shared services they need. Do not require complet
 
 Notebook configuration holds lifecycle, defaults and encryption settings. Document and block attributes are string-based, database values belong to records and views, and search indexes are rebuilt when notebooks reopen. None alone can own reusable typed defaults or durable relationship history. [Knowledge metadata](API-MCP-SURFACE.md#knowledge-properties-and-relationships) uses those native IDs and a notebook-specific event journal instead. It keeps shared field definitions separate from both existing custom attributes and database membership. Query results deduplicate indexed IDs before paging.
 
-Notebook, document and block types support parent templates, ordered fields, default values, semantic roles, list/grid property layouts and assignment previews. Computed properties use typed expressions with stable field references, per-object evaluation and historical replay. [Saved collections](API-MCP-SURFACE.md#structured-queries-and-collections) support typed filters, ordering, grouping, whole-result numeric summaries, drill-down and metadata history. The shared query currently scans the selected scope on demand. These features do not yet implement D4's incremental database calculation engine.
+Notebook, document and block types support parent templates, ordered fields, default values, semantic roles, list/grid property layouts and assignment previews. Computed properties use typed expressions with stable field references, per-object evaluation and historical replay. [Saved collections](API-MCP-SURFACE.md#structured-queries-and-collections) support typed filters, ordering, grouping, whole-result numeric summaries, drill-down and metadata history. The shared query scans the selected scope on demand. Separately, [native database formulas](API-MCP-SURFACE.md#typed-database-formulas) support incremental calculation for the last public database revision.
 
-[Collection automations](API-MCP-SURFACE.md#collection-automations) support explicit field assignments, direct-change triggers, manual impact previews, execution records and guarded undo. HTTP and MCP knowledge permissions are configurable independently in the desktop. [Resource identity](API-MCP-SURFACE.md#resource-identity) covers referenced boards, assets, databases and records, existing study cards and typed relationship records. Asset discovery parses native documents on demand. Permissions outside this service, scheduled execution and native database actions remain separate work.
+[Collection automations](API-MCP-SURFACE.md#collection-automations) support explicit field assignments, direct-change triggers, manual impact previews, execution records and guarded undo. HTTP and MCP knowledge permissions are configurable independently in the desktop. [Resource identity](API-MCP-SURFACE.md#resource-identity) covers referenced boards, assets, databases and records, existing study cards and typed relationship records. Asset discovery parses native documents on demand. See [native database actions](API-MCP-SURFACE.md#native-database-actions) for scheduling and activation.
 
 ## N and W - Workflow verification
+
+### W acceptance scope
+
+| Writing requirement | Verified workflow |
+| --- | --- |
+| Native and semantic editing | Edit native content and typed properties without replacing the source identity; review metadata-preserving changes and nested moves. |
+| Reusable and versioned content | Append or insert live and pinned passages, inspect usage, change source, select a retained version, recover an earlier pin after source loss and export resolved Markdown. |
+| Layouts | Inherit notebook writing defaults, override individual document settings and respect native Full width. |
+| Long-form writing and research | Assemble live and pinned sections, share citations, restore individual editions and produce offline proofs. |
+| Branching and review | Isolate visual drafts and resources, request local approval, filter discussions, reattach stale anchors and combine non-overlapping suggestions on one block. |
+| Selective restoration | Stage earlier file or snapshot text in a review branch, recover deleted passages under fresh IDs, and preserve unrelated edits and current attributes on acceptance. |
+
+The acceptance boundary is selective text and passage recovery, not a general merge of resource graphs or restoration of an entire workspace. Branch approvals remain local. See [local document branches](API-MCP-SURFACE.md#local-document-branches) for the HTTP and MCP contracts.
+
+### Notebook and writing surfaces
 
 | Desktop workflow | HTTP `/api/knowledge/call` and MCP `knowledge` | Permission | Coverage and limits |
 | --- | --- | --- | --- |

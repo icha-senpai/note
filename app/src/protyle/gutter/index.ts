@@ -1,4 +1,5 @@
 import {openBranches} from "../../history/branches";
+import {editReusableEmbed, showPassageUses} from "../render/reusableEmbed";
 import {
     hasClosestBlock,
     hasClosestByAttribute,
@@ -1587,6 +1588,14 @@ export class Gutter {
                 icon: "iconEdit",
                 label: window.scribli.languages.writingDiscussion,
                 click: () => openBranches(protyle.block.rootID, protyle.notebookId, "", block)
+            }).element);
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "embedInsertAfter", icon: "iconLink", label: window.scribli.languages.embedInsertAfter,
+                click: () => editReusableEmbed(protyle, undefined, block)
+            }).element);
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "embedUses", icon: "iconLink", label: window.scribli.languages.embedUses,
+                click: () => showPassageUses(protyle, block)
             }).element);
         }
         this.appendAddToDatabaseMenu(protyle, nodeElement);

@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {_electron} = require("playwright");
 
-// Run after build:markdown, with Playwright on NODE_PATH. No notebook kernel or installed app is required.
+// Run after build:markdown, with Playwright on NODE_PATH. No notebook inkwell or installed app is required.
 async function run() {
     const work = fs.mkdtempSync(path.resolve("../.tools/markdown-qa-"));
     const file = path.join(work, "Draft document.md");

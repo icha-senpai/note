@@ -1,12 +1,35 @@
 # Scribli Windows verification
 
+Use the [release acceptance checklist](RELEASE-ACCEPTANCE.md) for outstanding work. The runs below describe individual builds, not a cumulative pass for the current tree.
+
 This is a coverage map, not a claim that every workflow is complete. The Electron cases in `app/tests/electron/app-audit.spec.js` create temporary workspaces. The HTTP and MCP contracts and their client-specific names are in [API and MCP](API-MCP-SURFACE.md). The [database roadmap](DATABASE-ROADMAP.md) includes calculation benchmarks and their limits.
+
+## qa-acceptance - Windows x64 4.0.11
+
+2026-12-14, uncommitted working tree. This is a local candidate, not an installed or published release.
+
+- Inkwell `go test -tags "fts5 sqlcipher" ./...` passed all 17 packages with tests after correcting `TestRequestDiscovery` to check `checkpointID` on the database tool. The separate tagged `github.com/icha-senpai/note/third_party/forks/dejavu/...` suite passed, including cloud. Inkwell built with `-ldflags "-s -w"`.
+- The pnpm wrapper failed before execution with `ERR_PNPM_UNEXPECTED_STORE` (v10/v11). Used installed dependencies directly, without reinstalling: `node --import tsx --test "src/**/*.test.ts" "electron/**/*.test.js"` passed 144/144, `tsc -p tsconfig.typecheck.json` passed, `eslint .` reported 12 unused-variable warnings and no errors. Webpack production configs `webpack.config.js`, `webpack.desktop.js`, `webpack.export.js` and `webpack.markdown.js` passed. The latter three reported size recommendations.
+- One worker, separate background workspaces, trace off, both SDK and local Codex options enabled: 61/61 development in 4.7 minutes and 61/61 packaged in 5.1 minutes, 13 launches per run. Logs: `output/playwright/r3-dev.log` and `output/playwright/r4-packaged.log`.
+- Built using the local electron-builder 26.15.7 CLI with `--config electron-builder.yml --publish=never --win --x64 --config.directories.output=build/qa-acceptance`. Electron 44.10.0. The PE headers for Scribli and Inkwell are AMD64; product Scribli, company Scribli contributors. Packaged and development Inkwell SHA-256 `7f5688b21f2f2369abedaff430c363e74cdbab5c9981a23e8ba914f4596109f8`. Installer `app/build/qa-acceptance/scribli-4.0.11-win.exe` is 201920795 bytes, SHA-256 `8a6019bf7fe70e132f4f851aa2dfa895526f294f179d15364178df5bb17072e6`. Authenticode reports NotSigned for the installer and both executables. Tested `win-unpacked/Scribli.exe`, not NSIS installation or uninstallation.
+- `scripts/start-installed-scribli.ps1` now forwards `-Port`, checks for a busy port and waits for completed boot before reporting the version. Launched against `win-unpacked` from a separate disposable working directory on port 11328, verified parent and engine paths, start times and requested port, read `/Compatibility` from a copy of the prior-build notebook with sync disabled, and closed the fixture. The original document SHA-256 remained `2ae9e3bf55692fcac45615f0e7e2d1044ffc40e3d7a1d4b7583db4281713cd93`. This checks local startup and data compatibility, not a network traffic audit.
 
 ## Workflow coverage
 
+### Acceptance follow-up - development, 2026-12-14
+
+- A2/A4: `Database reciprocal replacements` and `Database memberships preserve` passed against the release-mode engine. MCP stale/replayed multi-row proposals, HTTP reciprocal field removal, cleanup refusal after placement, desktop membership unlink, preserved document text and reference, embedded checkbox total 0 to 1 and renamed formula input were exercised.
+- A5/A6: `Encrypted notebook templates`, `Record forms preserve` and `Project timeline reviews` passed. The encrypted case reopens after rename and follows a branch shortcut, updates a child source, retains the pin and checks both placements. Form and project cases cover three opening modes and reopened schedule, workload and time totals.
+- A7: `TestCombinedPrivateCheckout` used a separate Windows process and byte-compared all five resources, including the dashboard's separately encrypted header and body. Locked reads failed; reinjecting the fixture key recovered the original IDs and values. Old consent, checkout epoch, dashboard and retirement approvals were rejected. `TestPhaseBCheckoutEpochAndAudit`, `TestPhaseBRestorePanicRetiresEpoch` and `TestReceiptRecoveryRejectsCompetingEditsAndDamage` passed separately.
+- A9: `SCRIBLI_TEST_UIA=1` with `Database formulas preview live` passed (isolated foreground); `Canvas record pages` returned keyboard focus to search after Enter on retry. Windows i7-14700KF, tagged Go `-bench 'Benchmark(FormulaProjection|LinkedTotals|ReportWeeklyPivot)$' -benchtime=3x -benchmem -p 1`: at 1k/10k/50k rows one uncached formula averaged 1.03/11.47/55.07 ms and weekly pivots 0.47/4.13/26.71 ms. Three links per row at 1k/10k: indexed 5.84/58.64 ms vs linear 8.82/513.40 ms. These are in-memory operations, not UI response times.
+
+- A1/A3: tagged Go `TestCanvasPublicationChecksDisk`, `TestCanvasStyleConcurrentChanges`, `TestCanvasToolCreateAndEmbedDoesNotWriteWhenEmbedTargetMissing`, `TestKeepEncryptedDatabaseHistory`, `TestKnowledgeChannelParity` and `TestNativeToolsDeclareEffectMetadata` passed. Rebuilt Inkwell and app, typecheck and targeted lint passed. Background Electron `Dashboard pins reports|keep private Canvas originals` passed 2/2 with stale/replayed retirement, surviving alias and locked deletion checks.
+- A8: `node scripts/study-compat.cjs app/build/qa-inkwell/win-unpacked/resources/inkwell/Inkwell.exe --checked-prior` (prior SHA-256 `0350e13ed8e884146a6c5d21e11de333e8b30e892b82468b2bf273f3d58d2448`) read old data byte-for-byte then failed at prior preview with `cloud file ID mismatch`. Repeating with `--expect-id-refusal` passed: both devices' native study hashes and every local-provider file remained identical to their pre-refusal states. This is not a two-way pass.
+- A10: background `Local OpenAI connector` passed with both `SCRIBLI_TEST_CONNECTOR_CLIENT` and `SCRIBLI_TEST_CODEX` (absolute path to Codex CLI 0.178.0-alpha.5 from Windows package 26.1212.2500.0). The latter uses `app-server` with disposable CODEX_HOME, local-only model provider and ephemeral threads, no inference turn. Verified matching tool names, test document create/edit/read, document-only discovery, scoped search, digest and rejection after desktop revocation. No personal profile or hosted ChatGPT test.
+
 | Area | Evidence to run or inspect | Boundary |
 | --- | --- | --- |
-| W | Native branch discussion, structural branch edits, reusable passages, writing layouts and Writing desk Electron cases | Branch approval remains local. Manuscript research sources are manuscript-scoped. |
+| W | [Writing acceptance scope](KNOWLEDGE-ROADMAP.md#w-acceptance-scope), `TestSelectedBranchSuggestions`, native branch discussion, selective history, reusable passage placement, writing layouts and Writing desk Electron cases | Branch approval remains local. Deleted passages receive fresh IDs. Manuscript research sources are manuscript-scoped. |
 | N | Notebook workspace, inbox, templates, removed notebook recovery, tasks and health Electron cases | Filing creates an independent document, not a synchronized copy. Restoration does not merge an occupied destination. |
 | D1-D2 | Database schema, validation, bulk edit, presentation, saved columns, saved view queries and placement Electron cases; `TestViewColumnsPreserveNativeLayout`, `TestViewQueryPreservesSavedConditions`, `BenchmarkDatabaseRoundTrip` | Column metadata preservation covers table, calendar, gallery and kanban; desktop column reordering and visibility are checked in a table. Reviewed filters cover scalar fields. Tests compare native rendering, HTTP and MCP, including omitted settings, explicit clears, stale plans, sensitive text and byte-exact undo. Timings are not whole-window latency. |
 | D3-D4 | Reciprocal replacements, linked totals, formulas; `TestRelationPairInterrupted`, `TestRelationPairStaleSource`, `BenchmarkLinkedTotals` | Computed template retrieval is not covered by the numeric benchmark. |
@@ -35,15 +58,67 @@ The reusable passage Electron case saves a document containing one live passage 
 
 The nested workspace kit Electron workflow installs Projects and Tasks under an existing document without changing its bytes. It rejects another notebook's parent, a removed parent selection and a stale parent title, then reopens an encrypted child after locking. `TestNewKitInterruptedAfterDocument` checks root and child recovery against a competing edit and verifies that resuming leaves the published document byte-for-byte intact.
 
+## Writing verification - 4.0.11 Windows x64
+
+The `qa-writing` candidate passed the tagged Go suite, 141 frontend tests, TypeScript and production builds. ESLint reported 15 warnings and no errors. The packaged kernel matched the development kernel (SHA-256 `19282143294380d894604f7e5fe0b836375605ffd7abe705cbcfbd85d061d2a9`). The unsigned installer SHA-256 was `74455117a6940c097ce3fac7e716f2956e41eb58eb6691accfe9c778e4ff5200`. Testing used the unpacked executable, not an installation over an existing copy.
+
+The full packaged Electron run passed 57 of 60 cases. Selective history compared exported Markdown whose attribute order varied. The revised assertion checks the saved `.sy` bytes before approval. Two Writing desk cases observed an extra character in an author or byline; the cause was not established. Added assertions check the input and first saved value separately from restoration. All three cases then passed twice against the same executable. The second full run was stopped before completion; these results are not a single clean 60-case run.
+
+## Background session verification - 4.0.11 Windows x64
+
+The `qa-sessions` packaged audit passed 60/60 in one 4.8-minute run with native UI Automation disabled. There were 12 Electron launches: 45 cases reused one process, five private-notebook cases reused a second, and ten cases ran independently. The 50 shared cases recorded 50 distinct notebook IDs. No native focus events appeared in retained logs. The separate isolated-mode check passed one ordinary and one encrypted case in two processes. This run included both Writing desk checks and the byte-based history assertion described above. It does not exercise foreground-only native accessibility.
+
+## Inkwell rename - 4.0.11 Windows x64
+
+The `qa-inkwell` candidate passed the tagged Go suite, 144 frontend tests, typechecking and production builds. `resources/inkwell/Inkwell.exe` matched the local build (SHA-256 `0350e13ed8e884146a6c5d21e11de333e8b30e892b82468b2bf273f3d58d2448`). Four background packaged workflows passed: branch discussion, snapshot viewer, encrypted templates and the document/Canvas audit including legacy sync fields and workspace version. This was not a full desktop run or an installer upgrade test.
+
+Use a short output directory on Windows. The first Canvas run reported `ERR_FILE_NOT_FOUND` for a raw SVG with a 263-character fixture path. All four tests passed with a shorter path on the same package.
+
+## Connected workflows - focused development checks
+
+Seven modified background Electron workflows passed across focused runs and reruns, not a single packaged audit: spatial graph and record navigation, reusable passage repair, notebook health paging, study history, local OpenAI consent, private Canvas branches, and Canvas shapes and connectors. Initial failures exposed a picker locator issue, a Canvas select input reaching the editor, and notebook-scoped database creation writing to shared storage. The final private workflow verifies ciphertext, no shared copy, duplicate refusal, HTTP creation, MCP discovery, database card placement, closed-notebook refusal and recovery after unlock. This does not inspect or migrate pre-existing workspaces.
+
+Five focused tagged Go tests passed: `TestScopedDatabaseCreation`, `TestCanvasForkIdentityAndPrecision`, `TestCanvasGraphGuardAndDiscovery`, `TestStudyReloadAndHistory` and `TestStudyDivergentReviewPreview`. TypeScript and targeted lint passed with three unused-parameter warnings in the Canvas renderer. Inkwell and both frontend bundles built; the desktop bundle reported three warnings. No full regression run or new installer in this batch. The connector was verified locally, not against a hosted client. Study comparison identifies divergent reviews but does not reconcile conflicting offline schedules.
+
+## Offline study reconciliation - focused checks
+
+`TestStudyOfflineReconciliation` creates separate device repositories, forces identical modification times for different ratings, exercises upload refusal, automatic sync (folder and loopback S3) or manual download (loopback WebDAV), then checks verified generations, schedule-choice binding, history union, stale rejection and byte-exact undo. `TestStudySnapshotCompatibility` checks old and new repository IDs; it does not certify older executables against new snapshots. `TestStudyDivergentReviewPreview` checks conflicting review identities and opaque log fields. These passed along with `TestStudyBackupRollbackAndLegacySync` and `TestNativeToolsDeclareEffectMetadata`. The focused Electron study workflow passed with MCP preview, HTTP rejection of an unreviewed schedule change, desktop selection invalidation and merge, and unchanged source bytes. This was not a full packaged run.
+
+## Database and dashboard recovery - focused checks
+
+`TestRebuildEncryptedCheckpointFromHistory` verifies locked and plaintext refusal, no overwrite of competing bytes, preservation of high-precision extensions and an encrypted rebuilt payload. `TestPrivateDashboardCopy` distinguishes header listing from full body verification after same-size corruption. The focused dashboard Electron case exercises shared checkpoint aliases, stale repair plans, exact live and historical recovery, unchanged live bytes, and damage reporting without recalculating a frozen dashboard. The spatial Canvas case also passed. The tagged snapshot transfer, checkpoint retention and recovery, MCP request discovery, channel parity and effect checks passed. These are development checks, not a packaged regression result.
+
+## Canvas record placement - focused checks
+
+`TestCanvasRecordPlacement` checks stable placement IDs, extension preservation, notebook identity and refusal to redirect native relationships. `TestCanvasPublicationChecksDisk` supplies a competing generation after the initial read and verifies its exact bytes survive both stale replacement and duplicate creation. These checks, graph validation, concurrent styles and MCP effects passed. The background spatial, private branch and connector Electron workflows passed together against the development build, including desktop record selection, MCP replacement, encrypted storage, locked refusal and unchanged source database revision. Large-result paging and external editors that ignore file locks were not exercised.
+
+## Canvas record paging - focused checks
+
+Three background Electron workflows passed together against rebuilt development app and Inkwell binaries. The paging fixture used 101 records and one missing database, continued an MCP scan over HTTP, then added a 102nd record. Stale placement left the board revision unchanged. The desktop rejected stale paging, refreshed and linked a second-page record. Spatial replacement and private discovery before and after notebook closure also passed. The initial run used an outdated Electron app bundle; `build:desktop` alone does not rebuild `stage/build/app`. TypeScript, targeted ESLint, record placement, Canvas action and MCP effect checks passed. This is not a packaged run or a large-notebook latency benchmark.
+
+## Local connector SDK verification
+
+The Full MCP extension passed the isolated Electron workflow with the SDK client enabled. The client read a document through the full connection. The workflow compared all pages of tool definitions against `/mcp`, created and updated a disposable document through `/mcp/openai`, read the edit back through `/mcp`, switched back to the two-tool catalog and checked replacement and lock revocation. `TestFullMCPDesktopConsent` covers desktop-only issuance, Manage eligibility, ambiguous scope rejection and downgrade revocation. This verifies catalog parity, not execution of every tool.
+
+`TestDocumentConnectorNeverWidensScope` and `TestLocalConnectorConsent` passed, including the multibyte search boundary. The isolated `Local OpenAI connector` Electron workflow passed with a separate official MCP Go SDK client process for both notebook and document consent. It checked discovery, annotations, schema presence, JSON/text agreement, citation identity and the returned Markdown digest. The direct HTTP assertions also checked replacement, explicit revocation and notebook lock. This tests the local protocol, not Codex, ChatGPT or an OpenAI-hosted request.
+
+To include the client in an Electron run, build `go build -o ../output/playwright/connector-client.exe ./mcp/testdata/connector-client.go` from `inkwell`, then set `SCRIBLI_TEST_CONNECTOR_CLIENT` to that executable's absolute path for the test process. Without this setting the direct HTTP checks still run. The fixture uses disposable grants over stdin and requires no account.
+
 ## Reproducing the desktop run
+
+The audit defaults to background Electron with one Playwright worker. The boot and main test windows stay hidden, the renderer uses offscreen painting, and CDP supplies page focus without requesting native keyboard focus. The harness checks that the main window is hidden, unfocused and non-focusable. These settings require the isolated test profile, workspace and configuration directory. Normal desktop launches do not use them. Old packages without background support are refused rather than silently opening a foreground window.
+
+Tests opting into `share: true` reuse an ordinary or encrypted Electron/Inkwell pair within the worker. Each has a separate test name, result, temporary notebook and artifact directory. Between cases the helper clears request routes, closes test notebooks, reloads the renderer and opens a neutral document. Shared cases point to process logs via `session.json`. A failed worker closes its sessions; subsequent cases start fresh. Workspace-wide resources such as shared boards and study decks can outlive a notebook, so opt in only when a case does not require fresh global state. Snapshot initialization, recovery, scheduled jobs and other global fixtures retain independent processes.
+
+Set `SCRIBLI_TEST_ISOLATED=1` to launch a fresh process and workspace per test, still offscreen. Set `SCRIBLI_TEST_FOREGROUND=1` only when intentionally inspecting visible windows. `SCRIBLI_TEST_UIA=1` opts the native accessibility case into a separate foreground launch even if other tests run offscreen. Leave both foreground options unset when working in other windows. The audit timeout is 15 minutes, not a per-test delay.
 
 For a Windows accessibility check, set `$env:SCRIBLI_TEST_UIA = "1"` for the `Database formulas preview live` case and unset it afterwards. This enables renderer accessibility for that test and uses Windows PowerShell UI Automation against only the launched Electron window. It checks distinct live and historical pivot button names, keyboard focusability, the Invoke action, calculation disclosure state before and after Enter, and the live-only record action. This does not exercise speech output in Narrator or NVDA.
 
-Build the kernel with `fts5 sqlcipher` and the frontend with `pnpm build`. Package with `pnpm run dist --win --x64` in `app` using a fresh output directory. Keep publishing disabled. Use the packaged `win-unpacked\Scribli.exe` for smoke testing, **not** the installer. Run the following from the repository root with Playwright available, selecting the actual output directory:
+Build Inkwell with `fts5 sqlcipher` and the frontend with `pnpm build`. Package with `pnpm run dist --win --x64` in `app` using a fresh output directory. Keep publishing disabled. Use the packaged `win-unpacked\Scribli.exe` for smoke testing, **not** the installer. Run the following from the repository root with Playwright available, selecting the actual output directory:
 
 ```powershell
-$env:SCRIBLI_TEST_EXECUTABLE = (Resolve-Path 'app\build\qa-isolated\win-unpacked\Scribli.exe').Path
-$out = "output/playwright/desktop-$([guid]::NewGuid())"
+$env:SCRIBLI_TEST_EXECUTABLE = (Resolve-Path 'app\build\qa-acceptance\win-unpacked\Scribli.exe').Path
+$out = "output/playwright/iw-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 try {
     npx playwright test --config app/tests/electron/playwright.config.js --global-timeout 900000 --reporter=list --trace off --output $out
 } finally {

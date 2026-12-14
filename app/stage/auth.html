@@ -607,7 +607,7 @@
             this.src = `/api/system/getCaptcha?v=${new Date().getTime()}`
         })
 
-        // Keep the auth page connected so a non-resident kernel does not exit.
+        // Keep the auth page connected so a non-resident Inkwell does not exit.
         const ws = new WebSocket((window.location.protocol === 'https:' ? 'wss' : 'ws') + '://' + window.location.host + '/ws?app=scribli' + Math.random().toString(36).substring(8) + '&id=auth&type=auth')
         ws.onmessage = (event) => {
             const data = JSON.parse(event.data);

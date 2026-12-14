@@ -189,6 +189,8 @@ export const openNotebookWorkspace = (box: string, documentID = "") => {
             resource: lang.workspaceMissing, external: lang.workspaceExternal, isolated: lang.workspaceIsolated,
             formula: lang.collectionError, shortcut: lang.workspaceBroken, endpoint: lang.workspaceEndpoint,
             duplicate: lang.workspaceDuplicate,
+            passage: lang.workspacePassage, pin: lang.workspacePin, canvasGraph: lang.workspaceCanvasGraph,
+            canvasTarget: lang.workspaceCanvasTarget, canvasLink: lang.workspaceCanvasLink,
         };
         health.replaceChildren();
         health.scrollTop = 0;
@@ -251,7 +253,7 @@ export const openNotebookWorkspace = (box: string, documentID = "") => {
                         item.after(links);
                         item.setAttribute("aria-expanded", "true");
                     });
-                } else if (["resource", "external", "isolated", "duplicate"].includes(issue.kind)) {
+                } else if (["resource", "external", "isolated", "duplicate", "passage", "pin", "canvasGraph", "canvasTarget", "canvasLink"].includes(issue.kind)) {
                     go({id: issue.object, title: "", kind: "block"});
                 } else go({id: issue.object, title: "", kind: "metadata"});
             });

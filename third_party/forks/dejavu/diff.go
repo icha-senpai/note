@@ -17,6 +17,8 @@
 package dejavu
 
 import (
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/icha-senpai/note/third_party/forks/dejavu/entity"
@@ -140,6 +142,9 @@ func (repo *Repo) diffIndex(leftIndex, rightIndex *entity.Index) (ret *LeftRight
 func equalFile(left, right *entity.File) bool {
 	if left.Path != right.Path {
 		return false
+	}
+	if strings.HasPrefix(left.Path, "/storage/riff/") && len(left.Chunks) > 0 && len(right.Chunks) > 0 {
+		return left.Size == right.Size && slices.Equal(left.Chunks, right.Chunks)
 	}
 	if left.Updated/1000 != right.Updated/1000 { // Improve data sync file timestamp comparison
 		return false

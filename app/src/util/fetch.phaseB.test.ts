@@ -12,7 +12,7 @@ const deferred = <T>() => {
 
 const fixture = () => {
     let next: () => Promise<any>;
-    let kernelErrors = 0;
+    let inkwellErrors = 0;
     let initializedEpoch = "";
     const exports: any = {};
     const source = readFileSync("src/util/fetch.ts", "utf8");
@@ -24,7 +24,7 @@ const fixture = () => {
                 case "../constants": return {Constants: {}};
                 case "electron": return {ipcRenderer: {send: (): void => undefined}};
                 case "./processMessage": return {processMessage: (response: any) => response.code === 0 && response};
-                case "./kernelFault": return {kernelError: () => kernelErrors++};
+                case "./inkwellFault": return {inkwellError: () => inkwellErrors++};
                 case "./workspaceEpoch": return {
                     initializeWorkspaceEpoch: (value: string) => { initializedEpoch = value; },
                     workspaceRequest: () => next(),
@@ -42,7 +42,7 @@ const fixture = () => {
     return {
         api: exports,
         setFetch: (fn: () => Promise<any>) => { next = fn; },
-        kernelErrors: () => kernelErrors,
+        inkwellErrors: () => inkwellErrors,
         epoch: () => initializedEpoch,
     };
 };
@@ -80,7 +80,7 @@ test("strict persistence rejects nonzero, network, JSON and abort failures", asy
         await assert.rejects(f.api.fetchPostStrict("/api/transactions", {}));
         await assert.rejects(f.api.drainPendingRequests(sequence), /request failed/);
         if (mode === "network" || mode === "json") {
-            assert.equal(f.kernelErrors(), 1);
+            assert.equal(f.inkwellErrors(), 1);
         }
     }
 });

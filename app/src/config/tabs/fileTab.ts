@@ -10,7 +10,7 @@ import {genButtonHtml, genNumberInputHtml} from "../render/render";
 import {setNoteBook} from "../../util/pathName";
 import {getAllModels} from "../../layout/getAll";
 
-const isMobileKernelContainer = () =>
+const isMobileInkwellContainer = () =>
     ["android", "ios", "harmony"].includes(window.scribli.config.system.container);
 
 const genNotebookSavePathHtml = (
@@ -142,7 +142,7 @@ const registerFileNewDocumentGroup = (tab: SettingTabBuilder) => {
         ],
     });
 
-    if (isMobileKernelContainer()) {
+    if (isMobileInkwellContainer()) {
         const shorthandTitle = window.scribli.languages.fileTree26;
         const shorthandDesc = window.scribli.languages.fileTree27;
         group.composite({

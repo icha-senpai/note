@@ -106,6 +106,13 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
     <div role="status"></div>
     <div class="block__icons">
         <label><input type="checkbox" class="b3-switch"> ${lang.branchOnlyChanges}</label>
+        <select class="b3-select" data-threads aria-label="${lang.branchThreadFilter}">
+            <option value="">${lang.branchAllBlocks}</option>
+            <option value="open">${lang.branchOpenThreads}</option>
+            <option value="suggest">${lang.branchSuggestions}</option>
+            <option value="stale">${lang.branchStaleThreads}</option>
+            <option value="closed">${lang.branchClosedThreads}</option>
+        </select>
         <span class="fn__flex-1"></span>
         <button class="b3-button b3-button--text" data-action="close">${lang.close}</button>
         <button class="b3-button b3-button--outline" data-action="save">${lang.branchSave}</button>
@@ -121,6 +128,7 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
     const list = root.querySelector<HTMLElement>(".history__branch-list");
     const status = root.querySelector("[role=status]");
     const onlyChanges = root.querySelector<HTMLInputElement>(".b3-switch");
+    const threadFilter = root.querySelector<HTMLSelectElement>("[data-threads]");
     const button = (action: string) => root.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
     let result: BranchResult;
     let busy = false;
@@ -166,7 +174,7 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
         activity.hidden = !result.activity?.length;
         activity.querySelector("ol").replaceChildren(...(result.activity || []).slice().reverse().map(event => {
             const item = document.createElement("li");
-            const label = event.action === "approve" ? lang.branchApprovalRecorded : event.action;
+            const label = event.action === "approve" ? lang.branchApprovalRecorded : event.action === "history" ? lang.branchHistoryRecorded : event.action;
             item.textContent = `${new Date(event.at).toLocaleString()} - ${event.source} - ${label}`;
             if (event.blocks?.length) item.textContent += ` (${event.blocks.join(", ")})`;
             return item;
@@ -176,6 +184,11 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
         const parents = new Map(live.map(item => [item.id, item.currentParent]));
         const containers = live.filter(item => /^Node(List|ListItem|SuperBlock|Blockquote|Callout):/.test(item.kind));
         for (const row of rows) {
+            const filter = threadFilter.value;
+            if (filter && !edits.has(row.id) && !row.threads?.some(t => {
+                if (filter === "closed") return t.state !== "open";
+                return t.state === "open" && (filter === "open" || (filter === "suggest" && t.kind === "suggest") || (filter === "stale" && t.stale));
+            })) continue;
             if (onlyChanges.checked && row.state === "unchanged" && !edits.has(row.id) && !row.threads?.length) continue;
             const fresh = row.id.startsWith("draft:");
             const draft = edits.get(row.id) || {action: row.action || "update", format: row.format || "text",
@@ -343,10 +356,10 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
                 section.append(controls);
             }
             if (!fresh && row.action !== "insert" && (row.current || row.threads?.length)) {
-                section.append(branchDiscussion(row, !!archived(), discussion === row.id, async change => {
+                section.append(branchDiscussion(row, !!archived(), !!filter || discussion === row.id, async (change, ids) => {
                     if (edits.size) return;
                     discussion = row.id;
-                    await run("discuss", {block: row.id, discussion: change});
+                    await run("discuss", {block: row.id, discussion: change, selected: ids});
                 }));
             }
             list.append(section);
@@ -387,6 +400,7 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
             }
             if (closed) return false;
             if (action !== "discuss") discussion = focusBlock;
+            if (data.branch !== result?.branch) threadFilter.value = "";
             result = data;
             select.replaceChildren(...Object.entries(data.branches).map(([id, label]) =>
                 new Option(data.archived[id] ? `${lang.branchArchive}: ${label}` :
@@ -398,7 +412,7 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
             status.textContent = data.checkpoint ? `${lang.branchCheckpointSaved}: ${data.checkpoint}` : "";
             render();
             if (focusBlock && !data.branch) name.focus();
-            if (discussion) {
+            if (discussion && !threadFilter.value) {
                 const panel = list.querySelector<HTMLDetailsElement>(".branch-discussion[open]");
                 if (panel) {
                     panel.scrollIntoView({block: "nearest"});
@@ -423,7 +437,10 @@ export const openBranches = (documentID: string, notebook: string, initialBranch
     };
     name.oninput = update;
     select.onchange = () => run("refresh");
-    onlyChanges.onchange = render;
+    threadFilter.onchange = onlyChanges.onchange = () => {
+        selected.clear();
+        render();
+    };
     button("close").onclick = close;
     for (const action of ["create", "refresh", "save", "rename", "duplicate", "reject", "request"]) button(action).onclick = () => run(action);
     button("archive").onclick = () => run(archived() ? "restore" : "archive");

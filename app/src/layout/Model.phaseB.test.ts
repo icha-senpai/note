@@ -37,7 +37,7 @@ test("stale socket callbacks are inert and main reconnect does not repeat boot c
                     notifyWorkspaceEpochMismatch: () => calls.push("mismatch"),
                 };
                 case "../util/processMessage": return {processMessage: (value: any) => value};
-                case "../util/kernelFault": return {kernelError: () => calls.push("error")};
+                case "../util/inkwellFault": return {inkwellError: () => calls.push("error")};
                 case "../util/reloadSync": return {reloadSync: () => calls.push("reload")};
                 default: return {};
             }

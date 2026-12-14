@@ -11,7 +11,7 @@ export interface BranchThread {
     messages: Array<{source: string; time: string; operation: string; text: string}>;
 }
 
-export const branchDiscussion = (row: BranchRow, archived: boolean, open: boolean, submit: (change: object) => Promise<void>) => {
+export const branchDiscussion = (row: BranchRow, archived: boolean, open: boolean, submit: (change: object, selected?: string[]) => Promise<void>) => {
     const l = window.scribli.languages;
     const details = document.createElement("details");
     details.className = "branch-discussion";
@@ -61,6 +61,15 @@ export const branchDiscussion = (row: BranchRow, archived: boolean, open: boolea
             action(details, l.writingComment, "comment");
             if (row.state === "unchanged" && row.baseFormat !== "native") action(details, l.writingSuggest, "suggest");
         }
+        const selected = new Set<string>();
+        const stage = document.createElement("button");
+        stage.className = "b3-button b3-button--outline";
+        stage.disabled = true;
+        stage.textContent = l.branchStageSelected;
+        stage.onclick = () => submit({operation: "stage_selected"}, Array.from(selected));
+        const batch = !archived && row.state === "unchanged" &&
+            row.threads?.filter(t => t.kind === "suggest" && t.state === "open" && !t.stale).length > 1;
+        if (batch) details.append(stage);
         for (const t of row.threads || []) {
             const thread = document.createElement("article");
             const state = document.createElement("strong");
@@ -70,6 +79,19 @@ export const branchDiscussion = (row: BranchRow, archived: boolean, open: boolea
             quote.textContent = t.quote;
             thread.append(state, quote);
             if (t.kind === "suggest") {
+                if (batch && t.state === "open" && !t.stale) {
+                    const label = document.createElement("label");
+                    const check = document.createElement("input");
+                    check.type = "checkbox";
+                    check.onchange = () => {
+                        if (check.checked) selected.add(t.id);
+                        else selected.delete(t.id);
+                        stage.disabled = selected.size === 0;
+                        stage.textContent = `${l.branchStageSelected} (${selected.size})`;
+                    };
+                    label.append(check, l.branchIncludeSuggestion);
+                    thread.append(label);
+                }
                 const proposed = document.createElement("ins");
                 proposed.textContent = t.replacement || l.writingDeletion;
                 thread.append(proposed);

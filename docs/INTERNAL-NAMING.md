@@ -10,7 +10,7 @@ These families are not permanent exceptions. They need staged migrations because
 | --- | --- |
 | Legacy frontend global | Removed from Scribli-owned frontend startup and export HTML. Plugins/snippets should use `window.scribli`; do not reintroduce the old global without a deliberate compatibility decision. |
 | Scribli MIME and clipboard markers | MIME, clipboard, export, and paste formats can affect copied content and external integrations. The app writes Scribli clipboard formats now and keeps read fallback only where deliberately tested. |
-| `github.com/icha-senpai/note/kernel` | Current Scribli Go module path and import root. Keep new kernel imports under this path. |
+| `github.com/icha-senpai/note/inkwell` | Current Scribli Go module path and import root. Keep new Inkwell imports under this path. |
 | Inherited workspace metadata paths | Workspace and notebook metadata folders. Migrate only with backups, upgrade code, downgrade expectations, and tests. |
 | `/api/*` endpoint names inherited from upstream | Public API and plugin compatibility surface. Add Scribli endpoints or payload aliases before removing old names. |
 | Plugin event/API names | Third-party plugins can depend on them. Scribli-owned plugin APIs should use Scribli names; old names require an explicit compatibility reason and tests before being kept. |
@@ -37,15 +37,23 @@ Classify every legacy name before changing it.
 6. Never infer safety from a name alone. Check reads/writes, JSON serialization, route registration, IPC registration, and plugin/docs exposure.
 7. When adding an alias, choose explicit names such as `scribli` or `Scribli`, not ambiguous compatibility wrappers.
 
+## Inkwell compatibility
+
+The desktop launches `resources/inkwell/Inkwell.exe` and the engine writes `inkwell.log`. The source directory is `inkwell/`. Do not move old workspaces or overwrite historical logs. The `scribli` command remains an installer-created CLI alias.
+
+Existing workspace discovery and version comparisons use the stored `kernelVersion` key. Keep that key, the `_kernel` translation namespace, authentication issuer and audience, branch origin, MCP runtime values and existing WebSocket message names stable. These are contracts, not executable names. Sync info exposes `inkwell` and `inkwells` alongside `kernel` and `kernels`.
+
+Plugins can use `inkwell.js`, the `inkwells` target list, `plugin.inkwell` and `inkwell-plugin-state-change`. Old `kernel.js` and `kernels` manifests remain readable when the new entries are absent. The old plugin property and event refer to the same instance. Keep legacy plugin JSON and declaration types compatible.
+
 ## Go Module Path
 
-The kernel module path is detached from upstream and owned by this repository:
+The Inkwell module path is detached from upstream and owned by this repository:
 
 ```text
-github.com/icha-senpai/note/kernel
+github.com/icha-senpai/note/inkwell
 ```
 
-New kernel imports should use `github.com/icha-senpai/note/kernel/...`. Do not reintroduce the inherited upstream kernel import root.
+New Inkwell imports should use `github.com/icha-senpai/note/inkwell/...`. Do not reintroduce the inherited old backend import root.
 
 ## Local Go Forks
 
@@ -63,7 +71,7 @@ The following upstream-owned Go modules have local Scribli forks under `third_pa
 | `logging` | `github.com/icha-senpai/note/third_party/forks/logging` |
 | `riff` | `github.com/icha-senpai/note/third_party/forks/riff` |
 
-The kernel resolves these forks with committed local `replace` rules. Do not point them back to inherited upstream module paths unless Boss explicitly asks for an upstream comparison or temporary diagnostic. The sqlite fork owns the `scribli` FTS tokenizer used by kernel search indexes.
+Inkwell resolves these forks with committed local `replace` rules. Do not point them back to inherited upstream module paths unless Boss explicitly asks for an upstream comparison or temporary diagnostic. The sqlite fork owns the `scribli` FTS tokenizer used by Inkwell search indexes.
 
 ## Remaining Upstream-Owned Go Dependencies
 
@@ -76,7 +84,7 @@ Do not fork every remaining inherited upstream dependency solely because of its 
 | Is it stale, unmaintained, or vulnerable? | Upgrade, replace, or fork based on the specific risk. |
 | Does Scribli need independent behavior? | Fork with a clear reason and document the local divergence. |
 
-Temporary local dependency testing for modules that are not already under `third_party/forks/` can use `replace` in `kernel/go.mod`, but do not commit that temporary replace.
+Temporary local dependency testing for modules that are not already under `third_party/forks/` can use `replace` in `inkwell/go.mod`, but do not commit that temporary replace.
 
 ## Review Checklist
 
@@ -87,4 +95,4 @@ Before renaming a legacy identifier:
 - Check whether it appears in `docs/WORKSPACE.md`, `docs/SY-FORMAT.md`, or `docs/API.md`.
 - Add tests for aliases or migrations.
 - Update user-visible docs only after behavior matches the wording.
-- Run the relevant frontend, kernel, or packaging verification for the touched surface.
+- Run the relevant frontend, Inkwell, or packaging verification for the touched surface.

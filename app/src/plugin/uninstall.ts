@@ -20,9 +20,9 @@ export const uninstall = (app: App, name: string, isReload: boolean) => {
                 console.error(`plugin ${plugin.name} onunload error:`, e);
             }
             try {
-                plugin.kernel.destroy();
+                plugin.inkwell.destroy();
             } catch (e) {
-                console.error(`plugin ${plugin.name} kernel destroy error:`, e);
+                console.error(`plugin ${plugin.name} inkwell destroy error:`, e);
             }
             if (!isReload) {
                 try {

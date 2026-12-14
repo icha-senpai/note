@@ -14,6 +14,7 @@ export interface DashboardData {
     dashboardCopy?: DashboardCopy;
     dashboardCopies?: DashboardCopy[];
     damagedCopies?: number;
+    damagedCopyIDs?: string[];
     plan?: string;
     revision: string;
     workspace: {widgets?: Widget[]; layout?: string; compact?: boolean; accent?: string};
@@ -109,6 +110,27 @@ export const showDashboard = async (main: HTMLElement, at: string, load: (action
     const save = button(editor, lang.dashboardKeep, () => refresh("save_dashboard"));
     save.hidden = true;
     let plan = "";
+    const audit = add(controls, "small");
+    audit.setAttribute("role", "status");
+    const verify = button(controls, lang.dashboardVerify, async () => {
+        verify.disabled = true;
+        audit.textContent = lang.loading;
+        try {
+            const result = await load("dashboard_copies", {verifyCopies: true});
+            const damaged = result.damagedCopies || 0;
+            audit.className = damaged ? "ft__error" : "";
+            audit.textContent = [
+                `${lang.reportVerifiedCopies}: ${result.dashboardCopies?.length || 0}`,
+                `${lang.reportDamagedCopies}: ${damaged}`,
+                ...(result.damagedCopyIDs || []).map(id => id.slice(0, 12)),
+            ].join(" / ");
+        } catch (error) {
+            audit.textContent = error.message;
+        } finally {
+            verify.disabled = false;
+        }
+    });
+    verify.hidden = true;
     const list = async (selected = "") => {
         const result = await load("dashboard_copies", {});
         copies.replaceChildren(new Option(lang.widgetLatest, ""));
@@ -117,7 +139,9 @@ export const showDashboard = async (main: HTMLElement, at: string, load: (action
         }
         copies.value = selected;
         copies.hidden = copies.options.length < 2;
-        if (result.damagedCopies) add(controls, "small", `${lang.reportCheckpointUnavailable}: ${result.damagedCopies}`).className = "ft__error";
+        verify.hidden = copies.hidden && !result.damagedCopies;
+        audit.className = result.damagedCopies ? "ft__error" : "";
+        audit.textContent = result.damagedCopies ? `${lang.reportCheckpointUnavailable}: ${result.damagedCopies}` : "";
     };
     const format = new Intl.NumberFormat(undefined, {maximumSignificantDigits: 10});
     const display = (n?: number) => n === undefined ? "--" : format.format(n);
@@ -162,7 +186,7 @@ export const showDashboard = async (main: HTMLElement, at: string, load: (action
             }
             main.querySelectorAll("[data-widget]").forEach(el => el.remove());
             const definitions = result.workspace.widgets || [];
-            controls.hidden = !definitions.length && copies.hidden;
+            controls.hidden = !definitions.length && copies.hidden && verify.hidden;
             editor.hidden = !manage || !!at || !definitions.length;
             sources.clear();
             for (const item of definitions) {

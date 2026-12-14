@@ -1,6 +1,7 @@
 import {Dialog} from "./dialog";
 import {databaseActions} from "./databaseActions";
 import {databaseTransfer, type TransferResult} from "./databaseTransfer";
+import {reviewRemoval} from "./databaseRemoval";
 import {databaseKits, type KitResult} from "./databaseKits";
 import {databaseProject, type Project, type ProjectTime} from "./databaseProject";
 import {editRecordLayout, openRecordPage} from "./databaseRecord";
@@ -145,7 +146,7 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
         el.onclick = run;
         return el;
     };
-    const request = async (action: string, args: object): Promise<{checkpoint: Checkpoint; checkpointAudit: CheckpointAudit; spatial: Spatial; kit: KitResult; objects: Entry[]; fields: Array<{id: string; name: string}>; total: number; database: Description; batch: BatchResult; report: Report; project: Project; timeLog: ProjectTime; revision: string; workspace: {widgets?: Widget[]}}> => {
+    const request = async (action: string, args: object): Promise<{retention: {plan: string; remaining: number; bytes: number}; checkpoint: Checkpoint; checkpointAudit: CheckpointAudit; spatial: Spatial; kit: KitResult; objects: Entry[]; fields: Array<{id: string; name: string}>; total: number; database: Description; batch: BatchResult; report: Report; project: Project; timeLog: ProjectTime; revision: string; workspace: {widgets?: Widget[]}}> => {
         const response = await fetchSyncPost(isBrowser() ? "/api/knowledge/call" : "/api/knowledge/desktop", {notebook: box, action, ...args});
         if (response.code) throw new Error(response.msg);
         return response.data;
@@ -848,6 +849,40 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
             node(main, "h2", db.name || db.id);
             node(main, "span", `${lang.databaseRecords}: ${db.records} / ${lang.databaseDetached}: ${db.detached}`);
             button(main, lang.databaseBulk, () => edit(entry, () => describe(entry, membership)));
+            if (!window.scribli.config.readonly) button(main, lang.removalTitle, async () => {
+                const version = ++selection;
+                main.replaceChildren();
+                const back = () => describe(entry, membership);
+                button(main, lang.cancel, back);
+                try {
+                    const {database} = await request("describe_database", {object: entry.id, includeItems: true});
+                    if (!root.isConnected || version !== selection) return;
+                    const pick = (name: string, multiple: boolean) => {
+                        const select = node(node(main, "label", name), "select", "") as HTMLSelectElement;
+                        select.className = "b3-select";
+                        select.multiple = multiple;
+                        return select;
+                    };
+                    const field = pick(lang.field, false);
+                    for (const f of database.fields.filter(f => f.type !== "block")) field.add(new Option(f.name || f.id, f.id));
+                    const paired = node(node(main, "label", lang.removalPaired), "input", "") as HTMLInputElement;
+                    paired.type = "checkbox";
+                    field.onchange = () => { paired.checked = false; };
+                    button(main, lang.removalField, () => {
+                        if (field.value) reviewRemoval({operation: "key_remove", notebook: box, id: db.id, keyID: field.value,
+                            removeRelationDest: paired.checked}, field.selectedOptions[0].text, back);
+                    });
+                    const rows = pick(lang.databaseRecords, true);
+                    for (const item of database.items || []) rows.add(new Option(item.title || item.id, item.id));
+                    button(main, lang.removalRows, () => {
+                        const chosen = Array.from(rows.selectedOptions);
+                        if (chosen.length) reviewRemoval({operation: "item_remove", notebook: box, id: db.id,
+                            itemIDs: chosen.map(o => o.value).join(",")}, chosen.map(o => o.text).join(", "), back);
+                    });
+                } catch (error) {
+                    if (version === selection) node(main, "p", error.message);
+                }
+            });
             button(main, lang.databaseTransfer, () => {
                 const token = ++selection;
                 main.replaceChildren();
@@ -907,7 +942,11 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                     }, async (checkpointName, databaseRevision, plan, historyCapture) => {
                         const result = await request(plan ? "recover_database_checkpoint" : "save_database_checkpoint", {object: entry.id, checkpointName, databaseRevision, plan, historyCapture});
                         return result.checkpoint;
-                    }, async () => (await request("verify_database_checkpoints", {object: entry.id})).checkpointAudit);
+                    }, async () => (await request("verify_database_checkpoints", {object: entry.id})).checkpointAudit,
+                    async (databaseRevision, plan) => {
+                        await request("rebuild_database_checkpoint", {object: entry.id, databaseRevision, plan});
+                    }, async (checkpointID, plan) => (await request(plan ? "retire_checkpoint" : "preview_retire_checkpoint",
+                        {object: entry.id, checkpointID, plan})).retention);
             });
             if (membership) button(main, lang.databaseObjectProperties, () => openKnowledge(box, source, membership.id));
             node(main, "strong", lang.databasePlacements);

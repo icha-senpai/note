@@ -106,7 +106,7 @@ func (repo *Repo) validateCheckoutFiles(root string, files []*entity.File) (map[
 	seen := make(map[string]bool, len(files))
 	for _, file := range files {
 		if file == nil || !validObjectID(file.ID) || file.Size < 0 ||
-			!strings.EqualFold(entity.NewFile(file.Path, file.Size, file.Updated).ID, file.ID) {
+			!file.ValidID() {
 			return nil, errors.New("invalid snapshot file ID")
 		}
 		dest, key, pathErr := checkoutDestination(root, rootReal, file.Path)

@@ -144,7 +144,7 @@ func (repo *Repo) saveFileState(index *entity.Index, files []*entity.File) {
 
 func (repo *Repo) verifyStoredFile(file *entity.File) error {
 	if file == nil || file.Size < 0 || len(file.Chunks) == 0 || !validObjectID(file.ID) ||
-		!strings.EqualFold(entity.NewFile(file.Path, file.Size, file.Updated).ID, file.ID) {
+		!file.ValidID() {
 		return errors.New("invalid snapshot file")
 	}
 	var size int64
@@ -263,6 +263,18 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 }
 
 func (repo *Repo) putIndexedFile(file *entity.File, abs string, stamp fileStamp) (fileStamp, error) {
+	if id := file.StudyID(); id != "" {
+		file.ID = id
+		_, path := repo.store.AbsPath(id)
+		if err := repo.store.putFileExclusive(file, path); !errors.Is(err, os.ErrExist) {
+			return stamp, err
+		}
+		existing, err := repo.store.readFileFromDisk(id)
+		if err != nil || !reflect.DeepEqual(existing, file) {
+			return stamp, errors.New("study snapshot object mismatch")
+		}
+		return stamp, nil
+	}
 	initialSecond := file.SecUpdated()
 	for offset := int64(0); offset < 86400; offset++ {
 		candidate := entity.NewFile(file.Path, file.Size, (initialSecond+offset)*1000)

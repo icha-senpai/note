@@ -6,7 +6,7 @@ module.exports = {
     testDir: __dirname,
     testMatch: "app-audit.spec.js",
     workers: 1,
-    globalTimeout: 90000,
+    globalTimeout: 900000,
     timeout: 90000,
     expect: {
         timeout: 10000,

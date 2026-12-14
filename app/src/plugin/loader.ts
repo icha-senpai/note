@@ -75,7 +75,7 @@ const loadPluginJS = async (app: App, item: IPluginData) => {
         } catch (e) {
             console.error(`plugin ${item.name} onload error:`, e);
         }
-        await plugin.kernel.init();
+        await plugin.inkwell.init();
     })();
     pluginLoadPromises.set(plugin, loadPromise);
     await loadPromise;

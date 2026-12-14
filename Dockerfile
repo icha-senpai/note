@@ -32,12 +32,12 @@ go env -w GO111MODULE=on
 go env -w CGO_ENABLED=1
 EORUN
 
-WORKDIR /kernel
-ADD kernel/go.* .
+WORKDIR /inkwell
+ADD inkwell/go.* .
 RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg \
     go mod download
 
-ADD kernel/ .
+ADD inkwell/ .
 RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg \
     go build -tags fts5 -ldflags "-s -w"
 
@@ -52,7 +52,7 @@ ENV RUN_IN_CONTAINER=true
 EXPOSE 6806
 
 WORKDIR /opt/scribli/
-COPY --from=go-build --chmod=755 /kernel/kernel /kernel/entrypoint.sh .
+COPY --from=go-build --chmod=755 /inkwell/inkwell /inkwell/entrypoint.sh .
 COPY --from=node-build /artifacts .
 
 ENTRYPOINT ["/opt/scribli/entrypoint.sh"]

@@ -17,6 +17,7 @@ import {removeLoading} from "../protyle/ui/initUI";
 import {switchSettingPanelSubTab} from "./setting/mount";
 import {BlockPanel} from "../block/Panel";
 import {Dialog} from "../dialog";
+import {reviewRemoval} from "../databaseRemoval";
 
 export const collectAssetsTabSearchStrings = (): string[] => [
     window.scribli.languages.assets,
@@ -169,12 +170,10 @@ const assets = {
                     event.stopPropagation();
                     break;
                 } else if (target.id === "removeAVAll") {
-                    confirmDialog(window.scribli.languages.deleteOpConfirm, `${window.scribli.languages.clearAllAV}`, () => {
-                        fetchPost("/api/av/removeUnusedAttributeViews", {}, () => {
-                            avListElement.innerHTML = `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
-                            avListElement.nextElementSibling.innerHTML = "";
-                        });
-                    }, undefined, true);
+                    reviewRemoval({operation: "clean"}, window.scribli.languages.clearAllAV, () => {
+                        avListElement.innerHTML = `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
+                        avListElement.nextElementSibling.innerHTML = "";
+                    });
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -262,12 +261,10 @@ const assets = {
                     break;
                 } else if (type === "clear") {
                     const liElement = target.parentElement;
-                    confirmDialog(window.scribli.languages.deleteOpConfirm, `${window.scribli.languages.delete} <b>${liElement.querySelector(".b3-list-item__text").textContent}</b>`, () => {
-                        if (liElement.getAttribute("data-tab-type") === "unRefAV") {
-                            const id = liElement.getAttribute("data-item");
-                            fetchPost("/api/av/removeUnusedAttributeView", {
-                                id,
-                            }, () => {
+                    const label = liElement.querySelector(".b3-list-item__text").textContent;
+                    if (liElement.getAttribute("data-tab-type") === "unRefAV") {
+                        const id = liElement.getAttribute("data-item");
+                        reviewRemoval({operation: "clean", id}, label, () => {
                                 if (liElement.parentElement.querySelectorAll("li").length === 1) {
                                     liElement.parentElement.innerHTML = `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
                                 } else {
@@ -288,8 +285,9 @@ const assets = {
                                         action: [Constants.CB_GET_HISTORY, Constants.CB_GET_HTML],
                                     });
                                 }
-                            });
-                        } else {
+                        });
+                    } else {
+                        confirmDialog(window.scribli.languages.deleteOpConfirm, `${window.scribli.languages.delete} <b>${escapeHtml(label)}</b>`, () => {
                             fetchPost("/api/asset/removeUnusedAsset", {
                                 path: liElement.getAttribute("data-item"),
                             }, response => {
@@ -309,8 +307,8 @@ const assets = {
                                 }
                                 assetsListElement.nextElementSibling.innerHTML = "";
                             });
-                        }
-                    }, undefined, true);
+                        }, undefined, true);
+                    }
                     event.preventDefault();
                     event.stopPropagation();
                     break;

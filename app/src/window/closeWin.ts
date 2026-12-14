@@ -11,7 +11,7 @@ export const closeWindow = async (app: App) => {
             console.error(e);
         }
         try {
-            await plugin.kernel?.destroy();
+            await plugin.inkwell?.destroy();
         } catch (e) {
             console.error(e);
         }

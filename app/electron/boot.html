@@ -118,12 +118,12 @@
         const port = getSearch('port') || '6806'
         const progressEl = document.getElementById('progress')
         const detailsEl = document.getElementById('details')
-        detailsEl.textContent = "v" + v + ' Booting kernel...'
+        detailsEl.textContent = "v" + v + ' Starting Inkwell...'
 
-        // Random base progress (15-25); fill to this value smoothly while waiting for kernel progress.
+        // Random base progress (15-25); fill to this value smoothly while waiting for Inkwell progress.
         const baseProgress = 15 + Math.random() * 10
 
-        // Keep displayed progress monotonic so early kernel values below the base do not rewind the bar.
+        // Keep displayed progress monotonic so early Inkwell values below the base do not rewind the bar.
         let currentDisplay = 0
         const bootLogo = document.getElementById("bootLogo")
         let animStart = 0
@@ -149,14 +149,14 @@
             const es = new EventSource('http://127.0.0.1:' + port + '/api/system/bootProgressSSE')
             es.onmessage = (event) => {
                 const progressData = JSON.parse(event.data)
-                // Map kernel progress into the baseProgress-100 range and continue increasing from the current display.
+                // Map Inkwell progress into the baseProgress-100 range and continue increasing from the current display.
                 const display = baseProgress + progressData.progress * (100 - baseProgress) / 100
                 setProgress(display)
                 detailsEl.textContent = progressData.details
                 if (progressData.progress >= 100) {
                     progressing = true
                     es.close()
-                    // Once the kernel finishes, fast-forward the remaining animation to the final state.
+                    // Once the Inkwell finishes, fast-forward the remaining animation to the final state.
                     if (animStart > 0 && bootLogo) {
                         const animTotalMs = 800
                         const elapsed = Date.now() - animStart
@@ -173,7 +173,7 @@
             }
             es.onerror = () => {
                 es.close()
-                // The HTTP server may not be ready early in kernel boot, and EventSource retries slowly.
+                // The HTTP server may not be ready early in Inkwell boot, and EventSource retries slowly.
                 // Reconnect quickly here to match the old polling behavior.
                 if (!progressing) {
                     setTimeout(subscribe, 100)

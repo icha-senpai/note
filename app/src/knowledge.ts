@@ -58,7 +58,7 @@ interface PropertyState {
 }
 
 interface Result extends AutomationResult {
-    connector?: {notebook: string; document?: string; expires: string};
+    connector?: {notebook: string; document?: string; fullMCP?: boolean; expires: string};
     connectorToken?: string;
     impact?: {object: string; target?: string; field?: string; operation: string; rules?: string[];
         previousType?: string; typeID?: string; collectionID?: string;
@@ -185,8 +185,9 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
                     <p>${lang.connectorScope}</p>
                     <code></code>
                     <p aria-live="polite"></p>
-                    <div class="block__icons">
-                        <button class="b3-button" data-op="grantDocument" hidden>${lang.connectorGrantDocument}</button>
+                    <div class="block__icons" style="flex-wrap:wrap;gap:4px">
+                        <button class="b3-button" data-op="grantFull">${lang.connectorGrantFull}</button>
+                        <button class="b3-button b3-button--outline" data-op="grantDocument" hidden>${lang.connectorGrantDocument}</button>
                         <button class="b3-button b3-button--outline" data-op="grant">${lang.connectorGrant}</button>
                         <button class="b3-button b3-button--text" data-op="copyToken" hidden>${lang.connectorCopy}</button>
                         <button class="b3-button b3-button--text" data-op="revoke" hidden>${lang.connectorRevoke}</button>
@@ -296,7 +297,8 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
         if (closed || !data.connector) return;
         const expiry = new Date(data.connector.expires);
         expiryTimer = window.setTimeout(clearGrant, Math.max(0, expiry.getTime() - Date.now()));
-        const scope = data.connector.document ? `${lang.connectorDocumentOnly}: ${data.connector.document}` : lang.connectorNotebook;
+        const scope = data.connector.fullMCP ? lang.connectorFull :
+            data.connector.document ? `${lang.connectorDocumentOnly}: ${data.connector.document}` : lang.connectorNotebook;
         const active = `${scope} / ${lang.connectorUntil} ${expiry.toLocaleString()}`;
         grantStatus.textContent = active;
         op("revoke").hidden = false;
@@ -314,6 +316,9 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
     };
     op("grant").onclick = () => confirmDialog(lang.connectorTitle, `${notebookLabel.innerHTML}<br>${lang.connectorConsent}`, () => {
         if (!connector.hidden && connector.open) void connection("openai_grant");
+    });
+    op("grantFull").onclick = () => confirmDialog(lang.connectorFull, lang.connectorFullConsent, () => {
+        if (!closed && !connector.hidden && connector.open && !op("grantFull").disabled) void connection("openai_grant_full");
     });
     op("revoke").onclick = () => connection("openai_revoke");
     const describe = (state: PropertyState) => {
@@ -554,7 +559,9 @@ export const openKnowledge = (notebook: string, rootID: string, initialObject = 
             });
         };
         op("grant").disabled = !manage || result.access.mcp === "off";
+        op("grantFull").disabled = !manage || result.access.mcp !== "manage";
         if (connector.hidden || result.access.mcp === "off") clearGrant();
+        else if (connector.open && op("grantFull").disabled) void connection("openai_status");
         permissions.hidden = !desktop || !manage;
         if (!permissions.hidden) {
             const [http, mcp] = Array.from(permissions.querySelectorAll("select"));

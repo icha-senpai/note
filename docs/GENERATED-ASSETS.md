@@ -36,7 +36,7 @@ Only regenerate assets that Scribli actually loads. The current runtime consumer
 
 ## Preferred Workflow
 
-1. Run `powershell -ExecutionPolicy Bypass -File scripts/regenerate-lute-js.ps1` when changing the local Lute fork or its JavaScript entrypoint. This script may download Go `1.21.13` from `go.dev` into `.tools`; the rest of Scribli still uses the Go version from `kernel/go.mod`.
+1. Run `powershell -ExecutionPolicy Bypass -File scripts/regenerate-lute-js.ps1` when changing the local Lute fork or its JavaScript entrypoint. This script may download Go `1.21.13` from `go.dev` into `.tools`; the rest of Scribli still uses the Go version from `inkwell/go.mod`.
 2. Run `powershell -ExecutionPolicy Bypass -File scripts/regenerate-protyle-vendor-assets.ps1` for the direct-copy package assets.
 3. Pin every package version in that script; do not use floating `latest`.
 4. Copy only the files listed above into `app/stage/protyle/js`.

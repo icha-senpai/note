@@ -1,7 +1,7 @@
 import {Constants} from "../constants";
 import type {Tab} from "./Tab";
 import type {App} from "../index";
-import {kernelError} from "../util/kernelFault";
+import {inkwellError} from "../util/inkwellFault";
 import {processMessage} from "../util/processMessage";
 import {reloadSync} from "../util/reloadSync";
 import {workspaceRestoreDisconnected, workspaceRestoreFrozen, workspaceRestoreMessage, workspaceRestoreOpen} from "../util/workspaceRestore";
@@ -108,7 +108,7 @@ export class Model {
         };
         ws.onerror = (err: Event & { target: { url: string, readyState: number } }) => {
             if (this.ws === ws && err.target.url.endsWith("&type=main") && err.target.readyState === 3) {
-                kernelError();
+                inkwellError();
             }
         };
         if (this.ws) {

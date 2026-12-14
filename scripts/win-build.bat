@@ -66,8 +66,8 @@ if "%TARGET%"=="amd64" (
 
 echo Cleaning Builds
 rmdir /S /Q "%PROJECT_ROOT%\app\build" 1>nul
-rmdir /S /Q "%PROJECT_ROOT%\app\kernel" 1>nul
-rmdir /S /Q "%PROJECT_ROOT%\app\kernel-arm64" 1>nul
+rmdir /S /Q "%PROJECT_ROOT%\app\inkwell" 1>nul
+rmdir /S /Q "%PROJECT_ROOT%\app\inkwell-arm64" 1>nul
 
 echo.
 echo Building UI
@@ -89,9 +89,9 @@ if errorlevel 1 (
 )
 
 echo.
-echo Building Kernel
+echo Building Inkwell
 @REM the C compiler "gcc" is necessary https://sourceforge.net/projects/mingw-w64/files/mingw-w64/
-cd /d "%PROJECT_ROOT%\kernel"
+cd /d "%PROJECT_ROOT%\inkwell"
 if errorlevel 1 (
     exit /b %errorlevel%
 )
@@ -107,7 +107,7 @@ if not defined GO_BIN (
     for /f "tokens=1 delims=;" %%I in ('go env GOPATH') do set "GO_BIN=%%I\bin"
 )
 
-@REM you can use `go mod tidy` to update kernel dependency before build
+@REM you can use `go mod tidy` to update inkwell dependency before build
 @REM you can use `go generate` instead (need add something in main.go)
 if exist "%GO_BIN%\goversioninfo.exe" (
     echo Generating Windows version resource
@@ -121,20 +121,20 @@ if exist "%GO_BIN%\goversioninfo.exe" (
 
 if defined BUILD_AMD64 (
     echo.
-    echo Building Kernel amd64
+    echo Building Inkwell amd64
     set GOARCH=amd64
-    go build -tags "fts5 sqlcipher" -o "%PROJECT_ROOT%\app\kernel\Scribli-Kernel.exe" -ldflags "-s -w" .
+    go build -tags "fts5 sqlcipher" -o "%PROJECT_ROOT%\app\inkwell\Inkwell.exe" -ldflags "-s -w" .
     if errorlevel 1 (
         exit /b %errorlevel%
     )
 )
 if defined BUILD_ARM64 (
     echo.
-    echo Building Kernel arm64
+    echo Building Inkwell arm64
     set GOARCH=arm64
     @REM if you want to build arm64, you need to install aarch64-w64-mingw32-gcc
     set CC="D:/Program Files/llvm-mingw-20240518-ucrt-x86_64/bin/aarch64-w64-mingw32-gcc.exe"
-    go build -tags "fts5 sqlcipher" -o "%PROJECT_ROOT%\app\kernel-arm64\Scribli-Kernel.exe" -ldflags "-s -w" .
+    go build -tags "fts5 sqlcipher" -o "%PROJECT_ROOT%\app\inkwell-arm64\Inkwell.exe" -ldflags "-s -w" .
     if errorlevel 1 (
         exit /b %errorlevel%
     )
@@ -153,7 +153,7 @@ if errorlevel 1 (
 if defined BUILD_AMD64 (
     echo.
     echo Building Electron App amd64
-    copy "%PROJECT_ROOT%\app\elevator\elevator-amd64.exe" "%PROJECT_ROOT%\app\kernel\elevator.exe"
+    copy "%PROJECT_ROOT%\app\elevator\elevator-amd64.exe" "%PROJECT_ROOT%\app\inkwell\elevator.exe"
     call pnpm run dist
     if errorlevel 1 (
         exit /b %errorlevel%
@@ -162,7 +162,7 @@ if defined BUILD_AMD64 (
 if defined BUILD_ARM64 (
     echo.
     echo Building Electron App arm64
-    copy "%PROJECT_ROOT%\app\elevator\elevator-arm64.exe" "%PROJECT_ROOT%\app\kernel-arm64\elevator.exe"
+    copy "%PROJECT_ROOT%\app\elevator\elevator-arm64.exe" "%PROJECT_ROOT%\app\inkwell-arm64\elevator.exe"
     call pnpm run dist-arm64
     if errorlevel 1 (
         exit /b %errorlevel%
@@ -208,10 +208,10 @@ if defined BUILD_APPX_ARM64 (
 
 REM Create the hard link after packaging so scribli.exe is not included in the installer
 if defined BUILD_AMD64 (
-    mklink /H "%PROJECT_ROOT%\app\kernel\scribli.exe" "%PROJECT_ROOT%\app\kernel\Scribli-Kernel.exe"
+    mklink /H "%PROJECT_ROOT%\app\inkwell\scribli.exe" "%PROJECT_ROOT%\app\inkwell\Inkwell.exe"
 )
 if defined BUILD_ARM64 (
-    mklink /H "%PROJECT_ROOT%\app\kernel-arm64\scribli.exe" "%PROJECT_ROOT%\app\kernel-arm64\Scribli-Kernel.exe"
+    mklink /H "%PROJECT_ROOT%\app\inkwell-arm64\scribli.exe" "%PROJECT_ROOT%\app\inkwell-arm64\Inkwell.exe"
 )
 
 echo.

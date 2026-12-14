@@ -4,7 +4,7 @@
 
 > Spec baseline: `2` (current across all files).
 > Verified against samples: `20200825162036-4dx365o.sy` (formatting elements), `20200905090211-2vixtlf.sy` (block types).
-> All conclusions are based on real samples and the Lute / Scribli kernel source. Fields marked `[inferred]` were not directly observed in the samples — re-verify against a real sample before generating them.
+> All conclusions are based on real samples and the Lute / Inkwell source. Fields marked `[inferred]` were not directly observed in the samples — re-verify against a real sample before generating them.
 > Companion document: [`WORKSPACE.md`](./WORKSPACE.md) covers the overall on-disk layout of the workspace (how notebooks, parent/child documents, and assets are organized); this document focuses on the **internal** JSON structure of a `.sy` file.
 
 ## 0. In one sentence
@@ -15,7 +15,7 @@ A `.sy` file is a Lute AST tree serialized to JSON. The root node is always `Nod
 
 ## 0.5 When to read/write `.sy` directly (priority order)
 
-Scribli offers three official paths to mutate data: **HTTP API, MCP, and CLI**. **Prefer them by default.** The kernel handles AST serialization, block-ID allocation, and synchronization of two indexes: the block-tree index (`blocktree.db`, the block-ID → file-path map that block refs and breadcrumbs depend on) and the full-text search index (`scribli.db` + FTS5). Writing the files directly bypasses all of this and easily leaves the indexes out of sync.
+Scribli offers three official paths to mutate data: **HTTP API, MCP, and CLI**. **Prefer them by default.** The Inkwell handles AST serialization, block-ID allocation, and synchronization of two indexes: the block-tree index (`blocktree.db`, the block-ID → file-path map that block refs and breadcrumbs depend on) and the full-text search index (`scribli.db` + FTS5). Writing the files directly bypasses all of this and easily leaves the indexes out of sync.
 
 **Only read/write `.sy` as JSON when the official paths are inconvenient.** Applicable scenarios:
 
@@ -33,7 +33,7 @@ Division of labor among the four paths:
 | **CLI** | Batch / ops | Import, export, sync, SQL, and other command-line tasks |
 | **Read/write `.sy` directly** | The scope of this guide | Offline, bulk, low-level structural work |
 
-> ⚠️ After writing files directly you usually need a "rebuild index" pass before search/block-refs become effective. If Scribli is running, prefer the HTTP API and let the kernel handle serialization and index sync.
+> ⚠️ After writing files directly you usually need a "rebuild index" pass before search/block-refs become effective. If Scribli is running, prefer the HTTP API and let the Inkwell handle serialization and index sync.
 
 ---
 
@@ -494,7 +494,7 @@ A flat `map[string]string`.
 
 ## 11. Markdown syntax disabled by Scribli (must not appear in `.sy`)
 
-Scribli disables the following syntax via `SetXxx(false)` in `NewLute()` (`kernel/util/lute.go`). The corresponding node types **never** appear in `.sy` files — AI must not generate them:
+Scribli disables the following syntax via `SetXxx(false)` in `NewLute()` (`inkwell/util/lute.go`). The corresponding node types **never** appear in `.sy` files — AI must not generate them:
 
 | Disabled item | Corresponding node types | Note |
 |---|---|---|
@@ -593,5 +593,5 @@ When generating a `.sy` that Scribli can load cleanly, verify item by item:
 - Scribli no longer ships the upstream `app/guide` notebooks; use exported workspace fixtures or freshly created sample documents when verifying `.sy` generation.
 - Node-type constants and serialization logic: `lute/ast/node.go`, `lute/render/json_renderer.go`, `dataparser/sy.go`
 - List containment check: `lute/ast/node.go:988` (`CanContain`)
-- Disabled-syntax config: `kernel/util/lute.go:51` (`NewLute`)
+- Disabled-syntax config: `inkwell/util/lute.go:51` (`NewLute`)
 - Fields marked `[inferred]` (e.g. the sub-fields of `file-annotation-ref`) should be re-verified against a real sample before generation.

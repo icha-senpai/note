@@ -40,7 +40,7 @@ interface ICanvasEdge {
     label?: string;
     fromEnd?: string;
     toEnd?: string;
-    scribli?: {stroke?: string; width?: number};
+    scribli?: {stroke?: string; width?: number; relationship?: string};
     id?: string;
     color?: string;
     fromNode: string;
@@ -219,7 +219,8 @@ const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload
     const edges = canvas.edges || [];
     const bounds = canvasBounds(nodes);
     const isBlankUnboundCanvas = !id && nodes.length === 0 && edges.length === 0;
-    const toolbarHTML = id ? canvasToolbarHTML(state) : "";
+    const records = Boolean(id && blockElement?.dataset.nodeId) && !drafts.has(blockElement) && canEditCanvasColors(blockElement);
+    const toolbarHTML = id ? canvasToolbarHTML(state, records) : "";
     const emptyStateHTML = placeholder || isBlankUnboundCanvas ? emptyCanvasHTML() : "";
     const panelHTML = state.panel ? canvasPanelHTML(state.panel) : "";
     const editable = Boolean(id) && canEditCanvasColors(blockElement, true);
@@ -227,7 +228,7 @@ const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload
 <div class="scribli-canvas__viewport" data-type="canvas-viewport" style="height:${bounds.height}px">
     <div class="scribli-canvas__stage" style="width:${bounds.width}px;height:${bounds.height}px;transform: translate(${state.panX}px, ${state.panY}px) scale(${state.scale})">
         <svg class="scribli-canvas__edges" viewBox="${bounds.minX} ${bounds.minY} ${bounds.width} ${bounds.height}" preserveAspectRatio="none">${edgeHTML(edges, nodes, editable)}</svg>
-        <div class="scribli-canvas__nodes" style="transform: translate(${-bounds.minX}px, ${-bounds.minY}px)">${nodes.map((node) => nodeHTML(node, state, editable)).join("")}</div>
+        <div class="scribli-canvas__nodes" style="transform: translate(${-bounds.minX}px, ${-bounds.minY}px)">${nodes.map((node) => nodeHTML(node, state, editable, records)).join("")}</div>
     </div>
     ${emptyStateHTML}
     ${panelHTML}
@@ -236,7 +237,7 @@ const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload
     if (drafts.has(blockElement)) {
         surfaceElement.querySelectorAll('[data-type="canvas-library"], [data-type="canvas-import"], [data-type="canvas-import-file"]').forEach(item => item.remove());
     }
-    wireCanvasActions(surfaceElement, canvas, id, blockElement);
+    wireCanvasActions(surfaceElement);
     wireCanvasDragging(surfaceElement, canvas, id, blockElement);
     wireCanvasResizing(surfaceElement, canvas, id, blockElement);
     wireCanvasPanning(surfaceElement, canvas, id, blockElement);
@@ -280,13 +281,14 @@ const editCanvasColor = (surfaceElement: HTMLElement, id: string, blockElement: 
     }});
 };
 
-const canvasToolbarHTML = (state: ICanvasViewState) => `<div class="scribli-canvas__toolbar" contenteditable="false">
+const canvasToolbarHTML = (state: ICanvasViewState, records: boolean) => `<div class="scribli-canvas__toolbar" contenteditable="false">
     ${iconButton("canvas-add-text", "iconAdd", lang("text", "Text"))}
     ${iconButton("canvas-add-document", "iconFile", lang("document", "Document"))}
     ${iconButton("canvas-add-block", "iconFiles", lang("block", "Block"))}
     ${iconButton("canvas-add-asset", "iconImage", lang("assets", "Assets"))}
     ${iconButton("canvas-add-query", "iconSearch", lang("search", "Search"))}
     ${iconButton("canvas-add-database", "iconDatabase", lang("database", "Database"))}
+    ${records ? iconButton("canvas-add-record", "iconTable", window.scribli.languages.canvasAddRecord) : ""}
     <span class="fn__space"></span>
     ${iconButton("canvas-connect", "iconLink", lang("canvasConnect", "Connect"), state.connectFromID ? " scribli-canvas__toolbar-button--active" : "")}
     ${iconButton("canvas-style", "iconSettings", lang("canvasStyle", "Shapes and connectors"))}
@@ -340,7 +342,11 @@ const wireCanvasToolbar = (surfaceElement: HTMLElement, canvas: ICanvasPayload, 
     canvasRuntime.set(surfaceElement, {canvas, id, blockElement, placeholder});
     ensureCanvasToolbarDelegation();
     surfaceElement.querySelector('[data-type="canvas-import-file"]')?.addEventListener("change", async (event) => {
-        await importCanvasFile(surfaceElement, blockElement, event.target as HTMLInputElement);
+        try {
+            await importCanvasFile(surfaceElement, blockElement, event.target as HTMLInputElement);
+        } catch {
+            showCanvasError(surfaceElement, window.scribli.languages.canvasInvalidImport);
+        }
     });
     if (canvasState(surfaceElement).panel === "library") {
         renderCanvasLibrary(surfaceElement, blockElement);
@@ -551,6 +557,9 @@ const handleCanvasCommand = async (surfaceElement: HTMLElement, canvas: ICanvasP
         case "canvas-add-database":
             await addScribliNodeFromPrompt(surfaceElement, canvas, id, blockElement, "database");
             return;
+        case "canvas-add-record":
+            await linkCanvasRecord(surfaceElement, canvas, id, blockElement);
+            return;
         case "canvas-connect":
             state.connectFromID = state.connectFromID ? undefined : "";
             renderCanvasSurface(surfaceElement, canvas, id, blockElement);
@@ -615,7 +624,8 @@ const createCanvasFromPlaceholder = async (surfaceElement: HTMLElement, blockEle
         const currentSurface = currentCanvasSurface(surfaceElement, currentBlock);
         renderCanvasSurface(currentSurface, structured.canvas || {nodes: [], edges: []}, structured.id, currentBlock);
     } catch (error) {
-        surfaceElement.innerHTML = `<div class="scribli-canvas__status ft__error">${escapeHtml(error instanceof Error ? error.message : lang("canvasCreateFailed", "Canvas create failed"))}</div>`;
+        if (buttonElement) buttonElement.disabled = false;
+        showCanvasError(surfaceElement, error instanceof Error ? error.message : lang("canvasCreateFailed", "Canvas create failed"));
     }
 };
 
@@ -746,7 +756,7 @@ const addScribliNodeFromPrompt = async (surfaceElement: HTMLElement, canvas: ICa
         const previous = cloneCanvas(latestCanvas);
         const node: ICanvasNode = {id: Lute.NewNodeID(), type: kind === "asset" ? "file" : "text",
             text: label, scribli: {kind, label}, ...position, width: DEFAULT_NODE_WIDTH, height: DEFAULT_NODE_HEIGHT};
-        applyScribliNodeValue(node, kind, value);
+        applyScribliNodeValue(node, kind, value, reference?.refID);
         latestCanvas.nodes.push(node);
         await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
         return;
@@ -768,6 +778,7 @@ const addScribliNodeFromPrompt = async (surfaceElement: HTMLElement, canvas: ICa
         args.query = value;
     } else if (kind === "database") {
         args.databaseID = value;
+        args.refID = reference?.refID;
     } else {
         args.refID = value;
     }
@@ -779,9 +790,28 @@ const addScribliNodeFromPrompt = async (surfaceElement: HTMLElement, canvas: ICa
     }
 };
 
+const linkCanvasRecord = async (surface: HTMLElement, canvas: ICanvasPayload, id: string, block: HTMLElement, replaceNode?: string) => {
+    if (!block?.dataset.nodeId || drafts.has(block) || !canEditCanvasColors(block)) return;
+    const revision = canvasRevisions.get(canvas);
+    if (!revision) return showCanvasError(surface, window.scribli.languages.canvasConflict);
+    const reference = await pickCanvasReference("record", block.dataset.nodeId, false, id);
+    if (!reference || !surface.isConnected || !canEditCanvasColors(block) || canvasRuntime.get(surface)?.id !== id) return;
+    const position = replaceNode ? {} : nextNodePosition(canvas.nodes || []);
+    const response = await canvasCall(block, {action: "link_record", id, revision, refID: reference.value,
+        scan: reference.scan, search: reference.search, replaceNode, ...position});
+    if (response.code !== 0 || response.data?.isError) {
+        return showCanvasError(surface, response.msg || window.scribli.languages.canvasConflict);
+    }
+    pushCanvasHistory(surface, canvas);
+    renderCanvasSurface(surface, response.data.structuredContent.canvas, id, block);
+};
+
 const editScribliNodeInfo = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, id: string, blockElement: HTMLElement | undefined, nodeID: string) => {
     if (!nodeID) {
         return;
+    }
+    if (canvas.nodes?.find(item => item.id === nodeID)?.scribli?.kind === "record") {
+        return linkCanvasRecord(surfaceElement, canvas, id, blockElement, nodeID);
     }
     const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const node = (latestCanvas.nodes || []).find((item) => item.id === nodeID);
@@ -809,7 +839,7 @@ const editScribliNodeInfo = async (surfaceElement: HTMLElement, canvas: ICanvasP
     node.scribli.kind = kind;
     node.scribli.label = nextLabel.trim() || nextValue.trim();
     node.text = node.scribli.label;
-    applyScribliNodeValue(node, kind, nextValue.trim());
+    applyScribliNodeValue(node, kind, nextValue.trim(), reference?.refID);
     await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
 };
 
@@ -837,7 +867,7 @@ const scribliNodeCurrentValue = (node: ICanvasNode, kind: string) => {
     return node.scribli?.refID || "";
 };
 
-const applyScribliNodeValue = (node: ICanvasNode, kind: string, value: string) => {
+const applyScribliNodeValue = (node: ICanvasNode, kind: string, value: string, refID?: string) => {
     if (!node.scribli) {
         node.scribli = {};
     }
@@ -847,7 +877,9 @@ const applyScribliNodeValue = (node: ICanvasNode, kind: string, value: string) =
     } else if (kind === "query") {
         node.scribli.query = value;
     } else if (kind === "database") {
+        if (node.scribli.databaseID !== value) delete node.scribli.viewID;
         node.scribli.databaseID = value;
+        node.scribli.refID = refID;
     } else {
         node.scribli.refID = value;
     }
@@ -857,7 +889,7 @@ const canEditScribliNodeInfo = (node: ICanvasNode, kind: string) => {
     if (!node.scribli) {
         return false;
     }
-    return ["document", "block", "executable_output", "asset", "query", "database"].includes(kind);
+    return ["document", "block", "executable_output", "asset", "query", "database", "record"].includes(kind);
 };
 
 const canvasInputDialog = (title: string, value = ""): Promise<string | null> => {
@@ -1132,12 +1164,16 @@ const persistCanvas = async (surfaceElement: HTMLElement, canvas: ICanvasPayload
         renderCanvasSurface(surfaceElement, response.data?.structuredContent?.canvas || canvas, id, blockElement);
         return true;
     }
+    showCanvasError(surfaceElement, response.msg || lang("canvasConflict", "Canvas changed; reload before saving"));
+    return false;
+};
+
+const showCanvasError = (surfaceElement: HTMLElement, message: string) => {
     const error = document.createElement("div");
     error.setAttribute("role", "alert");
-    error.textContent = response.msg || lang("canvasConflict", "Canvas changed; reload before saving");
+    error.textContent = message;
     surfaceElement.querySelector("[role=alert]")?.remove();
     surfaceElement.prepend(error);
-    return false;
 };
 
 const pushCanvasHistory = (surfaceElement: HTMLElement, canvas: ICanvasPayload) => {
@@ -1149,7 +1185,7 @@ const pushCanvasHistory = (surfaceElement: HTMLElement, canvas: ICanvasPayload) 
     }
 };
 
-const wireCanvasActions = (surfaceElement: HTMLElement, canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement) => {
+const wireCanvasActions = (surfaceElement: HTMLElement) => {
     surfaceElement.querySelectorAll('[data-type="canvas-open-node"]').forEach((buttonElement: HTMLElement) => {
         buttonElement.addEventListener("pointerdown", (event) => {
             event.stopPropagation();
@@ -1424,11 +1460,17 @@ const renderCanvasLibrary = async (surfaceElement: HTMLElement, blockElement?: H
     search.className = "b3-text-field fn__block";
     search.placeholder = lang("canvasLibrarySearch", "Find a board by title or ID");
     search.setAttribute("aria-label", search.placeholder);
+    const l = window.scribli.languages;
+    const scope = document.createElement("select");
+    scope.className = "b3-select fn__block";
+    scope.setAttribute("aria-label", l.canvasSearchScope);
+    scope.append(new Option(l.canvasSearchBoards, "boards"), new Option(l.canvasSearchCards, "cards"),
+        new Option(l.canvasSearchEdges, "connectors"), new Option(l.canvasSearchAll, "all"));
     const controls = document.createElement("div");
     const status = document.createElement("div");
     status.setAttribute("role", "status");
     const list = document.createElement("div");
-    bodyElement.replaceChildren(search, controls, status, list);
+    bodyElement.replaceChildren(scope, search, controls, status, list);
     let generation = 0;
     const action = (label: string, run: () => void) => {
         const button = document.createElement("button");
@@ -1445,7 +1487,11 @@ const renderCanvasLibrary = async (surfaceElement: HTMLElement, blockElement?: H
         status.textContent = lang("loading", "Loading...");
         action(lang("search", "Search"), () => load());
         try {
-            const response = await canvasCall(blockElement, {action: "list", search: query, page, pageSize: 25, scan});
+            if (!query.trim() && ["cards", "connectors"].includes(scope.value)) {
+                status.textContent = l.canvasSearchContent;
+                return;
+            }
+            const response = await canvasCall(blockElement, {action: "list", searchIn: scope.value, search: query, page, pageSize: 25, scan});
             if (!list.isConnected || token !== generation) return;
             if (response.code !== 0 || response.data?.isError) {
                 throw new Error(response.msg || lang("canvasLoadFailed", "Canvas load failed"));
@@ -1457,7 +1503,8 @@ const renderCanvasLibrary = async (surfaceElement: HTMLElement, blockElement?: H
             if (data.nextPage) action(lang("next", "Next"), () => load(data.nextPage, data.scan, query));
             list.innerHTML = data.items.map((item: Record<string, any>) => `<button class="b3-list-item b3-list-item--two" data-type="canvas-open-library" ${item.error ? "disabled" : ""} data-id="${escapeAttr(String(item.id || ""))}">
     <div class="b3-list-item__first"><svg class="b3-list-item__graphic"><use xlink:href="#iconBoth"></use></svg><span class="b3-list-item__text">${escapeHtml(String(item.title || item.id || ""))}</span></div>
-    <span class="b3-list-item__meta">${escapeHtml(item.error ? lang("canvasLoadFailed", "Canvas load failed") : `${item.nodes || 0}/${item.edges || 0}`)}</span>
+    <span class="b3-list-item__meta">${escapeHtml(item.error ? lang("canvasLoadFailed", "Canvas load failed") : item.matchingCards || item.matchingConnectors ?
+        `${l.canvasMatchedCards}: ${item.matchingCards} / ${l.canvasMatchedEdges}: ${item.matchingConnectors}` : `${item.nodes || 0}/${item.edges || 0}`)}</span>
 </button>`).join("");
         } catch (error) {
             if (list.isConnected && token === generation) status.textContent = error.message;
@@ -1469,6 +1516,14 @@ const renderCanvasLibrary = async (surfaceElement: HTMLElement, blockElement?: H
             event.preventDefault();
             void load();
         }
+    };
+    // A select emits input before change. Neither is a native document edit.
+    scope.oninput = event => event.stopPropagation();
+    scope.onchange = event => {
+        event.stopPropagation();
+        search.placeholder = scope.value === "boards" ? l.canvasLibrarySearch : l.canvasSearchContent;
+        search.setAttribute("aria-label", search.placeholder);
+        void load();
     };
     search.oninput = event => event.stopPropagation();
     await load();
@@ -1501,7 +1556,12 @@ const importCanvasFile = async (surfaceElement: HTMLElement, blockElement: HTMLE
         return;
     }
     const text = await file.text();
-    const canvas = normalizeCanvasPayload(JSON.parse(text));
+    const canvas = JSON.parse(text);
+    if (!canvas || typeof canvas !== "object" || Array.isArray(canvas) ||
+        !Array.isArray(canvas.nodes) || ("edges" in canvas && !Array.isArray(canvas.edges)) ||
+        ("scribli" in canvas && (!canvas.scribli || typeof canvas.scribli !== "object" || Array.isArray(canvas.scribli)))) {
+        throw new Error(window.scribli.languages.canvasInvalidImport);
+    }
     if (!canvas.scribli) {
         canvas.scribli = {};
     }
@@ -1523,7 +1583,7 @@ const exportCanvas = (id: string, canvas: ICanvasPayload) => {
     URL.revokeObjectURL(url);
 };
 
-const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean) => {
+const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean, records: boolean) => {
     const kind = node.scribli?.kind || node.type || "text";
     const title = node.scribli?.label || firstLine(node.text) || node.file || node.id;
     const body = nodeBody(node);
@@ -1533,7 +1593,7 @@ const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean)
     const connectClass = state.connectFromID === node.id ? " scribli-canvas__node--connecting" : "";
     const color = canvasColor(node.color);
     return `<div class="scribli-canvas__node${selectedClass}${connectClass}${color ? " scribli-canvas__node--colored" : ""}" data-node-id="${escapeAttr(node.id)}" data-kind="${escapeAttr(kind)}" data-ref-id="${escapeAttr(node.scribli?.refID || "")}" data-query="${escapeAttr(node.scribli?.query || "")}" data-asset-path="${escapeAttr(node.file || node.scribli?.assetPath || "")}" data-database-id="${escapeAttr(node.scribli?.databaseID || "")}" style="left:${numberValue(node.x, 0)}px;top:${numberValue(node.y, 0)}px;width:${numberValue(node.width, DEFAULT_NODE_WIDTH)}px;height:${numberValue(node.height, DEFAULT_NODE_HEIGHT)}px;${color ? `--scribli-canvas-color:${color}` : ""}">
-    <div class="scribli-canvas__node-title" contenteditable="false"><div class="scribli-canvas__drag-handle" aria-label="${escapeAttr(lang("drag", "Drag"))}"><svg><use xlink:href="#iconDrag"></use></svg></div><span>${escapeHtml(title)}</span>${nodeActionHTML(node, kind)}${editable ? nodeButton("canvas-node-color", "iconPaintBucket", lang("canvasNodeColor", "Card color")) : ""}${nodeButton("canvas-node-duplicate", "iconCopy", lang("duplicate", "Duplicate"))}${nodeButton("canvas-node-delete", "iconTrashcan", lang("delete", "Delete"))}</div>
+    <div class="scribli-canvas__node-title" contenteditable="false"><div class="scribli-canvas__drag-handle" aria-label="${escapeAttr(lang("drag", "Drag"))}"><svg><use xlink:href="#iconDrag"></use></svg></div><span>${escapeHtml(title)}</span>${nodeActionHTML(node, kind, records)}${editable ? nodeButton("canvas-node-color", "iconPaintBucket", lang("canvasNodeColor", "Card color")) : ""}${nodeButton("canvas-node-duplicate", "iconCopy", lang("duplicate", "Duplicate"))}${nodeButton("canvas-node-delete", "iconTrashcan", lang("delete", "Delete"))}</div>
     <div class="scribli-canvas__node-body" contenteditable="false">${body}</div>
     <div class="scribli-canvas__resize" contenteditable="false"></div>
 </div>`;
@@ -1564,11 +1624,11 @@ const nodeBody = (node: ICanvasNode) => {
     return escapeHtml(node.text || node.scribli?.refID || "");
 };
 
-const nodeActionHTML = (node: ICanvasNode, kind: string) => {
+const nodeActionHTML = (node: ICanvasNode, kind: string, records: boolean) => {
     if (!isActionableNode(node, kind)) {
         return "";
     }
-    const editButton = canEditScribliNodeInfo(node, kind) ? nodeButton("canvas-node-edit-info", "iconEdit", lang("edit", "Edit")) : "";
+    const editButton = canEditScribliNodeInfo(node, kind) && (kind !== "record" || records) ? nodeButton("canvas-node-edit-info", "iconEdit", lang("edit", "Edit")) : "";
     return `${nodeButton("canvas-open-node", "iconOpenWindow", nodeActionLabel(kind))}${editButton}`;
 };
 

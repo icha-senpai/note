@@ -52,9 +52,10 @@ FunctionEnd
     Push $R7
     nsExec::Exec 'TASKKILL /F /IM "Scribli.exe"'
     Pop $R8
+    ; Do not terminate unrelated applications named Inkwell. The attached engine exits with Scribli.
     nsExec::Exec 'TASKKILL /F /IM "Scribli-Kernel.exe"'
     Pop $R7
-    !insertmacro WriteInstallLog "process-cleanup-complete version=${VERSION} app-result=$R8 kernel-result=$R7"
+    !insertmacro WriteInstallLog "process-cleanup-complete version=${VERSION} app-result=$R8 legacy-engine-result=$R7"
     Pop $R7
     Pop $R8
 !macroend
@@ -81,11 +82,11 @@ FunctionEnd
     !insertmacro RegisterMarkdownOpenWith
     !insertmacro WriteInstallLog "payload-extracted version=${VERSION} target=$INSTDIR"
     RMDir /r "$PROFILE\AppData\Local\scribli-updater"
-    nsExec::ExecToLog 'cmd /c mklink /H "$INSTDIR\resources\kernel\scribli.exe" "$INSTDIR\resources\kernel\Scribli-Kernel.exe" 2>nul || ver>nul'
+    nsExec::ExecToLog 'cmd /c mklink /H "$INSTDIR\resources\inkwell\scribli.exe" "$INSTDIR\resources\inkwell\Inkwell.exe" 2>nul || ver>nul'
     ${If} $installMode == "all"
-        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\kernel\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"Machine\");if((-not $p) -or -not ($p.Split(\";\") -contains $k)){$p=\"$k;$p\";[Environment]::SetEnvironmentVariable(\"Path\",$p,\"Machine\")}else{Write-Host \"already in PATH\"}"'
+        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\inkwell\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"Machine\");if((-not $p) -or -not ($p.Split(\";\") -contains $k)){$p=\"$k;$p\";[Environment]::SetEnvironmentVariable(\"Path\",$p,\"Machine\")}else{Write-Host \"already in PATH\"}"'
     ${Else}
-        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\kernel\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"User\");if((-not $p) -or -not ($p.Split(\";\") -contains $k)){$p=\"$k;$p\";[Environment]::SetEnvironmentVariable(\"Path\",$p,\"User\")}else{Write-Host \"already in PATH\"}"'
+        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\inkwell\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"User\");if((-not $p) -or -not ($p.Split(\";\") -contains $k)){$p=\"$k;$p\";[Environment]::SetEnvironmentVariable(\"Path\",$p,\"User\")}else{Write-Host \"already in PATH\"}"'
     ${EndIf}
     !insertmacro WriteInstallLog "install-complete version=${VERSION} target=$INSTDIR"
 !macroend
@@ -114,9 +115,9 @@ FunctionEnd
 
     RMDir /r "$PROFILE\AppData\Local\scribli-updater"
     ${If} $installMode == "all"
-        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\kernel\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"Machine\");if($p){$a=$p.Split(\";\") | ?{$_ -and ($_ -ne $k)};$p=[string]::Join(\";\",$a);[Environment]::SetEnvironmentVariable(\"Path\",$p,\"Machine\")}"'
+        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\inkwell\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"Machine\");if($p){$a=$p.Split(\";\") | ?{$_ -and ($_ -ne $k)};$p=[string]::Join(\";\",$a);[Environment]::SetEnvironmentVariable(\"Path\",$p,\"Machine\")}"'
     ${Else}
-        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\kernel\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"User\");if($p){$a=$p.Split(\";\") | ?{$_ -and ($_ -ne $k)};$p=[string]::Join(\";\",$a);[Environment]::SetEnvironmentVariable(\"Path\",$p,\"User\")}"'
+        nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\inkwell\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"User\");if($p){$a=$p.Split(\";\") | ?{$_ -and ($_ -ne $k)};$p=[string]::Join(\";\",$a);[Environment]::SetEnvironmentVariable(\"Path\",$p,\"User\")}"'
     ${EndIf}
 !macroend
 

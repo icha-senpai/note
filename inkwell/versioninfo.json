@@ -1,0 +1,41 @@
+{
+  "FixedFileInfo": {
+    "FileVersion": {
+      "Major": 4,
+      "Minor": 0,
+      "Patch": 11,
+      "Build": 0
+    },
+    "ProductVersion": {
+      "Major": 4,
+      "Minor": 0,
+      "Patch": 11,
+      "Build": 0
+    },
+    "FileFlagsMask": "3f",
+    "FileFlags ": "00",
+    "FileOS": "040004",
+    "FileType": "01",
+    "FileSubType": "00"
+  },
+  "StringFileInfo": {
+    "Comments": "",
+    "CompanyName": "Scribli contributors",
+    "FileDescription": "Inkwell",
+    "FileVersion": "4.0.11",
+    "InternalName": "Inkwell",
+    "LegalCopyright": "© 2020-present Scribli contributors",
+    "LegalTrademarks": "",
+    "OriginalFilename": "Inkwell.exe",
+    "PrivateBuild": "",
+    "ProductName": "Scribli",
+    "ProductVersion": "4.0.11",
+    "SpecialBuild": ""
+  },
+  "VarFileInfo": {
+    "Translation": {
+      "LangID": "0409",
+      "CharsetID": "04B0"
+    }
+  }
+}

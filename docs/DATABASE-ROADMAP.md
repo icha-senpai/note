@@ -4,7 +4,7 @@ Approved product direction, not a list of shipped features. The [earlier assessm
 
 ## D13 measurements
 
-Windows amd64, i7-14700KF, `go test -tags "fts5 sqlcipher" -p 1 ./model ./av -run "^$" -bench "Benchmark(ReportWeeklyPivot|DatabaseRoundTrip)$" -benchtime=3x -benchmem` from `kernel`. These are short local samples, not performance guarantees. `BenchmarkReportWeeklyPivot` aggregates a year of dates by ISO week and checkbox state, checking record count and sum on each pass. It excludes file loading, cross-client transport and rendering.
+Windows amd64, i7-14700KF, `go test -tags "fts5 sqlcipher" -p 1 ./model ./av -run "^$" -bench "Benchmark(ReportWeeklyPivot|DatabaseRoundTrip)$" -benchtime=3x -benchmem` from `inkwell`. These are short local samples, not performance guarantees. `BenchmarkReportWeeklyPivot` aggregates a year of dates by ISO week and checkbox state, checking record count and sum on each pass. It excludes file loading, cross-client transport and rendering.
 
 | Rows | Pivot before | Pivot after | Allocated bytes/op before | Allocated bytes/op after |
 | ---: | ---: | ---: | ---: | ---: |
@@ -27,9 +27,9 @@ Separate `BenchmarkDatabaseRoundTrip` sample for a native two-column table (pars
 
 ## What counts as API and MCP compatibility
 
-For every checkpoint, maintain a matrix of user workflows, kernel operations, HTTP contracts, MCP actions, permissions, tests and outstanding gaps. Include existing features, not just new ones. A workflow is complete when a client can discover the inputs, perform the operation and verify the result without manually copying internal IDs. MCP may combine several HTTP calls; it need not mirror route names or mouse gestures.
+For every checkpoint, maintain a matrix of user workflows, Inkwell operations, HTTP contracts, MCP actions, permissions, tests and outstanding gaps. Include existing features, not just new ones. A workflow is complete when a client can discover the inputs, perform the operation and verify the result without manually copying internal IDs. MCP may combine several HTTP calls; it need not mirror route names or mouse gestures.
 
-- **One implementation:** use shared kernel rules for queries, validation, calculations, permissions, conflict detection and persistence. Clients can configure and read back views, widgets and layouts without reproducing rendering code. Results include stable identifiers and typed values, not just rendered HTML.
+- **One implementation:** use shared Inkwell rules for queries, validation, calculations, permissions, conflict detection and persistence. Clients can configure and read back views, widgets and layouts without reproducing rendering code. Results include stable identifiers and typed values, not just rendered HTML.
 - **Discovery and evolution:** expose supported operations, field types, options, relationships and schema versions. Preserve existing clients and saved data; test compatibility before changing contracts. Field renames must preserve references in formulas, views and automations.
 - **Reads:** support equivalent filters, ordering, grouping, aggregation, pagination, drill-down and historical queries. Return underlying record references, coverage and actionable errors. Respect notebook isolation, locked data, existing MCP redaction and caller permissions.
 - **Writes:** offer impact previews for destructive or bulk operations, detect stale revisions and prevent duplicate effects on retries. Distinguish unlinking from deleting. Document undo, partial failure and recovery behavior. Apply the same protections to agent-triggered automations as to manual actions.

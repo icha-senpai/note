@@ -6,13 +6,13 @@
 
 # Scribli
 
-Scribli is a local-first desktop knowledge workspace for writing, linking, outlining, querying, exporting, and maintaining long-lived personal notes. It is based on SiYuan, keeps the inherited AGPL-3.0 license, and is being reshaped into a self-contained application that does not depend on official upstream hosted services.
+Scribli is an independently maintained, local-first desktop knowledge workspace powered by **Inkwell**. It is based on SiYuan and remains licensed under AGPL-3.0. It does not require upstream hosted services.
 
-This repository contains the Scribli Windows desktop frontend, Go kernel, and selected local Go dependency forks under `third_party/forks`. The application stores user data in a local workspace first. Optional sync is controlled by the user and points only at user-configured S3, WebDAV, or local-folder storage.
+This repository contains the Scribli Windows desktop frontend, Inkwell (its local Go engine), and selected local Go dependency forks under `third_party/forks`. The application stores user data in a local workspace first. Optional sync is controlled by the user and points only at user-configured S3, WebDAV, or local-folder storage.
 
 ## Project Status
 
-Scribli is a fork in active cleanup. The Windows desktop path builds and packages, but this repository still contains inherited architecture, file names, internal identifiers, comments, generated assets, and upstream source history. Upstream copyright notices in inherited source files must stay intact.
+Scribli follows its own roadmap rather than tracking SiYuan releases. On Windows, `Scribli.exe` starts `resources\inkwell\Inkwell.exe` to manage the workspace. The rename does not require a notebook conversion. Existing workspace identifiers, historical records and inherited copyright notices are preserved.
 
 ## Core Features
 
@@ -36,7 +36,7 @@ Scribli is a fork in active cleanup. The Windows desktop path builds and package
 
 ## Standalone Markdown
 
-Choose **Workspace menu > Markdown editor**, use Windows **Open with > Scribli Markdown** after installation, or run `Scribli.exe --scribli-markdown "C:\Notes\Example.md"`. Development builds can run `pnpm run start:markdown` from `app`. The editor runs without the notebook kernel. Installation does not override an existing Windows default.
+Choose **Workspace menu > Markdown editor**, use Windows **Open with > Scribli Markdown** after installation, or run `Scribli.exe --scribli-markdown "C:\Notes\Example.md"`. Development builds can run `pnpm run start:markdown` from `app`. The editor runs without Inkwell. Installation does not override an existing Windows default.
 
 Autosave is on by default for named files. Turn it off in the footer to save manually. If another program changes the file, use **Save As** to keep both copies. After a crash, open the editor without a file or choose **Recover draft**. Recovered text opens separately and must be saved explicitly. Recovery drafts use Windows account encryption; they are not a substitute for backups.
 
@@ -119,9 +119,9 @@ No official Scribli release channel is published from this repository yet. Until
 
 Required tools:
 
-- Go matching the `go` directive in `kernel/go.mod`.
+- Go matching the `go` directive in `inkwell/go.mod`.
 - Node.js and pnpm matching `app/package.json`.
-- On Windows, a C compiler is required for CGO kernel builds. The local setup has used `w64devkit`.
+- On Windows, a C compiler is required for CGO Inkwell builds. The local setup has used `w64devkit`.
 
 Install frontend dependencies:
 
@@ -138,10 +138,10 @@ pnpm run lint
 pnpm test
 ```
 
-Run kernel tests from the kernel directory. On Windows with repo-local caches and `w64devkit`:
+Run Inkwell tests from the `inkwell` directory. On Windows with repo-local caches and `w64devkit`:
 
 ```powershell
-cd C:\Users\(user)\Documents\GitHub\note\kernel
+cd C:\Users\(user)\Documents\GitHub\note\inkwell
 $env:PATH=(Resolve-Path "..\.tools\w64devkit\bin").Path + ";" + $env:PATH
 $env:GOPATH=(Resolve-Path "..\.tools").Path + "\go-path"
 $env:GOCACHE=(Resolve-Path "..\.tools").Path + "\go-build-cache"
@@ -153,7 +153,7 @@ $env:CC=(Resolve-Path "..\.tools\w64devkit\bin\gcc.exe").Path
 go test ./...
 ```
 
-The kernel module path is `github.com/icha-senpai/note/kernel`. Scribli-owned local Go forks use `github.com/icha-senpai/note/third_party/forks/<name>` and are resolved by local `replace` rules in `kernel/go.mod`.
+The Inkwell module path is `github.com/icha-senpai/note/inkwell`. Scribli-owned local Go forks use `github.com/icha-senpai/note/third_party/forks/<name>` and are resolved by local `replace` rules in `inkwell/go.mod`.
 
 ## Build Instructions
 
@@ -173,7 +173,7 @@ pnpm run dist
 
 The dist script uses `--publish=never`, and `electron-builder.yml` sets `publish: null`. Publishing remains disabled until Scribli has its own release pipeline.
 
-If the packaged app cannot find the kernel, build or copy the Scribli kernel binary into `app\kernel` using the repository's current build scripts before running the packaging command.
+If the packaged app cannot find Inkwell, build or copy the Inkwell binary into `app\inkwell` using the repository's current build scripts before running the packaging command.
 
 ## Workspace And Backup Guidance
 

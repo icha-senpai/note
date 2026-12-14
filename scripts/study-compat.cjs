@@ -1,4 +1,4 @@
-// Usage: node scripts/study-compat.cjs <separately built prior Scribli kernel>
+// Usage: node scripts/study-compat.cjs <separately built prior Inkwell>
 // Only fresh workspaces and a private local-folder provider are used.
 const assert = require("node:assert/strict");
 const {spawn} = require("node:child_process");
@@ -10,7 +10,7 @@ const {setTimeout: delay} = require("node:timers/promises");
 
 const repo = path.resolve(__dirname, "..");
 const app = path.join(repo, "app");
-const current = path.join(app, "kernel", "Scribli-Kernel.exe");
+const current = path.join(app, "inkwell", "Inkwell.exe");
 const prior = path.resolve(process.argv[2] || "");
 const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 assert.notEqual(digest(prior), digest(current), "Use a different, prior build");
@@ -60,7 +60,7 @@ async function start(exe, name, initialized = false) {
     const deadline = Date.now() + 45000;
     while (true) {
         assert.equal(child.exitCode, null, `${name} exited during startup`);
-        if (Date.now() > deadline) throw new Error(`${name}: kernel startup timed out`);
+        if (Date.now() > deadline) throw new Error(`${name}: Inkwell startup timed out`);
         const boot = await api("system/bootProgress").catch(() => null);
         if (boot?.progress === 100) break;
         await delay(200);
@@ -131,9 +131,26 @@ async function run() {
     await study("review", {rating: 4, scheduleRevision: original.scheduleRevision});
     const queued = (await study("cards")).cards[0];
     await next.sync(true);
+    if (process.argv.includes("--expect-id-refusal")) {
+        const snapshot = dir => Object.fromEntries(fs.readdirSync(dir, {recursive: true})
+            .filter(file => fs.statSync(path.join(dir, file)).isFile())
+            .map(file => [file, digest(path.join(dir, file))]));
+        const previous = old.files();
+        const latest = next.files();
+        assert.notDeepEqual(previous, latest);
+        const published = snapshot(remote);
+        assert.ok(Object.keys(published).length);
+        await assert.rejects(old.preview(), /prior: sync\/previewManualSync: cloud file ID mismatch/);
+        assert.deepEqual(old.files(), previous);
+        assert.deepEqual(next.files(), latest);
+        assert.deepEqual(snapshot(remote), published);
+        assert.equal((await study("history")).reviews.length, 2);
+        console.log("Prior refused new repository IDs; both native study generations and published files unchanged");
+        return;
+    }
     await old.sync(false);
     assert.deepEqual(old.files(), next.files());
-    // Transaction-aware kernels create this directory for their local journal.
+    // Transaction-aware inkwells create this directory for their local journal.
     const localBackups = path.join(old.workspace, "study-backups");
     assert.deepEqual(fs.existsSync(localBackups) ? fs.readdirSync(localBackups) : [], [], "backup or index synced to prior device");
     const stale = await next.preview();
@@ -168,7 +185,7 @@ async function run() {
     await next.sync(true);
     await old.sync(false);
     assert.deepEqual(old.files(), next.files());
-    console.log("Rollback synced to prior kernel; original schedule and history preserved");
+    console.log("Rollback synced to prior inkwell; original schedule and history preserved");
 }
 
 run().catch(error => {

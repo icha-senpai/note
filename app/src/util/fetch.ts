@@ -3,7 +3,7 @@ import {Constants} from "../constants";
 import {ipcRenderer} from "electron";
 /// #endif
 import {processMessage} from "./processMessage";
-import {kernelError} from "./kernelFault";
+import {inkwellError} from "./inkwellFault";
 import {initializeWorkspaceEpoch, workspaceRequest} from "./workspaceEpoch";
 
 const pendingRequests = new Set<Promise<unknown>>();
@@ -141,7 +141,7 @@ export const fetchPost = (
             if (e?.name !== "AbortError") {
                 console.warn("fetch post failed [" + e + "], url [" + url + "]");
                 if (url === "/api/transactions" && (e.message === "Failed to fetch" || e.message === "Unexpected end of JSON input")) {
-                    kernelError();
+                    inkwellError();
                 }
             }
             throw e;
@@ -159,7 +159,7 @@ export const fetchPost = (
         }
         console.warn("fetch post failed [" + e + "], url [" + url + "]");
         if (url === "/api/transactions" && (e.message === "Failed to fetch" || e.message === "Unexpected end of JSON input")) {
-            kernelError();
+            inkwellError();
             return;
         }
         /// #if !BROWSER

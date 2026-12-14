@@ -2,8 +2,10 @@ import {Dialog} from "../../dialog";
 import {fetchSyncPost} from "../../util/fetch";
 import {Constants} from "../../constants";
 import {upDownHint} from "../../util/upDownHint";
+import {isEncryptedBox} from "../../util/pathName";
+import {isBrowser} from "../../util/functions";
 
-interface CanvasReference {value: string; label: string; path?: string}
+interface CanvasReference {value: string; label: string; path?: string; refID?: string; scan?: string; search?: string}
 
 const plainText = (html: string) => {
     const template = document.createElement("template");
@@ -11,11 +13,12 @@ const plainText = (html: string) => {
     return template.content.textContent.trim();
 };
 
-export const pickCanvasReference = (kind: string, blockID?: string, allowUpload = true): Promise<CanvasReference | null> => new Promise(resolve => {
+export const pickCanvasReference = (kind: string, blockID?: string, allowUpload = true, boardID?: string): Promise<CanvasReference | null> => new Promise(resolve => {
     let completed = false;
     let requestID = 0;
     let timer: number;
     let items: CanvasReference[] = [];
+    let owner = "";
     const finish = (item: CanvasReference | null) => {
         if (completed) { return; }
         completed = true;
@@ -23,7 +26,7 @@ export const pickCanvasReference = (kind: string, blockID?: string, allowUpload 
         resolve(item);
         dialog.destroy();
     };
-    const title = {document: "canvasDocumentPicker", block: "canvasBlockPicker", database: "database", asset: "assets"}[kind];
+    const title = {document: "canvasDocumentPicker", block: "canvasBlockPicker", database: "database", record: "knowledgeRecords", asset: "assets"}[kind];
     const dialog = new Dialog({
         title: window.scribli.languages[title],
         width: "min(90vw, 720px)",
@@ -31,7 +34,10 @@ export const pickCanvasReference = (kind: string, blockID?: string, allowUpload 
 <input class="b3-text-field fn__block" data-type="reference-search" aria-label="${window.scribli.languages.search}" placeholder="${window.scribli.languages.canvasSearchOrLink}">
 ${kind === "asset" && allowUpload ? `<div class="fn__hr"></div><label class="b3-button b3-button--outline" style="position:relative;align-self:flex-start">${window.scribli.languages.browseLocalFile}<input class="b3-form__upload" type="file" data-type="asset-file" aria-label="${window.scribli.languages.browseLocalFile}"></label>` : ""}
 <div class="fn__hr"></div><div class="ft__smaller ft__error fn__none" data-type="picker-error" role="alert"></div>
+<div role="status" data-type="reference-warning"></div>
+<button type="button" class="b3-button b3-button--text" data-type="reference-retry" hidden>${window.scribli.languages.refresh}</button>
 <ul class="b3-list b3-list--background" data-type="reference-results" style="max-height:45vh;overflow:auto"></ul>
+<div data-type="reference-pages" hidden><button type="button" class="b3-button b3-button--text">${window.scribli.languages.previous}</button><span role="status"></span><button type="button" class="b3-button b3-button--text">${window.scribli.languages.next}</button></div>
 </div><div class="b3-dialog__action"><button type="button" class="b3-button b3-button--cancel" data-type="cancel">${window.scribli.languages.cancel}</button></div>`,
         destroyCallback() { if (!completed) { completed = true; clearTimeout(timer); resolve(null); } },
     });
@@ -39,8 +45,16 @@ ${kind === "asset" && allowUpload ? `<div class="fn__hr"></div><label class="b3-
     const list = dialog.element.querySelector<HTMLUListElement>('[data-type="reference-results"]');
     const error = dialog.element.querySelector<HTMLElement>('[data-type="picker-error"]');
     dialog.element.dataset.key = "canvas-reference-picker";
-    const search = async () => {
+    const pages = dialog.element.querySelector<HTMLElement>('[data-type="reference-pages"]');
+    const [prev, next] = Array.from(pages.querySelectorAll("button"));
+    const warning = dialog.element.querySelector<HTMLElement>('[data-type="reference-warning"]');
+    const retry = dialog.element.querySelector<HTMLButtonElement>('[data-type="reference-retry"]');
+    const search = async (page = 1, scan?: string) => {
         const token = ++requestID;
+        retry.hidden = true;
+        warning.textContent = "";
+        pages.hidden = true;
+        items = [];
         let matches: CanvasReference[] = [];
         error.classList.add("fn__none");
         const query = input.value.trim();
@@ -55,10 +69,44 @@ ${kind === "asset" && allowUpload ? `<div class="fn__hr"></div><label class="b3-
                 const info = await fetchSyncPost("/api/block/getBlockDOM", {id});
                 if (info.code !== 0) { throw new Error(info.msg); }
                 matches = [{value: id, label: (kind === "document" || id === response.data.rootID ? response.data.rootTitle : "") || plainText(info.data.dom).slice(0, 160) || id, path: response.data.rootTitle}];
-            } else if (kind === "database") {
-                response = await fetchSyncPost("/api/av/searchAttributeView", {keyword: query});
-                if (response.code !== 0) { throw new Error(response.msg); }
-                matches = (response.data.results || []).map((item: {avID: string, avName: string, hPath: string}) => ({value: item.avID, label: item.avName || window.scribli.languages.database, path: item.hPath}));
+            } else if (kind === "database" || kind === "record") {
+                if (kind === "database" && blockID && !owner) {
+                    const info = await fetchSyncPost("/api/block/getBlockInfo", {id: blockID});
+                    if (info.code !== 0 || !info.data?.box) throw new Error(info.msg || window.scribli.languages.canvasSearchFailed);
+                    owner = info.data.box;
+                }
+                if (kind === "record" || owner && isEncryptedBox(owner)) {
+                    response = kind === "record" ?
+                        await fetchSyncPost("/api/canvas/call", {action: "records", id: boardID, contextBlock: blockID, search: query, page, scan}) :
+                        await fetchSyncPost(isBrowser() ? "/api/knowledge/call" : "/api/knowledge/desktop",
+                            {notebook: owner, action: "query", kind, search: query, page});
+                    if (response.code !== 0) throw new Error(response.msg);
+                    if (token !== requestID || completed) return;
+                    const data = kind === "record" ? response.data.structuredContent : response.data;
+                    if (kind === "record") {
+                        if (data.unavailable.length) warning.textContent = `${window.scribli.languages.canvasSkippedDatabases}: ${data.unavailable.length}`;
+                        for (const item of data.items) {
+                            matches.push({value: item.id, label: item.title || item.id, path: [item.database, item.id].filter(Boolean).join(" / "), scan: data.scan, search: query});
+                        }
+                    } else {
+                        for (const item of data.objects || []) {
+                            if (item.unavailable || !item.anchors?.length) continue;
+                            matches.push({value: item.nativeID, refID: item.anchors[0].block, label: item.title, path: item.nativeID});
+                        }
+                    }
+                    const count = Math.ceil(data.total / 100);
+                    pages.hidden = count <= 1 && page === 1;
+                    pages.querySelector("span").textContent = `${page} / ${count}`;
+                    prev.disabled = page === 1;
+                    next.disabled = page >= count;
+                    prev.onclick = () => search(page - 1, data.scan);
+                    next.onclick = () => search(page + 1, data.scan);
+                } else {
+                    response = await fetchSyncPost("/api/av/searchAttributeView", {keyword: query, blockID});
+                    if (response.code !== 0) throw new Error(response.msg);
+                    matches = (response.data.results || []).map((item: {avID: string, avName: string, hPath: string, blockID: string}) =>
+                        ({value: item.avID, refID: item.blockID, label: item.avName || window.scribli.languages.database, path: item.hPath}));
+                }
             } else if (kind === "asset") {
                 response = await fetchSyncPost("/api/search/searchAsset", {k: query});
                 if (response.code !== 0) { throw new Error(response.msg); }
@@ -74,6 +122,7 @@ ${kind === "asset" && allowUpload ? `<div class="fn__hr"></div><label class="b3-
             if (token !== requestID || completed) { return; }
             items = matches;
             list.replaceChildren();
+            list.scrollTop = 0;
             items.forEach((item, index) => {
                 const row = document.createElement("li");
                 row.className = "b3-list-item" + (index === 0 ? " b3-list-item--focus" : "");
@@ -107,11 +156,20 @@ ${kind === "asset" && allowUpload ? `<div class="fn__hr"></div><label class="b3-
             list.replaceChildren();
             error.textContent = failure.message || window.scribli.languages.canvasSearchFailed;
             error.classList.remove("fn__none");
+            retry.hidden = false;
         }
+    };
+    retry.onclick = () => {
+        clearTimeout(timer);
+        void search();
+        input.focus();
     };
     input.addEventListener("input", event => {
         if ((event as InputEvent).isComposing) { return; }
         ++requestID;
+        retry.hidden = true;
+        warning.textContent = "";
+        pages.hidden = true;
         list.replaceChildren();
         items = [];
         clearTimeout(timer);

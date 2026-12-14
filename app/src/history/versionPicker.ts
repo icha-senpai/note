@@ -3,6 +3,7 @@ import {Dialog} from "../dialog";
 import type {App} from "../index";
 import {fetchSyncPost} from "../util/fetch";
 import {showDocVersionDiff} from "./docDiff";
+import {reviewEarlierText} from "./branchHistory";
 import {findPreviousHistoryTime, type IDocVersionRef} from "./docDiffCore";
 
 export const openVersionPicker = (app: App, id: string, notebook: string, selected?: string, op = "all") => {
@@ -20,6 +21,7 @@ export const openVersionPicker = (app: App, id: string, notebook: string, select
     <div role="status" class="ft__on-surface"></div>
 </div>
 <div class="b3-dialog__action">
+    <button class="b3-button b3-button--outline" data-action="recoverText">${lang.branchHistoryReview}</button>
     <button class="b3-button b3-button--outline" data-action="previous">${lang.historyPrevious}</button>
     <button class="b3-button" data-action="compare">${lang.compare}</button>
 </div>`,
@@ -51,6 +53,7 @@ export const openVersionPicker = (app: App, id: string, notebook: string, select
         base.disabled = other.disabled = busy;
         button("compare").disabled = busy || base.value === other.value;
         button("previous").disabled = busy || versions.get(base.value).type !== "history";
+        button("recoverText").disabled = busy || versions.get(base.value).type === "current" || !notebook || window.scribli.config.readonly;
         button("history").disabled = button("snapshots").disabled = busy;
     };
     base.onchange = other.onchange = update;
@@ -109,6 +112,10 @@ export const openVersionPicker = (app: App, id: string, notebook: string, select
         if (root.isConnected) showDocVersionDiff(app, a, b);
     };
     button("compare").onclick = () => run(() => compare(base.value, other.value));
+    button("recoverText").onclick = () => run(async () => {
+        const ref = await resolve(versions.get(base.value));
+        if (root.isConnected) await reviewEarlierText(notebook, id, ref);
+    });
     button("previous").onclick = () => run(async () => {
         const previous = await findPreviousHistoryTime(base.value, history, () => root.isConnected);
         if (!previous) {

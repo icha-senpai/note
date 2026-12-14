@@ -66,6 +66,7 @@ interface Cell {
 }
 
 export interface CheckpointAudit {
+    missing?: Array<{revision: string; labels: string[]; source?: string; capture?: string; plan?: string}>;
     bytes: number;
     verified: number;
     damaged: number;
@@ -121,7 +122,9 @@ export const databaseReport = (main: HTMLElement, fields: Array<{id: string; nam
                                request: (report: object) => Promise<Report>, active: () => boolean, open: (id: string) => void,
                                pin: (widget: Omit<Widget, "object">) => Promise<void>,
                                retain: (checkpointName: string, databaseRevision: string, plan?: string, historyCapture?: string) => Promise<Checkpoint>,
-                               verify: () => Promise<CheckpointAudit>) => {
+                               verify: () => Promise<CheckpointAudit>,
+                               rebuild: (revision: string, plan: string) => Promise<void>,
+                               retire: (id: string, plan?: string) => Promise<{plan: string; remaining: number; bytes: number}>) => {
     const lang = window.scribli.languages;
     const add = <T extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: T, text = "") => {
         const el = document.createElement(tag);
@@ -161,9 +164,33 @@ export const databaseReport = (main: HTMLElement, fields: Array<{id: string; nam
                 `${lang.reportVerifiedCopies}: ${audit.verified}`,
                 `${lang.reportDamagedCopies}: ${audit.damaged}`,
                 `${lang.reportInvalidNames}: ${audit.invalidLabels}`,
+                `${lang.reportMissingCopies}: ${audit.missing?.length || 0}`,
                 `${lang.reportUnnamedCopies}: ${audit.recoverable}`,
                 `${lang.reportSharedBytes}: ${audit.sharedBytes.toLocaleString()} B`,
             ].join(" / ");
+            for (const copy of audit.missing || []) {
+                const row = add(verification, "div");
+                add(row, "strong", `${lang.reportMissingCopies} / ${copy.revision.slice(0, 12)}`);
+                add(row, "div", `${lang.reportAffectedLabels}: ${copy.labels.length}`);
+                if (!copy.plan) {
+                    add(row, "p", lang.reportNoMatch);
+                    continue;
+                }
+                add(row, "p", copy.source === "live" ? lang.reportLiveMatch : `${lang.reportHistoryMatch}: ${copy.capture}`);
+                if (window.scribli.config.readonly) continue;
+                const repair = button(row, lang.reportRebuild, async () => {
+                    repair.disabled = true;
+                    try {
+                        await rebuild(copy.revision, copy.plan);
+                        if (!active()) return;
+                        verification.replaceChildren();
+                        notice.textContent = lang.reportRebuilt;
+                        await render();
+                    } catch (error) {
+                        if (active()) notice.textContent = error.message;
+                    }
+                });
+            }
             for (const copy of audit.copies) {
                 const row = add(verification, "div");
                 const label = add(row, "strong", copy.labels.map(id => titles.get(id) || id).join(", ") || lang.reportUnnamedCopies);
@@ -385,6 +412,41 @@ export const databaseReport = (main: HTMLElement, fields: Array<{id: string; nam
                 });
                 add(line, "small", `${lang.databaseRecords}: ${cp.records} / ${lang.databaseFields}: ${cp.fields} / ${bytes(cp.bytes)}`);
                 if (cp.sourceCapture) add(line, "small", ` / ${lang.reportRetainedFrom}: ${cp.sourceCapture}`);
+                if (window.scribli.config.readonly) continue;
+                const review = button(line, lang.reportReviewRetention, async () => {
+                    review.disabled = true;
+                    try {
+                        const impact = await retire(cp.id);
+                        if (!active() || token !== version) return;
+                        const panel = add(line, "div");
+                        add(panel, "p", `${impact.remaining ? lang.reportRetireAlias : lang.reportRetireLast} ${bytes(impact.bytes)}`);
+                        const apply = button(panel, lang.reportMoveToHistory, async () => {
+                            panel.inert = true;
+                            try {
+                                await retire(cp.id, impact.plan);
+                                if (!active()) return;
+                                if (capture.value === cp.id) capture.value = "";
+                                if (comparison.value === cp.id) comparison.value = "";
+                                verification.replaceChildren();
+                                notice.textContent = lang.reportRetired;
+                                await render();
+                            } catch (error) {
+                                notice.textContent = error.message;
+                                panel.remove();
+                                review.disabled = false;
+                            }
+                        });
+                        button(panel, lang.cancel, () => {
+                            panel.remove();
+                            review.disabled = false;
+                            review.focus();
+                        });
+                        apply.focus();
+                    } catch (error) {
+                        notice.textContent = error.message;
+                        review.disabled = false;
+                    }
+                });
             }
             const saved = data.capture?.startsWith("saved-");
             const historical = data.capture && !saved;

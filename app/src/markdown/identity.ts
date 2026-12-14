@@ -1,5 +1,5 @@
 // Match Lute.NewNodeID (ast/node.go): local timestamp + seven lowercase letters
-// or digits. This also works before Lute loads and in the kernel-free main process.
+// or digits. This also works before Lute loads and in the inkwell-free main process.
 export const createMarkdownInstanceId = (source: Pick<Crypto, "getRandomValues"> = globalThis.crypto, now = new Date()): string => {
     const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
     const timestamp = [now.getFullYear().toString().padStart(4, "0"), ...[now.getMonth() + 1, now.getDate(),

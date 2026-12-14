@@ -99,7 +99,7 @@ type TEventBus = "ws-main" | "sync-start" | "sync-end" | "sync-fail" |
     "destroy-protyle" |
     "lock-screen" |
     "code-language-update" | "code-language-change" |
-    "kernel-plugin-state-change"
+    "inkwell-plugin-state-change" | "kernel-plugin-state-change"
 type TAVView = "table" | "gallery" | "kanban" | "calendar"
 type TAVAlign = "" | "left" | "center" | "right"
 type TAVCol =

@@ -18,8 +18,8 @@ extraFiles:
 win:
   icon: "src/assets/icon.ico"
   extraResources:
-    - from: "kernel"
-      to: "kernel"
+    - from: "inkwell"
+      to: "inkwell"
   requestedExecutionLevel: "asInvoker"
   signtoolOptions:
     signingHashAlgorithms: [ 'sha256' ]

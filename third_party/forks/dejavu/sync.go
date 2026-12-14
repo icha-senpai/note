@@ -237,6 +237,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base syncBase,
 		return
 	}
 	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, latestSyncFiles, false)
+	if repo.BeforeSyncCheckout != nil && cloudLatest.ID != "" {
+		if err = repo.BeforeSyncCheckout(latestFiles, cloudLatestFiles, latestSyncFiles); err != nil {
+			return
+		}
+	}
 
 	latestFileMap := map[string]*entity.File{}
 	for _, file := range latestFiles {
@@ -1177,7 +1182,7 @@ func (repo *Repo) downloadCloudFile(id string, count, total int, context map[str
 	ret = &entity.File{}
 	err = gulu.JSON.UnmarshalJSON(data, ret)
 	if err == nil && (!strings.EqualFold(ret.ID, id) ||
-		!strings.EqualFold(entity.NewFile(ret.Path, ret.Size, ret.Updated).ID, ret.ID)) {
+		!ret.ValidID()) {
 		return 0, nil, errors.New("cloud file ID mismatch")
 	}
 	return

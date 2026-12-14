@@ -49,14 +49,18 @@ import (
 )
 
 type Repo struct {
-	DataPath    string
-	Path        string
-	HistoryPath string
-	TempPath    string
-	DeviceID    string
-	DeviceName  string
-	DeviceOS    string
-	IgnoreLines []string
+	// BeforeSyncCheckout can preserve application-level generations before
+	// file-level conflict resolution. All incoming chunks are locally available.
+	BeforeSyncCheckout func(local, remote, base []*entity.File) error
+	BeforeSyncUpload   func(local, remote, base []*entity.File) error
+	DataPath           string
+	Path               string
+	HistoryPath        string
+	TempPath           string
+	DeviceID           string
+	DeviceName         string
+	DeviceOS           string
+	IgnoreLines        []string
 
 	store       *Store
 	chunkPol    chunker.Pol
@@ -298,7 +302,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	seenFiles := map[string]bool{}
 	for _, f := range files {
 		if f == nil || f.Size < 0 || len(f.Chunks) == 0 || !validObjectID(f.ID) || !referencedFileIDs[strings.ToLower(f.ID)] ||
-			!strings.EqualFold(entity.NewFile(f.Path, f.Size, f.Updated).ID, f.ID) {
+			!f.ValidID() {
 			return nil, errors.New("invalid cloud file metadata")
 		}
 		seenFiles[strings.ToLower(f.ID)] = true

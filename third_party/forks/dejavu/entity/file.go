@@ -19,6 +19,7 @@ package entity
 import (
 	"bytes"
 	"strconv"
+	"strings"
 
 	"github.com/icha-senpai/note/third_party/forks/dejavu/util"
 )
@@ -46,4 +47,19 @@ func NewFile(path string, size int64, updated int64) (ret *File) {
 
 func (f *File) SecUpdated() int64 {
 	return f.Updated / 1000
+}
+
+// Independent devices can write the same monthly log in the same second.
+// Bind new study objects to their ordered content as well as their path.
+func (f *File) StudyID() string {
+	if !strings.HasPrefix(f.Path, "/storage/riff/") || len(f.Chunks) == 0 {
+		return ""
+	}
+	return util.Hash([]byte("riff-v2\x00" + f.Path + "\x00" + strconv.FormatInt(f.Updated, 10) + "\x00" +
+		strconv.FormatInt(f.Size, 10) + "\x00" + strings.Join(f.Chunks, "\x00")))
+}
+
+func (f *File) ValidID() bool {
+	return strings.EqualFold(NewFile(f.Path, f.Size, f.Updated).ID, f.ID) ||
+		f.ID != "" && strings.EqualFold(f.StudyID(), f.ID)
 }

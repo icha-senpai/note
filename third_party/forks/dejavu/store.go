@@ -177,7 +177,7 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 				return nil, getFileErr
 			}
 			if file.Size < 0 || len(file.Chunks) == 0 ||
-				!strings.EqualFold(entity.NewFile(file.Path, file.Size, file.Updated).ID, file.ID) {
+				!file.ValidID() {
 				return nil, errors.New("invalid referenced file metadata")
 			}
 

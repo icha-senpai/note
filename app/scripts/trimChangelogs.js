@@ -2,7 +2,7 @@ const fsPromises = require("fs").promises;
 const path = require("path");
 
 // Trim changelogs, keeping only the top-level changelogs/v{version}/ directory. Prerelease builds delete the whole changelogs directory.
-// The version must match package.json and kernel/util/working.go Ver because the kernel reads this path.
+// The version must match package.json and inkwell/util/working.go Ver because the inkwell reads this path.
 async function trimChangelogs(changelogsDir, version) {
   let exists = true;
   try {

@@ -33,7 +33,7 @@ tetratelabs/wazero
 tiendc/go-deepcopy
 ```
 
-It also removed the large docs/examples/packaging folders identified in the first scan. PDF asset search now uses Scribli-owned best-effort text extraction in `kernel/model/pdf_text.go`, so the PDFium WASM runtime and Wazero runtime are no longer required.
+It also removed the large docs/examples/packaging folders identified in the first scan. PDF asset search now uses Scribli-owned best-effort text extraction in `inkwell/model/pdf_text.go`, so the PDFium WASM runtime and Wazero runtime are no longer required.
 
 The second cleanup pass removed the copied public dependency trees:
 
@@ -42,11 +42,11 @@ third_party/forks/github
 third_party/forks/external
 ```
 
-Kernel imports and remaining local fork imports now use normal upstream paths for public libraries. `kernel/go.mod` and `kernel/go.sum` record the upstream module versions and checksums.
+Inkwell imports and remaining local fork imports now use normal upstream paths for public libraries. `inkwell/go.mod` and `inkwell/go.sum` record the upstream module versions and checksums.
 
 ## Current Runtime Evidence
 
-The dependency graph was checked from `kernel/` with the repo-local Go caches and `w64devkit` C compiler:
+The dependency graph was checked from `inkwell/` with the repo-local Go caches and `w64devkit` C compiler:
 
 ```powershell
 $env:PATH=(Resolve-Path "..\.tools\w64devkit\bin").Path + ";" + $env:PATH
@@ -72,7 +72,7 @@ That command completed successfully. Runtime imports currently touch:
 | AWS SDK and `github.com/studio-b12/gowebdav` | User-controlled S3 and WebDAV sync from normal Go modules |
 | `github.com/imroc/req/v3`, `httpclient`, websocket and HTTP packages | User-triggered HTTP/API/plugin/MCP/AI paths |
 | `github.com/denisbrodbeck/machineid`, `github.com/shirou/gopsutil/v4` | Local machine identity and disk/system information reads from normal Go modules |
-| `kernel/model/pdf_text.go` | Scribli-owned best-effort PDF asset text extraction |
+| `inkwell/model/pdf_text.go` | Scribli-owned best-effort PDF asset text extraction |
 
 ## Keep Local Because Scribli Modified It
 
@@ -84,7 +84,7 @@ These should stay local unless we intentionally reimplement the Scribli-specific
 | `dejavu` | Contains Scribli sync/repository path behavior, including `.scribli` handling and removed official-cloud repair behavior. This protects local, S3, and WebDAV sync. |
 | `httpclient` | Carries Scribli user-agent behavior and should remain local until callers are reviewed. |
 | `lute` | Carries inherited parser behavior plus Scribli renaming. Keep local until the generated frontend `lute.min.js` rebuild path is restored. |
-| `dataparser`, `eventbus`, `filelock`, `encryption`, `logging`, `riff`, `gulu`, `go-humanize`, `clipboard`, `epub` | Small forks that are cheap to either keep or internalize. Review individually before deleting because some are direct kernel imports. |
+| `dataparser`, `eventbus`, `filelock`, `encryption`, `logging`, `riff`, `gulu`, `go-humanize`, `clipboard`, `epub` | Small forks that are cheap to either keep or internalize. Review individually before deleting because some are direct Inkwell imports. |
 
 ## High-Risk Audit Before Touching
 
@@ -94,7 +94,7 @@ These are not automatically bad, but they deserve real provenance/security revie
 | --- | --- | --- |
 | `go-sqlite3` | CGO, C amalgamation, SQLCipher, custom tokenizer | Keep local, diff against upstream, document exact Scribli patch, and add focused search/index tests. |
 | `pdfcpu` | Pure Go PDF parser/writer for export and PDF manipulation | Keep if PDF export needs it; otherwise remove the dependent export features later. |
-| `goja` and `goja_nodejs` | Executes plugin JavaScript in the kernel process | Keep only if kernel-side plugin execution remains. Otherwise move plugin execution out of the kernel in a separate project. |
+| `goja` and `goja_nodejs` | Executes plugin JavaScript in the Inkwell process | Keep only if Inkwell-side plugin execution remains. Otherwise move plugin execution out of the Inkwell in a separate project. |
 | AWS SDK credential loading | Supports S3 sync, including SDK credential providers | Keep S3 user-controlled, but review whether Scribli should allow `credential_process` execution from AWS config. |
 | `machineid` and `gopsutil` | Reads machine identity and local system/disk information | Keep only where local features need it; document what is read and do not send it anywhere by default. |
 | Scribli PDF text extractor | Parses untrusted PDF content streams for asset search | Keep small, best-effort, and covered by focused tests. It intentionally does not run OCR or embedded JavaScript. |
@@ -114,13 +114,13 @@ third_party/forks/github/PuerkitoBio/goquery/doc
 
 ## Returned To Normal Modules
 
-Copied public packages under `third_party/forks/github` and `third_party/forks/external` were moved back to normal Go module provenance through upstream import paths, `kernel/go.mod`, and `kernel/go.sum`.
+Copied public packages under `third_party/forks/github` and `third_party/forks/external` were moved back to normal Go module provenance through upstream import paths, `inkwell/go.mod`, and `inkwell/go.sum`.
 
 This includes general-purpose libraries such as `gin`, `cobra`, `fsnotify`, `go-openai`, `samber/lo`, `mimetype`, `goquery`, `validator`, `go-yaml`, `toml`, `jwt`, `websocket`, `oauth2`, `protobuf`, `golang.org/x/*`, AWS SDK/Smithy, WebDAV, and similar packages.
 
 ## Internalize Candidates
 
-These small wrappers may be simpler as Scribli-owned kernel packages instead of separate fork packages:
+These small wrappers may be simpler as Scribli-owned Inkwell packages instead of separate fork packages:
 
 ```text
 clipboard
@@ -144,5 +144,5 @@ Do this only when the code is tiny and clearly local. Internalizing `go-sqlite3`
 3. Completed: run `go list -deps ./...` and focused PDF extractor tests.
 4. Completed: add and expand `docs/THIRD-PARTY-PROVENANCE.md` for the remaining vendored code, including network-capable and process/system-capable paths.
 5. Next: decide whether S3 should continue using the broad AWS credential chain or only explicit Scribli sync configuration.
-6. Next: decide whether plugin JavaScript should keep running inside the kernel. If not, plan a plugin-runtime simplification around Electron/browser execution.
+6. Next: decide whether plugin JavaScript should keep running inside the inkwell. If not, plan a plugin-runtime simplification around Electron/browser execution.
 7. Completed: move general public libraries back to normal Go module provenance and delete copied `third_party/forks/github` and `third_party/forks/external` source trees.

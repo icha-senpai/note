@@ -11,7 +11,7 @@ export const resolveColor = (value: string, fallback = "#3575f0"): string => {
     return (variable && normalizeColor(getComputedStyle(document.documentElement).getPropertyValue(variable[1]))) || fallback;
 };
 
-// Kernel storage belongs to the workspace and survives Electron's changing ports.
+// Inkwell storage belongs to the workspace and survives Electron's changing ports.
 const storageKey = "local-scribli-colors";
 const readLibrary = (): ColorLibrary => sanitizeColorLibrary(window.scribli.storage?.[storageKey]);
 

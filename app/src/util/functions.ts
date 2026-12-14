@@ -1,6 +1,6 @@
 const CONTAINER_BACKEND_SET = new Set(["docker", "ios", "android", "harmony"]);
 
-export const isKernelInContainer = (): boolean => {
+export const isInkwellInContainer = (): boolean => {
     return CONTAINER_BACKEND_SET.has(window.scribli.config.system.container);
 };
 
@@ -10,7 +10,7 @@ export const isMobile = () => {
 
 // "windows" | "linux" | "darwin" | "docker" | "android" | "ios" | "harmony"
 export const getBackend = () => {
-    if (isKernelInContainer()) {
+    if (isInkwellInContainer()) {
         return window.scribli.config.system.container;
     } else {
         return window.scribli.config.system.os;

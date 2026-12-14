@@ -109,7 +109,7 @@ export const lockScreen = async (app: App) => {
 
 };
 
-// forceQuit is used when the kernel is disconnected and /api/system/exit cannot run.
+// forceQuit is used when the Inkwell is disconnected and /api/system/exit cannot run.
 export const forceQuit = () => {
     /// #if !BROWSER
     ipcRenderer.send(Constants.SCRIBLI_QUIT, location.port);

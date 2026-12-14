@@ -145,6 +145,11 @@ func (repo *Repo) SyncDownloadChecked(context map[string]interface{}, preview *S
 		return
 	}
 	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, latestSyncFiles, false)
+	if repo.BeforeSyncCheckout != nil {
+		if err = repo.BeforeSyncCheckout(latestFiles, cloudLatestFiles, latestSyncFiles); err != nil {
+			return
+		}
+	}
 	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves)
 
 	mergeResult.Upserts, mergeResult.Removes = repo.diffUpsertRemove(cloudLatestFiles, latestFiles, false)
@@ -247,6 +252,35 @@ func (repo *Repo) SyncUploadChecked(context map[string]interface{}, preview *Syn
 
 	if cloudLatest.ID == latest.ID {
 		return
+	}
+
+	if repo.BeforeSyncUpload != nil && cloudLatest.ID != "" {
+		missing, e := repo.localNotFoundFiles(cloudLatest.Files)
+		if e != nil {
+			return nil, e
+		}
+		size, _, e := repo.downloadCloudFilesPut(missing, context)
+		if e != nil {
+			return nil, e
+		}
+		trafficStat.DownloadFileCount += len(missing)
+		trafficStat.DownloadBytes += size
+		trafficStat.APIGet += len(missing)
+		remote, e := repo.getFiles(cloudLatest.Files)
+		if e != nil {
+			return nil, e
+		}
+		previous, e := repo.getFiles(repo.latestSync().Files)
+		if e != nil {
+			return nil, e
+		}
+		current, e := repo.getFiles(latest.Files)
+		if e != nil {
+			return nil, e
+		}
+		if e = repo.BeforeSyncUpload(current, remote, previous); e != nil {
+			return nil, e
+		}
 	}
 
 	availableSize := repo.cloud.GetAvailableSize()

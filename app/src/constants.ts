@@ -223,7 +223,7 @@ export abstract class Constants {
     public static readonly DIALOG_PASSWORD = "dialog-password";
     public static readonly DIALOG_SETPASSWORD = "dialog-setpassword";
     public static readonly DIALOG_BOOTSYNCFAILED = "dialog-bootsyncfailed";
-    public static readonly DIALOG_KERNELFAULT = "dialog-kernelfault";
+    public static readonly DIALOG_INKWELLFAULT = "dialog-inkwellfault";
     public static readonly DIALOG_STATEEXCEPTED = "dialog-stateexcepted";
     public static readonly DIALOG_ATTR = "dialog-attr";
     public static readonly DIALOG_SETCUSTOMATTR = "dialog-setcustomattr";
