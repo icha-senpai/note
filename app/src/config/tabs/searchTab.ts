@@ -2,6 +2,7 @@ import type {SettingTabBuilder} from "../setting/builder";
 
 const registerSearchQueryGroup = (tab: SettingTabBuilder) => {
     const group = tab.group("query", "");
+    group.switch("search.groupFolded", {title: window.scribli.languages.groupFolded});
 
     group.switchQuery({
         key: "blockType",

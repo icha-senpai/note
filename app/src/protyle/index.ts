@@ -290,6 +290,7 @@ export class Protyle {
             }
 
             if (this.protyle.options.mode !== "preview" &&
+                window.scribli.config.fileTree.restoreDocPosition !== false &&
                 options.rootId && window.scribli.storage[Constants.LOCAL_FILEPOSITION][options.rootId] &&
                 (
                     mergedOptions.action.includes(Constants.CB_GET_SCROLL) ||

@@ -17,14 +17,24 @@ Scribli is a fork in active cleanup. The Windows desktop path builds and package
 ## Core Features
 
 - Block-based editor with Markdown WYSIWYG behavior.
+- Standalone Vditor for local `.md`, `.markdown`, and `.mdown` files, with WYSIWYG, instant rendering, source, split view, offline previews, autosave, and encrypted recovery drafts.
 - Block references, backlinks, outlines, and document navigation.
 - Attribute views and queryable local data.
 - Local assets, file attachments, and export support.
 - PDF, HTML, Word, Markdown, EPUB, and asset-oriented export workflows inherited from the upstream project.
 - Ebook bridge workflows: import EPUB into editable Scribli documents, optionally import/export MOBI and AZW/AZW3 through a user-configured local `ebook-convert` executable.
 - Local snapshots, repository history, manual backups, and restore workflows.
+- Side-by-side document comparisons in **File history > Compare**, including earlier versions and local snapshots, without restoring either copy.
 - User-controlled sync through S3, WebDAV, or local-folder providers.
 - Optional local HTTP API, WebSocket UI channel, plugin system, AI provider configuration, and MCP support when enabled or configured by the user.
+
+## Standalone Markdown
+
+Choose **Workspace menu > Markdown editor**, use Windows **Open with > Scribli Markdown** after installation, or run `Scribli.exe --scribli-markdown "C:\Notes\Example.md"`. Development builds can run `pnpm run start:markdown` from `app`. The editor runs without the notebook kernel. Installation does not override an existing Windows default.
+
+Autosave is on by default for named files. Turn it off in the footer to save manually. If another program changes the file, use **Save As** to keep both copies. After a crash, open the editor without a file or choose **Recover draft**. Recovered text opens separately and must be saved explicitly. Recovery drafts use Windows account encryption; they are not a substitute for backups.
+
+The editor opens UTF-8 files up to 16 MiB and switches to source only above 256 KiB. Relative images resolve inside the document folder and its subfolders. The image picker can copy an outside image into that folder with confirmation. Remote images are not fetched.
 
 ## Local-First Behavior
 

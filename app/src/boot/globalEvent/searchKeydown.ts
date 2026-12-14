@@ -18,6 +18,14 @@ import {getUnRefList} from "../../search/unRef";
 import {toggleAssetHistory, toggleReplaceHistory, toggleSearchHistory} from "../../search/toggleHistory";
 import {Protyle} from "../../protyle";
 
+const revealSearchGroup = (item: HTMLElement) => {
+    const group = item?.parentElement;
+    if (group?.parentElement?.id === "searchList") {
+        group.classList.remove("fn__none");
+        group.previousElementSibling?.querySelector(".b3-list-item__arrow")?.classList.add("b3-list-item__arrow--open");
+    }
+};
+
 export const searchKeydown = (app: App, event: KeyboardEvent) => {
     if (getSelection().rangeCount === 0) {
         return false;
@@ -252,6 +260,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
             currentList.nextElementSibling.classList.add("b3-list-item--focus");
         }
         currentList = listElement.querySelector(".b3-list-item--focus");
+        revealSearchGroup(currentList);
         if (listElement.scrollTop < currentList.offsetTop - listElement.clientHeight + lineHeight ||
             listElement.scrollTop > currentList.offsetTop) {
             listElement.scrollTop = currentList.offsetTop - listElement.clientHeight + lineHeight;
@@ -289,6 +298,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
             currentList.previousElementSibling.classList.add("b3-list-item--focus");
         }
         currentList = listElement.querySelector(".b3-list-item--focus");
+        revealSearchGroup(currentList);
         if (listElement.scrollTop < currentList.offsetTop - listElement.clientHeight + lineHeight ||
             listElement.scrollTop > currentList.offsetTop - lineHeight * 2) {
             listElement.scrollTop = currentList.offsetTop - lineHeight * 2;

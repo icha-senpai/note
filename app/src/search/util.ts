@@ -1429,17 +1429,18 @@ const onSearch = (data: IBlock[], edit: Protyle, element: Element, config: Confi
     let resultHTML = "";
     let currentData;
     let newData;
+    const folded = config.group === 1 && window.scribli.config.search.groupFolded;
     data.forEach((item) => {
         const title = escapeHtml(getNotebookName(item.box)) + getDisplayName(item.hPath, false);
         let countHTML = "";
         if (item.children) {
             resultHTML += `<div class="b3-list-item">
 <span class="b3-list-item__toggle b3-list-item__toggle--hl">
-    <svg class="b3-list-item__arrow b3-list-item__arrow--open"><use xlink:href="#iconRight"></use></svg>
+    <svg class="b3-list-item__arrow${folded ? "" : " b3-list-item__arrow--open"}"><use xlink:href="#iconRight"></use></svg>
 </span>
 ${unicode2Emoji(getNotebookIcon(item.box) || window.scribli.storage[Constants.LOCAL_IMAGES].note, "b3-list-item__graphic", true)}
 <span class="b3-list-item__text ariaLabel" style="color: var(--b3-theme-on-surface)" aria-label="${escapeAriaLabel(escapeHtml(title))}">${title}</span>
-</div><div>`;
+</div><div${folded ? ' class="fn__none"' : ""}>`;
             item.children.forEach((childItem) => {
                 if (focusId) {
                     if (childItem.id === focusId.currentId) {

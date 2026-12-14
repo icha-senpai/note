@@ -13,6 +13,7 @@ class Classes {
 }
 
 class Cell {
+    style = {textAlign: ""};
     tagName: string;
     parentElement: Row;
     rowSpan = 1;
@@ -156,6 +157,30 @@ const fixture = () => {
 };
 
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+
+test("paste extends the body below the last cell without growing columns", () => {
+    const table = new Table();
+    const anchor = new Cell("last");
+    anchor.style.textAlign = "right";
+    const body = table.append("TBODY", [new Row([new Cell("keep"), anchor])]);
+    Object.assign(table, {tBodies: [body]});
+    Object.assign(body, {insertRow() {
+        const row = new Row([]);
+        row.parentElement = body;
+        table.rows.push(row);
+        return {insertCell() {
+            const cell = new Cell("");
+            cell.parentElement = row;
+            row.cells.push(cell);
+            return cell;
+        }};
+    }});
+    const targets = fixture().api.tablePasteTargets(table, anchor, anchor, 3);
+    assert.deepEqual(plain(targets.map((target: any) => [target.row, target.col, target.cell.style.textAlign])),
+        [[0, 0, "right"], [1, 0, "right"], [2, 0, "right"]]);
+    assert.deepEqual(table.rows.map(row => row.cells.length), [2, 2, 2]);
+    assert.equal(table.rows[0].cells[0].innerHTML, "keep");
+});
 
 test("row height changes only when editable and preserves other styles", () => {
     const f = fixture();

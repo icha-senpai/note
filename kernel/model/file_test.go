@@ -199,6 +199,7 @@ func TestSearchDocTextMatching(t *testing.T) {
 		{name: "same case sensitive", value: "Math Notes", keywords: []string{"Math"}, caseSensitive: true, expected: true},
 		{name: "different case sensitive", value: "Math Notes", keywords: []string{"math"}, caseSensitive: true, expected: false},
 		{name: "different case insensitive", value: "Math Notes", keywords: []string{"math"}, caseSensitive: false, expected: true},
+		{name: "Greek final sigma", value: "Κόσμος", keywords: []string{"ΣΜΟΣ"}, caseSensitive: false, expected: true},
 		{name: "preserve any keyword matching", value: "Math Notes", keywords: []string{"missing", "notes"}, caseSensitive: false, expected: true},
 	}
 	for _, test := range containsCases {
@@ -211,7 +212,7 @@ func TestSearchDocTextMatching(t *testing.T) {
 }
 
 func TestBuildSearchDocsCondition(t *testing.T) {
-	condition, args := buildSearchDocsCondition([]string{"O'Reilly", "100%_done\\file"}, []string{"20260720000000-abc_def"}, true, true, true)
+	condition, args := buildSearchDocsCondition([]string{"O'Reilly", "100%_done\\file"}, []string{"20260720000000-abc_def"}, true, true, true, true)
 	if strings.Contains(condition, "O'Reilly") || strings.Contains(condition, "100%_done") {
 		t.Fatalf("search condition should contain placeholders instead of keywords: %q", condition)
 	}
@@ -220,8 +221,8 @@ func TestBuildSearchDocsCondition(t *testing.T) {
 	}
 
 	expectedArgs := []string{
-		"%O'Reilly%", "%O'Reilly%", "%O'Reilly%", "%O'Reilly%",
-		"%100\\%\\_done\\\\file%", "%100\\%\\_done\\\\file%", "%100\\%\\_done\\\\file%", "%100\\%\\_done\\\\file%",
+		"O'Reilly", "O'Reilly", "O'Reilly", "O'Reilly",
+		"100%_done\\file", "100%_done\\file", "100%_done\\file", "100%_done\\file",
 		"%20260720000000-abc\\_def%",
 	}
 	for i, expected := range expectedArgs {
@@ -233,12 +234,12 @@ func TestBuildSearchDocsCondition(t *testing.T) {
 
 func TestBuildSearchDocsConditionBindsInjectionPayload(t *testing.T) {
 	payload := "poc%')/**/union/**/select/**/'poc'--"
-	condition, args := buildSearchDocsCondition([]string{payload}, nil, true, true, true)
+	condition, args := buildSearchDocsCondition([]string{payload}, nil, true, true, true, true)
 	if strings.Contains(condition, payload) || strings.Contains(strings.ToLower(condition), "union") {
 		t.Fatalf("search condition should not contain payload SQL: %q", condition)
 	}
 
-	expected := "%" + escapeSearchDocLikePattern(payload) + "%"
+	expected := payload
 	if len(args) != 4 {
 		t.Fatalf("unexpected search arg count: got %d, want 4", len(args))
 	}

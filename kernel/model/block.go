@@ -387,16 +387,14 @@ func GetUnfoldedParentID(id string) (parentID string) {
 	return
 }
 
-func IsBlockFolded(id string) (isFolded, isRoot bool) {
+func IsBlockFolded(id string) (isFolded, isRoot, isHidden bool) {
 	tree, _ := LoadTreeByBlockID(id)
 	if nil == tree {
 		return
 	}
 
-	if tree.Root.ID == id {
-		isRoot = true
-	}
-
+	isRoot = tree.Root.ID == id
+	isHidden = treenode.IsHiddenByFold(treenode.GetNodeInTree(tree, id))
 	for range 32 {
 		b, _ := getBlock(id, nil)
 		if nil == b {

@@ -499,7 +499,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
                 tempInnerHTML = Lute.UnEscapeHTMLStr(tempInnerHTML);
             }
 
-            insertHTML(tempInnerHTML, protyle, isBlock, false, true);
+            insertHTML(tempInnerHTML, protyle, isBlock, false, true, true);
         }
         blockRender(protyle, protyle.wysiwyg.element);
         processRender(protyle.wysiwyg.element);
@@ -670,7 +670,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
                 });
                 textPlainDom = tempElement.innerHTML;
             }
-            insertHTML(textPlainDom, protyle, false, false, true);
+            insertHTML(textPlainDom, protyle, false, false, true, true);
         }
         blockRender(protyle, protyle.wysiwyg.element);
         processRender(protyle.wysiwyg.element);

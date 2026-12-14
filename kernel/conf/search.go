@@ -25,6 +25,7 @@ import (
 )
 
 type Search struct {
+	GroupFolded   bool `json:"groupFolded"`
 	Document      bool `json:"document"`
 	Heading       bool `json:"heading"`
 	List          bool `json:"list"`

@@ -23,6 +23,7 @@ import (
 type FileTree struct {
 	AlwaysSelectOpenedFile   bool   `json:"alwaysSelectOpenedFile"`
 	OpenFilesUseCurrentTab   bool   `json:"openFilesUseCurrentTab"`
+	RestoreDocPosition       *bool  `json:"restoreDocPosition"`
 	DocIconClickExpand       bool   `json:"docIconClickExpand"`
 	ParentDocClickExpand     bool   `json:"parentDocClickExpand"`
 	BoxDocEnabled            *bool  `json:"boxDocEnabled"`
@@ -49,6 +50,7 @@ func NewFileTree() *FileTree {
 	return &FileTree{
 		AlwaysSelectOpenedFile:   false,
 		OpenFilesUseCurrentTab:   false,
+		RestoreDocPosition:       new(true),
 		DocIconClickExpand:       false,
 		ParentDocClickExpand:     false,
 		BoxDocEnabled:            func() *bool { b := true; return &b }(),

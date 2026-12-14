@@ -1,0 +1,37 @@
+:root {
+    color-scheme: light dark;
+    --paper: light-dark(#fffefa, #1c2024);
+    --bar: light-dark(#f4f4ef, #252b30);
+    --ink: light-dark(#253132, #e4e8ea);
+    --line: light-dark(#dfe3de, #39434b);
+    --accent: light-dark(#00695d, #82d9c6);
+    font: 14px "Segoe UI", sans-serif;
+    color: var(--ink);
+    background: var(--paper);
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; }
+header, footer, nav { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+header, footer { background: var(--bar); padding: 8px 14px; border-bottom: 1px solid var(--line); }
+nav, small { margin-left: auto; }
+nav { border: 1px solid var(--line); border-radius: 6px; padding: 2px; }
+header button { color: inherit; font: inherit; border-radius: 4px; padding: 5px 9px; }
+input { background: var(--paper); border: 1px solid var(--line); min-width: 0; }
+button { border: none; background: transparent; cursor: pointer; }
+header button:hover, header button[aria-pressed=true] { background: var(--paper); color: var(--accent); }
+header button[aria-pressed=true] { box-shadow: 0 1px 3px #0002; }
+[hidden] { display: none !important; }
+main { flex: 1; min-height: 0; }
+#editor { height: 100%; border: none; border-radius: 0; }
+#editor .vditor-reset { font-size: 16px; line-height: 1.7; }
+#editor .vditor-toolbar { padding-left: 14px !important; }
+#editor .vditor-reset img { max-width: 100%; }
+#editor .vditor-reset a { cursor: pointer; }
+#editor[data-view=preview] .vditor-sv, #editor[data-view=preview] .vditor-toolbar { display: none !important; }
+#editor[data-view=preview] .vditor-preview { display: block !important; flex: 1; border-left: none; }
+output { color: var(--accent); }
+label { white-space: nowrap; }
+input[type=checkbox] { accent-color: var(--accent); vertical-align: middle; }
+footer { border-top: 1px solid var(--line); font-size: 12px; gap: 12px; flex-wrap: nowrap; }
+footer > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+small { white-space: nowrap; font-size: inherit; }

@@ -1131,6 +1131,8 @@ func getAssetAbsPath(relativePath string, includeEncrypted bool) (absPath string
 }
 
 func RemoveUnusedAssets() (ret []string) {
+	assetCleanupLock.Lock()
+	defer assetCleanupLock.Unlock()
 	ret = []string{}
 	var size int64
 
@@ -1207,6 +1209,19 @@ func RemoveUnusedAssets() (ret []string) {
 }
 
 func RemoveUnusedAsset(p string) (ret string) {
+	assetCleanupLock.Lock()
+	defer assetCleanupLock.Unlock()
+	p = filepath.ToSlash(filepath.Clean(p))
+	allowed := false
+	for _, item := range UnusedAssets(false) {
+		if item.Item == p {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return ""
+	}
 	absPath := filepath.Join(util.DataDir, p)
 	if !filelock.IsExist(absPath) {
 		return absPath
@@ -1426,6 +1441,16 @@ type UnusedItem struct {
 func UnusedAssets(sorted bool) (ret []*UnusedItem) {
 	defer logging.Recover()
 	ret = []*UnusedItem{}
+	text, err := AssetCleanupRules()
+	if err != nil {
+		logging.LogErrorf("read cleanup rules failed: %s", err)
+		return
+	}
+	rules, err := parseCleanupRules(text)
+	if err != nil {
+		logging.LogErrorf("invalid cleanup rules: %s", err)
+		return
+	}
 
 	assetsPathMap, err := allAssetAbsPaths()
 	if err != nil {
@@ -1455,7 +1480,8 @@ func UnusedAssets(sorted bool) (ret []*UnusedItem) {
 			for _, localPath := range paths {
 				tree, loadTreeErr := loadTree(localPath, luteEngine)
 				if nil != loadTreeErr {
-					continue
+					logging.LogErrorf("asset cleanup scan failed: %s", loadTreeErr)
+					return
 				}
 				trees = append(trees, tree)
 			}
@@ -1569,6 +1595,7 @@ func UnusedAssets(sorted bool) (ret []*UnusedItem) {
 		delete(assetsPathMap, toRemove)
 	}
 
+	protectCleanupAssets(assetsPathMap, rules)
 	dataAssetsAbsPath := util.GetDataAssetsAbsPath()
 	for dest, assetAbsPath := range assetsPathMap {
 		if _, ok := linkDestMap[dest]; ok {

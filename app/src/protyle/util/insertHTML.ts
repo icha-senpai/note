@@ -19,7 +19,7 @@ import {updateCellsValue} from "../render/av/cell";
 import {input} from "../wysiwyg/input";
 import {updateListOrder} from "../wysiwyg/list";
 import {fetchPost} from "../../util/fetch";
-import {getTableRangeCells, isIncludeCell} from "./table";
+import {getTableRangeCells, isIncludeCell, tablePasteTargets} from "./table";
 import {getFieldIdByCellElement, getRowHTML} from "../render/av/row";
 import {getAvBodyData} from "../render/av/virtualScroll";
 import {processClonePHElement} from "../render/util";
@@ -265,15 +265,15 @@ interface ITablePasteRange {
     endCell: HTMLTableCellElement;
 }
 
-const getTablePasteRange = (range: Range): ITablePasteRange | undefined => {
-    if (range.collapsed) {
+const getTablePasteRange = (range: Range, allowSingle: boolean): ITablePasteRange | undefined => {
+    if (range.collapsed && !allowSingle) {
         return undefined;
     }
     const startCell = (hasClosestByTag(range.startContainer, "TD") ||
         hasClosestByTag(range.startContainer, "TH")) as HTMLTableCellElement;
     const endCell = (hasClosestByTag(range.endContainer, "TD") ||
         hasClosestByTag(range.endContainer, "TH")) as HTMLTableCellElement;
-    if (!startCell || !endCell || startCell === endCell) {
+    if (!startCell || !endCell || (!allowSingle && startCell === endCell)) {
         return undefined;
     }
     const table = startCell.closest("table");
@@ -284,7 +284,7 @@ const getTablePasteRange = (range: Range): ITablePasteRange | undefined => {
 };
 
 const processTable = (range: Range, html: string, protyle: IProtyle, blockElement: HTMLElement,
-                      pasteRange?: ITablePasteRange) => {
+                      pasteRange?: ITablePasteRange, extend = false) => {
     const tempElement = document.createElement("template");
     tempElement.innerHTML = html;
     const copyTableElement = tempElement.content.querySelector("table") as HTMLTableElement;
@@ -319,7 +319,10 @@ const processTable = (range: Range, html: string, protyle: IProtyle, blockElemen
     if (!startCell || !endCell) {
         return false;
     }
-    const targetCells = getTableRangeCells(tableElement, startCell, endCell);
+    tableSelectElement.removeAttribute("style");
+    const oldHTML = blockElement.outerHTML;
+    const targetCells = extend ? tablePasteTargets(tableElement, startCell, endCell, copyTableElement.rows.length) :
+        getTableRangeCells(tableElement, startCell, endCell);
     const copyCellMap = new Map(copyCells.map(item => [`${item.row}:${item.col}`, item.cell]));
     const matchedCells: { source: HTMLTableCellElement; target: HTMLTableCellElement }[] = [];
     targetCells.forEach(item => {
@@ -331,8 +334,6 @@ const processTable = (range: Range, html: string, protyle: IProtyle, blockElemen
     if (matchedCells.length === 0) {
         return false;
     }
-    tableSelectElement.removeAttribute("style");
-    const oldHTML = blockElement.outerHTML;
     blockElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
     matchedCells.forEach((item, index) => {
         item.target.innerHTML = item.source.innerHTML;
@@ -347,12 +348,12 @@ const processTable = (range: Range, html: string, protyle: IProtyle, blockElemen
 
 export const insertHTML = (html: string, protyle: IProtyle, isBlock = false,
                            useProtyleRange = false,
-                           insertByCursor = false) => {
+                           insertByCursor = false, extendTableRows = false) => {
     if (html === "") {
         return;
     }
     const range = useProtyleRange ? protyle.toolbar.range : getEditorRange(protyle.wysiwyg.element);
-    const tablePasteRange = getTablePasteRange(range);
+    const tablePasteRange = getTablePasteRange(range, extendTableRows && /<table\b/i.test(html));
     fixTableRange(range);
     let unSpinHTML;
     if (hasClosestByAttribute(range.startContainer, "data-type", "NodeTable") && !isBlock) {
@@ -385,7 +386,7 @@ export const insertHTML = (html: string, protyle: IProtyle, isBlock = false,
     }
     if (blockElement.classList.contains("table") &&
         (tablePasteRange || blockElement.querySelector(".table__select").clientWidth > 0) &&
-        processTable(range, html, protyle, blockElement, tablePasteRange)) {
+        processTable(range, html, protyle, blockElement, tablePasteRange, extendTableRows)) {
         return;
     }
 

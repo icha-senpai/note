@@ -77,7 +77,7 @@ import {selectRow, stickyRow, updateHeader} from "../render/av/row";
 import {updateAVRowSelect} from "../render/av/virtualScroll";
 import {showColMenu} from "../render/av/col";
 import {openViewMenu} from "../render/av/view";
-import {checkFold} from "../../util/noRelyPCFunction";
+import {checkFold, checkReferenceFold} from "../../util/noRelyPCFunction";
 import {
     addDragFill,
     dragFillCellsValue,
@@ -2981,7 +2981,7 @@ export class WYSIWYG {
                     } else if (scribliURIInfo) {
                         refBlockId = scribliURIInfo.id;
                     }
-                    checkFold(refBlockId, (zoomIn, action, isRoot) => {
+                    checkReferenceFold(refBlockId, (zoomIn, action, isRoot) => {
                         if (!isRoot) {
                             action.push(Constants.CB_GET_HL);
                         }

@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/emirpasic/gods/sets/hashset"
+	"github.com/icha-senpai/note/kernel/search"
 	"github.com/icha-senpai/note/kernel/treenode"
 	"github.com/icha-senpai/note/third_party/forks/logging"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
@@ -97,7 +98,7 @@ func rootBlockExactMatchCondition(keyword string, sensitive bool) (condition, ar
 	if sensitive {
 		return "content = ?", keyword
 	}
-	return "content LIKE ? ESCAPE '\\'", escapeLikePattern(keyword)
+	return "search_casefold(coalesce(content, '')) = ?", search.FoldCase(keyword)
 }
 
 func (block *Block) IsContainerBlock() bool {

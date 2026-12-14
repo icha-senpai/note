@@ -25,6 +25,20 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute/parse"
 )
 
+func TestReferenceVisibility(t *testing.T) {
+	root := &ast.Node{Type: ast.NodeDocument}
+	quote := &ast.Node{Type: ast.NodeBlockquote}
+	quote.SetIALAttr("fold", "1")
+	first := &ast.Node{Type: ast.NodeParagraph}
+	second := &ast.Node{Type: ast.NodeParagraph}
+	root.AppendChild(quote)
+	quote.AppendChild(first)
+	quote.AppendChild(second)
+	if IsHiddenByFold(quote) || IsHiddenByFold(first) || !IsHiddenByFold(second) {
+		t.Fatal("only the second paragraph is hidden")
+	}
+}
+
 func TestFoldHeadingStackHidesChildren(t *testing.T) {
 	root := &ast.Node{Type: ast.NodeDocument}
 	h4 := &ast.Node{Type: ast.NodeHeading, HeadingLevel: 4, ID: "h4"}

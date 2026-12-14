@@ -25,7 +25,7 @@ func TestRootBlockExactMatchCondition(t *testing.T) {
 	}
 
 	condition, arg = rootBlockExactMatchCondition("Math%_\\", false)
-	if "content LIKE ? ESCAPE '\\'" != condition || "Math\\%\\_\\\\" != arg {
+	if "search_casefold(coalesce(content, '')) = ?" != condition || "MATH%_\\" != arg {
 		t.Fatalf("unexpected case-insensitive exact match: condition=%q arg=%q", condition, arg)
 	}
 }

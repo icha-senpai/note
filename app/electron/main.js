@@ -45,6 +45,12 @@ const {
 } = electron;
 const path = require("path");
 const fs = require("fs");
+const markdownArgs = process.argv.slice(1).filter(arg => !arg.startsWith("--inspect=") && !arg.startsWith("--remote-debugging-port="));
+if (!electron.app.isPackaged) markdownArgs.shift();
+if (markdownArgs[0] === "--scribli-markdown" || (markdownArgs.length === 1 && /\.(md|markdown|mdown)$/i.test(markdownArgs[0]) && !markdownArgs[0].startsWith("-"))) {
+    require("./markdown/main")(markdownArgs[0] === "--scribli-markdown" ? markdownArgs[1] : markdownArgs[0]);
+    return;
+}
 const gNet = require("net");
 const childProcess = require("child_process");
 const remote = require("@electron/remote/main");
@@ -1292,6 +1298,15 @@ app.whenReady().then(() => {
         }
         const currentWindow = getWindowByContentId(webContentsId);
         switch (cmd) {
+            case "openMarkdownEditor": {
+                const args = app.isPackaged ? [] : [__filename];
+                const editor = childProcess.spawn(process.execPath, [...args, "--scribli-markdown"], {
+                    detached: true, stdio: "ignore", windowsHide: false,
+                });
+                editor.on("error", writeLog);
+                editor.unref();
+                break;
+            }
             case "showItemInFolder":
                 shell.showItemInFolder(data.filePath);
                 break;

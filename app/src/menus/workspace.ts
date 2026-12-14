@@ -509,6 +509,16 @@ export const workspaceMenu = (app: App, rect: DOMRect) => {
                     }],
                 }).element);
             }
+            /// #if !BROWSER
+            if (!isBrowser()) {
+                window.scribli.menus.menu.append(new MenuItem({
+                    id: "markdownEditor",
+                    label: window.scribli.languages.markdownEditor,
+                    icon: "iconMarkdown",
+                    click: () => ipcRenderer.send(Constants.SCRIBLI_CMD, "openMarkdownEditor"),
+                }).element);
+            }
+            /// #endif
             window.scribli.menus.menu.append(new MenuItem({
                 id: "recentDocs",
                 label: window.scribli.languages.recentDocs,

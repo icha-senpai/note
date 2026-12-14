@@ -154,7 +154,7 @@ const genUploadedLabel = async (responseText: string, protyle: IProtyle) => {
             content: path,
             name: name
         });
-        successFileText += genAssetHTML(type, path, name, filename);
+        successFileText += genAssetHTML(type, path, name, filename, window.scribli.config.editor.uploadImgMaxWidthPercent);
         if (!Constants.SCRIBLI_ASSETS_AUDIO.includes(type) && !Constants.SCRIBLI_ASSETS_VIDEO.includes(type) &&
             keys.length - 1 !== index) {
             if (nodeElement && nodeElement.classList.contains("table")) {

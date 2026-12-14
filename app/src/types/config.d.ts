@@ -448,6 +448,7 @@ declare namespace Config {
          * Whether to display the network image mark
          */
         displayNetImgMark: boolean;
+        uploadImgMaxWidthPercent: number;
         /**
          * Default state of database attributes
          * - `0`: Expanded
@@ -729,6 +730,7 @@ declare namespace Config {
          * Whether to open the file in the current tab
          */
         openFilesUseCurrentTab: boolean;
+        restoreDocPosition: boolean;
         /**
          * The storage path of the new document created using block references
          */
@@ -1302,6 +1304,7 @@ declare namespace Config {
      * Scribli search related configuration
      */
     export interface ISearch {
+        groupFolded: boolean;
         /**
          * Whether to search in block aliases
          */

@@ -23,19 +23,23 @@ The largest route families are:
 | `/api/setting` | 20 | User configuration for editor, appearance, AI, publish, snippets, and virtual refs |
 | `/api/repo` | 19 | Repository keys, snapshots, tags, checkout, diff, retention, and file rollback/export |
 | `/api/storage` | 19 | Local UI/session storage, recent documents, outline storage, and criteria |
-| `/api/asset` | 18 | Asset upload, browse, duplicate detection, cleanup, and metadata |
+| `/api/asset` | 19 | Asset upload, browse, duplicate detection, cleanup, cleanup exclusions, and metadata |
 | `/api/riff` | 17 | Flashcard decks, cards, due queues, review, reset, and scheduling |
 | `/api/search` | 16 | Tag/template/widget/ref/embed/block/asset search and replace |
 | `/api/import` | 13 | Markdown, `.sy`, Data, Pandoc, Word, and standard Markdown imports |
-| `/api/history` | 11 | Document, notebook, asset, database, and workspace history |
+| `/api/history` | 12 | Document version comparison, notebook, asset, database, and workspace history |
 
 `docs/API.md` remains a useful human-facing compatibility reference, but it is not a complete generated contract for the live router. Treat `kernel/api/router.go` as the source of truth for route existence until generated API reference work is added.
 
 In full manual mode, `POST /api/sync/previewManualSync` with `{}` indexes local data and reads metadata from the enabled, user-configured sync provider. It returns `data.local`, `data.remote`, and `data.modified` file counts plus `data.localID` and `data.cloudID`. Send both IDs unchanged (including an empty `cloudID` for a new remote) alongside `upload` in `POST /api/sync/performSync`. Code `2` means the snapshot changed; preview again before confirming. Older callers omitting both IDs retain the original unpreviewed behavior.
 
+`POST /api/history/diffDocVersions` is an authenticated, admin-only read. Pass `left` and `right` references for the same document. A current reference uses `type: "current"`, document `id` and optional `notebook`; history uses `type: "history"` and `path` from `getHistoryItems`; a local snapshot uses `type: "snapshot"`, `id` (fileID) and `snapshot` (indexID) from `searchRepoFile`. The response contains both previews and block IDs with `left-only`, `right-only`, `modified` or `moved` statuses. Check `large` and `fallback` before interpreting an empty change list: those previews contain text instead of marked-up block DOM. This call does not restore either version.
+
 ## MCP
 
 The MCP surface is the agent-friendly subset of the app, not a one-for-one mirror of the HTTP API. It currently exposes native tools for common agent workflows: notebooks, documents, blocks, attributes, databases, assets, search, SQL read access, import/export, history, repository snapshots, sync, templates, tags, bookmarks, workspace/system info, session todos, executable blocks, local JSON Canvas files, web fetch/search, HTTP requests, image operations, skills, archive extraction, API route discovery, route detail, and guarded local API fallback calls. The `frontend` and `question` tools are in-app-agent-only bridges and are intentionally hidden from direct `/mcp` clients because they require the Scribli browser agent loop to intercept them.
+
+`POST /api/asset/cleanupRules` requires a writable admin session. Send `{}` to read `data.content`, or `{content, previous}` to save against the last value read. Workspace-local exclusions apply to both single and bulk unused-asset cleanup, including CLI and MCP requests. `POST /api/block/checkBlockFold` also returns `isHidden` for reference navigation, distinct from a target's own folded state.
 
 MCP tools must be safe to reason about from an agent loop. Every native MCP tool declares an `EffectScope`, and every enum action declares `ActionEffects` metadata. The supported effects are:
 

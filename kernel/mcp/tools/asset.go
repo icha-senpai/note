@@ -118,6 +118,9 @@ func assetClean(args map[string]any) (CallToolResult, error) {
 	singlePath, _ := args["path"].(string)
 	if singlePath != "" {
 		ret := model.RemoveUnusedAsset(singlePath)
+		if ret == "" {
+			return CallToolResult{Content: []ContentItem{{Type: "text", Text: "asset was not removed; check usage and cleanup exclusions"}}, IsError: true}, nil
+		}
 		return CallToolResult{Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("removed: %v", ret)}}}, nil
 	}
 	removed := model.RemoveUnusedAssets()

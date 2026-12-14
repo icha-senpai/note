@@ -450,6 +450,32 @@ func resolveFileAnnotationAbsPath(assetRelPath string) (ret string, err error) {
 	return
 }
 
+func assetCleanupRules(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	arg, ok := util.JsonArg(c, ret)
+	if !ok {
+		return
+	}
+	if text, save := arg["content"].(string); save {
+		previous, valid := arg["previous"].(string)
+		if !valid {
+			ret.Code, ret.Msg = -1, "missing previous rules"
+			return
+		}
+		if err := model.SaveAssetCleanupRules(text, previous); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
+	text, err := model.AssetCleanupRules()
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	ret.Data = map[string]string{"content": text}
+}
+
 func removeUnusedAsset(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)

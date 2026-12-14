@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src blob: data:; font-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'">
+    <title>Scribli</title>
+    <link rel="stylesheet" href="./vditor/dist/index.css">
+    <link rel="stylesheet" href="./editor.css">
+    <script defer src="./editor.js"></script>
+</head>
+<body>
+    <header inert>
+        <button data-action="new" data-label="new"></button>
+        <button data-action="open" data-label="openBy"></button>
+        <button data-action="save" data-label="save"></button>
+        <button data-action="saveAs" data-label="saveAs"></button>
+        <button data-action="recover" data-label="mdRecovery" hidden></button>
+        <button data-action="find" data-label="mdFind"></button>
+        <button data-action="outline" data-label="outline"></button>
+        <button data-action="insert" data-label="insertImage"></button>
+        <nav>
+            <button data-mode="wysiwyg" data-label="mdWysiwyg"></button>
+            <button data-mode="ir" data-label="mdInstant"></button>
+            <button data-mode="sv" data-label="mdSource"></button>
+            <button data-mode="split" data-label="mdSplit"></button>
+            <button data-mode="preview" data-label="mdPreview"></button>
+        </nav>
+    </header>
+    <main><div id="editor"></div></main>
+    <footer><span></span><output role="status"></output><small></small><label><input type="checkbox" id="autosave"><span data-label="mdAutoSave"></span></label></footer>
+</body>
+</html>

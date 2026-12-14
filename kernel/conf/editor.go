@@ -33,6 +33,7 @@ type Editor struct {
 	CodeLigatures                   bool           `json:"codeLigatures"`
 	DisplayBookmarkIcon             bool           `json:"displayBookmarkIcon"`
 	DisplayNetImgMark               bool           `json:"displayNetImgMark"`
+	UploadImgMaxWidthPercent        int            `json:"uploadImgMaxWidthPercent"`
 	DatabaseAttrViewMode            int            `json:"databaseAttrViewMode"`
 	GenerateHistoryInterval         int            `json:"generateHistoryInterval"`
 	HistoryRetentionDays            int            `json:"historyRetentionDays"`

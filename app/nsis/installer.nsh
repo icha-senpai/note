@@ -1,5 +1,6 @@
 !include WinVer.nsh
 !include FileFunc.nsh
+!include "${__FILEDIR__}\markdown.nsh"
 Caption "${PRODUCT_NAME} ${VERSION}"
 
 !macro WriteInstallLog Stage
@@ -77,6 +78,7 @@ FunctionEnd
 !macroend
 
 !macro customInstall
+    !insertmacro RegisterMarkdownOpenWith
     !insertmacro WriteInstallLog "payload-extracted version=${VERSION} target=$INSTDIR"
     RMDir /r "$PROFILE\AppData\Local\scribli-updater"
     nsExec::ExecToLog 'cmd /c mklink /H "$INSTDIR\resources\kernel\scribli.exe" "$INSTDIR\resources\kernel\Scribli-Kernel.exe" 2>nul || ver>nul'
@@ -90,6 +92,7 @@ FunctionEnd
 
 !macro customUnInstall
     ${IfNot} ${isUpdated}
+        !insertmacro UnregisterMarkdownOpenWith
         IfFileExists "$PROFILE\.config\scribli\*.*" 0 skipConfigDelete
             MessageBox MB_YESNO "Do you want to delete the global configuration ($PROFILE\.config\scribli\)?$\n" \
                 /SD IDYES IDYES AcceptedRMConf IDNO SkippedRMConf

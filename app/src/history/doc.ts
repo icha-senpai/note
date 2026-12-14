@@ -9,11 +9,11 @@ import {isMobile} from "../util/functions";
 import {App} from "../index";
 import {resizeSide} from "./resizeSide";
 import {escapeHtml} from "../util/escape";
-
-let historyEditor: Protyle;
-let isLoading = false;
+import {openVersionPicker} from "./versionPicker";
 
 const renderDoc = (element: HTMLElement, currentPage: number, id: string) => {
+    const request = String(Number(element.dataset.historyRequest || 0) + 1);
+    element.dataset.historyRequest = request;
     const previousElement = element.querySelector('[data-type="docprevious"]');
     const nextElement = element.querySelector('[data-type="docnext"]');
     if (currentPage > 1) {
@@ -23,6 +23,7 @@ const renderDoc = (element: HTMLElement, currentPage: number, id: string) => {
     }
     const opElement = element.querySelector('.b3-select[data-type="opselect"]') as HTMLSelectElement;
     const listElement = element.querySelector(".b3-list--background");
+    listElement.replaceChildren();
     element.querySelector(".protyle-title__input").classList.add("fn__none");
     element.querySelector('.history__text[data-type="docPanel"]').classList.add("fn__none");
     element.querySelector('.history__text[data-type="mdPanel"]').classList.add("fn__none");
@@ -32,6 +33,7 @@ const renderDoc = (element: HTMLElement, currentPage: number, id: string) => {
         op: opElement.value,
         type: 3
     }, (response) => {
+        if (!element.isConnected || element.dataset.historyRequest !== request) return;
         if (currentPage < response.data.pageCount) {
             nextElement.removeAttribute("disabled");
         } else {
@@ -72,6 +74,7 @@ export const openDocHistory = (options: {
     notebookId: string,
     pathString: string
 }) => {
+    let isLoading = false;
     const contentHTML = `<div class="history__action">
     <div class="block__icons">
         <span data-type="docprevious" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled="disabled" aria-label="${window.scribli.languages.previousLabel}"><svg><use xlink:href="#iconLeft"></use></svg></span>
@@ -81,6 +84,8 @@ export const openDocHistory = (options: {
         <span class="ft__on-surface fn__flex-shrink ft__selectnone fn__none">${window.scribli.languages.pageCountAndHistoryCount}</span>
         <span class="fn__space"></span>
         <div class="fn__flex-1"></div>
+        <button class="b3-button b3-button--outline" data-type="compareVersions"><svg><use xlink:href="#iconSplitLR"></use></svg>${window.scribli.languages.compare}</button>
+        <span class="fn__space"></span>
         <select data-type="opselect" class="b3-select">
             <option value="all" selected>${window.scribli.languages.allOp}</option>
             <option value="update">${window.scribli.languages.historyUpdate}</option>
@@ -109,7 +114,7 @@ export const openDocHistory = (options: {
         height: isMobile() ? "100dvh" : "80vh",
         containerClassName: "b3-dialog__container--theme",
         destroyCallback() {
-            historyEditor = undefined;
+            historyEditor?.destroy();
         }
     });
     dialog.element.setAttribute("data-key", Constants.DIALOG_HISTORYDOC);
@@ -121,7 +126,7 @@ export const openDocHistory = (options: {
     const docElement = dialog.element.querySelector('.history__text[data-type="docPanel"]') as HTMLElement;
     const mdElement = dialog.element.querySelector('.history__text[data-type="mdPanel"]') as HTMLTextAreaElement;
     renderDoc(dialog.element, 1, options.id);
-    historyEditor = new Protyle(options.app, docElement, {
+    const historyEditor = new Protyle(options.app, docElement, {
         blockId: "",
         history: {
             created: ""
@@ -142,8 +147,12 @@ export const openDocHistory = (options: {
         let target = event.target as HTMLElement;
         while (target && !target.isEqualNode(dialog.element)) {
             const type = target.getAttribute("data-type");
-            if (type === "rollback" && !isLoading) {
-                getHistoryPath(target.parentElement, opElement.value, options.id, (item) => {
+            if (type === "compareVersions") {
+                const selected = dialog.element.querySelector<HTMLElement>(".history__side .b3-list-item--focus");
+                openVersionPicker(options.app, options.id, options.notebookId, selected?.dataset.created, opElement.value);
+                break;
+            } else if (type === "rollback" && !isLoading) {
+                getHistoryPath(target.parentElement, (item) => {
                     const dataPath = item.path;
                     isLoading = false;
                     const confirmTip = window.scribli.languages.rollbackConfirm.replace("${name}", escapeHtml(item.title))
@@ -157,12 +166,14 @@ export const openDocHistory = (options: {
                 event.stopPropagation();
                 event.preventDefault();
                 break;
-            } else if (target.classList.contains("b3-list-item") && !isLoading) {
-                getHistoryPath(target, opElement.value, options.id, (item) => {
+            } else if (target.matches(".history__side .b3-list-item[data-created]") && !isLoading) {
+                getHistoryPath(target, (item) => {
                     const dataPath = item.path;
                     fetchPost("/api/history/getDocHistoryContent", {
                         historyPath: dataPath,
                     }, (response) => {
+                        isLoading = false;
+                        if (!target.isConnected) return;
                         if (response.data.isLargeDoc) {
                             mdElement.value = response.data.content;
                             mdElement.classList.remove("fn__none");
@@ -178,8 +189,7 @@ export const openDocHistory = (options: {
                         }
                         titleElement.textContent = item.title;
                         titleElement.classList.remove("fn__none");
-                        isLoading = false;
-                    });
+                    }, undefined, () => {isLoading = false;});
                     target.parentElement.querySelector(".b3-list-item--focus")?.classList.remove("b3-list-item--focus");
                     target.classList.add("b3-list-item--focus");
                 });
@@ -210,22 +220,18 @@ export const openDocHistory = (options: {
         }
     });
     resizeSide(dialog.element.querySelector(".history__resize"), dialog.element.querySelector(".history__side"), "sideDocWidth");
-};
-
-const getHistoryPath = (target: Element, op: string, id: string, cb: (item: any) => void) => {
-    isLoading = true;
-    const path = target.getAttribute("data-path");
-    if (path) {
-        cb(path);
-    }
-    const created = target.getAttribute("data-created");
-    historyEditor.protyle.options.history.created = created;
-    fetchPost("/api/history/getHistoryItems", {
-        query: id,
-        op,
-        type: 3,
-        created
-    }, (response) => {
-        cb(response.data.items[0]);
-    });
+    const getHistoryPath = (target: Element, cb: (item: {path: string, title: string}) => void) => {
+        isLoading = true;
+        const created = target.getAttribute("data-created");
+        fetchPost("/api/history/getHistoryItems", {
+            query: options.id, op: opElement.value, type: 3, created
+        }, (response) => {
+            if (!target.isConnected || !response.data.items.length) {
+                isLoading = false;
+                return;
+            }
+            historyEditor.protyle.options.history.created = created;
+            cb(response.data.items[0]);
+        }, undefined, () => {isLoading = false;});
+    };
 };

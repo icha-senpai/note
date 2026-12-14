@@ -51,6 +51,9 @@ const registerFileTreeBehaviorGroup = (tab: SettingTabBuilder) => {
         title: window.scribli.languages.selectOpen,
         desc: window.scribli.languages.fileTree2,
     });
+    group.switch("fileTree.restoreDocPosition", {
+        title: window.scribli.languages.restoreDocPosition,
+    });
     group.switch("fileTree.openFilesUseCurrentTab", {
         title: window.scribli.languages.fileTree7,
         desc: window.scribli.languages.fileTree8,

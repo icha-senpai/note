@@ -110,13 +110,16 @@ export const renameTag = (labelName: string) => {
     });
 };
 
-export const checkFold = (id: string, cb: (zoomIn: boolean, action: TProtyleAction[], isRoot: boolean) => void) => {
+export const checkFold = (id: string, cb: (zoomIn: boolean, action: TProtyleAction[], isRoot: boolean) => void, onlyHidden = false) => {
     if (!id) {
         return;
     }
     fetchPost("/api/block/checkBlockFold", {id}, (foldResponse) => {
-        cb(foldResponse.data.isFolded,
-            foldResponse.data.isFolded ? [Constants.CB_GET_FOCUS, Constants.CB_GET_ALL] : [Constants.CB_GET_FOCUS, Constants.CB_GET_CONTEXT, Constants.CB_GET_ROOTSCROLL],
+        const zoom = onlyHidden ? foldResponse.data.isHidden ?? foldResponse.data.isFolded : foldResponse.data.isFolded;
+        cb(zoom,
+            zoom ? [Constants.CB_GET_FOCUS, Constants.CB_GET_ALL] : [Constants.CB_GET_FOCUS, Constants.CB_GET_CONTEXT, Constants.CB_GET_ROOTSCROLL],
             foldResponse.data.isRoot);
     });
 };
+
+export const checkReferenceFold = (id: string, cb: Parameters<typeof checkFold>[1]) => checkFold(id, cb, true);

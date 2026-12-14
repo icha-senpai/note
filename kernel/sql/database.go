@@ -35,6 +35,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/icha-senpai/note/kernel/search"
 	"github.com/icha-senpai/note/kernel/treenode"
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/eventbus"
@@ -68,6 +69,9 @@ func init() {
 
 	sql.Register("sqlite3_extended", &sqlite3.SQLiteDriver{
 		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			if err := conn.RegisterFunc("search_casefold", search.FoldCase, true); err != nil {
+				return err
+			}
 			return conn.RegisterFunc("regexp", regex, true)
 		},
 	})

@@ -16,10 +16,12 @@ import {disabledProtyle, onGet} from "../protyle/util/onGet";
 import {removeLoading} from "../protyle/ui/initUI";
 import {switchSettingPanelSubTab} from "./setting/mount";
 import {BlockPanel} from "../block/Panel";
+import {Dialog} from "../dialog";
 
 export const collectAssetsTabSearchStrings = (): string[] => [
     window.scribli.languages.assets,
     window.scribli.languages.unreferencedAssets,
+    window.scribli.languages.assetCleanupRules,
     window.scribli.languages.unreferencedAV,
     window.scribli.languages.missingAssets,
 ];
@@ -74,6 +76,8 @@ const assets = {
                     <svg class="svg"><use xlink:href="#iconTrashcan"></use></svg>
                     ${window.scribli.languages.delete}
                 </button>
+                <span class="fn__space"></span>
+                <button id="cleanupRules" class="b3-button b3-button--outline">${window.scribli.languages.assetCleanupRules}</button>
             </div>
             <div class="fn__hr"></div>
             <ul class="b3-list b3-list--background config-assets__list">
@@ -108,6 +112,29 @@ const assets = {
     },
     bindEvent: (app: App) => {
         const assetsListElement = assets.element.querySelector('.config-assets[data-type="remove"] .config-assets__list');
+        assets.element.querySelector("#cleanupRules").addEventListener("click", () => {
+            fetchPost("/api/asset/cleanupRules", {}, response => {
+                const previous = response.data.content;
+                const dialog = new Dialog({
+                    title: window.scribli.languages.assetCleanupRules,
+                    width: "min(540px, 90vw)",
+                    content: `<div class="b3-dialog__content">
+<textarea class="b3-text-field fn__block" rows="10" spellcheck="false"></textarea>
+<div class="b3-label__text">${window.scribli.languages.assetCleanupRulesTip}</div></div>
+<div class="b3-dialog__action"><button class="b3-button">${window.scribli.languages.save}</button></div>`,
+                });
+                const input = dialog.element.querySelector("textarea");
+                input.value = previous;
+                input.focus();
+                dialog.element.querySelector(".b3-dialog__action button").addEventListener("click", () => {
+                    fetchPost("/api/asset/cleanupRules", {content: input.value, previous}, () => {
+                        dialog.destroy();
+                        assetsListElement.nextElementSibling.innerHTML = "";
+                        fetchPost("/api/asset/getUnusedAssets", {}, result => assets._renderList(result.data, assetsListElement, "unrefAssets"));
+                    });
+                });
+            });
+        });
         const avListElement = assets.element.querySelector('.config-assets[data-type="removeAV"] .config-assets__list');
         const editor = new Protyle(app, avListElement.nextElementSibling as HTMLElement, {
             blockId: "",
@@ -266,6 +293,10 @@ const assets = {
                             fetchPost("/api/asset/removeUnusedAsset", {
                                 path: liElement.getAttribute("data-item"),
                             }, response => {
+                                if (!response.data.path) {
+                                    showMessage(window.scribli.languages.assetCleanupProtected);
+                                    return;
+                                }
                                 getAllModels().asset.forEach(item => {
                                     if (response.data.path === item.path) {
                                         item.parent.parent.removeTab(item.parent.id);

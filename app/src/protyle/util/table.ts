@@ -1055,6 +1055,30 @@ const getTableRangeBounds = (cellInfos: ITableCellInfo[], rowCount: number, star
     };
 };
 
+export const tablePasteTargets = (table: HTMLTableElement, start: HTMLTableCellElement, end: HTMLTableCellElement, height: number) => {
+    const {cellInfos, rowCount} = buildTableGrid(table);
+    const bounds = getTableRangeBounds(cellInfos, rowCount, start, end);
+    if (!bounds) return [];
+    const width = cellInfos.reduce((max, item) => Math.max(max, item.col + item.colspan), 0);
+    const body = table.tBodies[table.tBodies.length - 1] || (bounds.rowStart + height > rowCount ? table.createTBody() : undefined);
+    const last = cellInfos.filter(item => item.row + item.rowspan === rowCount);
+    for (let row = rowCount; row < bounds.rowStart + height; row++) {
+        const tr = body.insertRow();
+        for (let col = 0; col < width; col++) {
+            const cell = tr.insertCell();
+            const above = last.find(item => item.col <= col && col < item.col + item.colspan);
+            if (!above) continue;
+            if (above.cell.parentElement.parentElement === body && (above.cell.rowSpan === 0 || above.row + above.cell.rowSpan > row)) {
+                cell.classList.add("fn__none");
+            } else {
+                cell.style.textAlign = above.cell.style.textAlign || above.cell.getAttribute("align") || "";
+            }
+        }
+    }
+    return getTableRangeCells(table).filter(item => item.row >= bounds.rowStart && item.col >= bounds.colStart)
+        .map(item => ({cell: item.cell, row: item.row - bounds.rowStart, col: item.col - bounds.colStart}));
+};
+
 export const getTableRangeCells = (tableElement: HTMLElement, startCell?: HTMLElement, endCell?: HTMLElement) => {
     const {cellInfos, rowCount} = buildTableGrid(tableElement);
     if (!startCell || !endCell) {

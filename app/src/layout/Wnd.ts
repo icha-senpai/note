@@ -13,6 +13,7 @@ import {
 import {Tab} from "./Tab";
 import {Model} from "./Model";
 import {Editor} from "../editor";
+import {observeDocumentTabs} from "./documentTabs";
 import {Graph} from "./dock/Graph";
 import {
     hasClosestBlock,
@@ -92,6 +93,7 @@ export class Wnd {
         if (!dragElement) {
             return;
         }
+        observeDocumentTabs(this.headersElement, () => this.children.filter(tab => tab.model instanceof Editor).map(tab => tab.headElement));
         this.headersElement.addEventListener("mousedown", (event) => {
             if (event.button !== 1) {
                 return;

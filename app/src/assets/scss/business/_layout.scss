@@ -254,6 +254,12 @@
           max-width: none;
         }
 
+        &--wide {
+          min-width: 186px;
+          max-width: 220px;
+          flex-shrink: 1;
+        }
+
         &--pin {
           flex: none;
           min-width: 34px;
@@ -310,6 +316,24 @@
 
         &__text {
           text-align: center;
+          &--split {
+            display: flex;
+            text-align: left;
+            -webkit-mask-image: none;
+          }
+          &--split > span {
+            overflow: hidden;
+            mask-image: linear-gradient(to left, transparent, #000 10px);
+          }
+          &--split > span:last-child {
+            flex-shrink: 0;
+            max-width: 55%;
+            white-space: pre;
+            mask-image: linear-gradient(to right, transparent, #000 8px);
+          }
+          &--fade {
+            mask-image: linear-gradient(to left, transparent 6px, #000 18px);
+          }
           -webkit-font-smoothing: subpixel-antialiased;
           transition: var(--b3-transition);
           padding: 0 8px;

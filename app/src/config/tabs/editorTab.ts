@@ -105,6 +105,12 @@ const bindSpellcheckLanguagesChips = async (root: HTMLElement) => {
 
 const registerEditorBlockFeaturesGroup = (tab: SettingTabBuilder) => {
     const group = tab.group("blockFeatures", window.scribli.languages.configGroupBlockFeatures);
+    group.number("editor.uploadImgMaxWidthPercent", {
+        title: window.scribli.languages.uploadImgMaxWidthPercent,
+        desc: window.scribli.languages.uploadImgMaxWidthPercentTip,
+        min: 0,
+        max: 100,
+    });
     group.switch("editor.displayNetImgMark", {
         title: window.scribli.languages.md7,
         desc: window.scribli.languages.md8,

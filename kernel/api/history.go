@@ -137,6 +137,36 @@ func clearWorkspaceHistory(c *gin.Context) {
 	util.PushUpdateMsg(msgId, model.Conf.Language(99), 1000*5)
 }
 
+func diffDocVersions(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	arg, ok := util.JsonArg(c, ret)
+	if !ok {
+		return
+	}
+	var refs [2]model.DocVersionRef
+	for i, side := range []string{"left", "right"} {
+		fields, valid := util.ParseJsonArg[map[string]any](side, arg, ret, true, false)
+		ref := &refs[i]
+		if !valid || !util.ParseJsonArgs(fields, ret,
+			util.BindJsonArg("type", &ref.Type, true, true),
+			util.BindJsonArg("id", &ref.ID, false, false),
+			util.BindJsonArg("path", &ref.Path, false, false),
+			util.BindJsonArg("snapshot", &ref.Snapshot, false, false),
+			util.BindJsonArg("notebook", &ref.Notebook, false, false),
+		) {
+			return
+		}
+	}
+	result, err := model.DiffDocVersions(&refs[0], &refs[1])
+	if err != nil {
+		ret.Code = -1
+		ret.Msg = err.Error()
+		return
+	}
+	ret.Data = result
+}
+
 func getDocHistoryContent(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)

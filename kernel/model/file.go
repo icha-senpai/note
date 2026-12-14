@@ -228,7 +228,7 @@ func SearchDocs(keyword string, flashcard bool, excludeIDs []string) (ret []map[
 				}
 			}
 
-			condition, args := buildSearchDocsCondition(keywords, excludeIDs, Conf.Search.Name, Conf.Search.Alias, Conf.Search.Memo)
+			condition, args := buildSearchDocsCondition(keywords, excludeIDs, Conf.Search.Name, Conf.Search.Alias, Conf.Search.Memo, Conf.Search.CaseSensitive)
 			rootBlocks = sql.QueryRootBlockByCondition(condition, keyword, Conf.Search.Limit, args...)
 		} else {
 			for _, box := range boxes {
@@ -292,11 +292,11 @@ type searchDocResult struct {
 
 func containsSearchDocKeyword(value string, keywords []string, caseSensitive bool) bool {
 	if !caseSensitive {
-		value = strings.ToLower(value)
+		value = search.FoldCase(value)
 	}
 	for _, keyword := range keywords {
 		if !caseSensitive {
-			keyword = strings.ToLower(keyword)
+			keyword = search.FoldCase(keyword)
 		}
 		if strings.Contains(value, keyword) {
 			return true
@@ -312,23 +312,32 @@ func isExactSearchDocMatch(value, keyword string, caseSensitive bool) bool {
 	return strings.EqualFold(value, keyword)
 }
 
-func buildSearchDocsCondition(keywords, excludeIDs []string, searchName, searchAlias, searchMemo bool) (condition string, args []any) {
+func buildSearchDocsCondition(keywords, excludeIDs []string, searchName, searchAlias, searchMemo, sensitive bool) (condition string, args []any) {
 	var ret strings.Builder
+	fields := []string{"hpath"}
+	if searchName {
+		fields = append(fields, "name")
+	}
+	if searchAlias {
+		fields = append(fields, "alias")
+	}
+	if searchMemo {
+		fields = append(fields, "memo")
+	}
 	for i, keyword := range keywords {
-		pattern := "%" + escapeSearchDocLikePattern(keyword) + "%"
-		ret.WriteString("(hpath LIKE ? ESCAPE '\\'")
-		args = append(args, pattern)
-		if searchName {
-			ret.WriteString(" OR name LIKE ? ESCAPE '\\'")
-			args = append(args, pattern)
+		if !sensitive {
+			keyword = search.FoldCase(keyword)
 		}
-		if searchAlias {
-			ret.WriteString(" OR alias LIKE ? ESCAPE '\\'")
-			args = append(args, pattern)
-		}
-		if searchMemo {
-			ret.WriteString(" OR memo LIKE ? ESCAPE '\\'")
-			args = append(args, pattern)
+		ret.WriteByte('(')
+		for j, field := range fields {
+			if j > 0 {
+				ret.WriteString(" OR ")
+			}
+			if !sensitive {
+				field = "search_casefold(coalesce(" + field + ", ''))"
+			}
+			ret.WriteString("instr(" + field + ", ?) > 0")
+			args = append(args, keyword)
 		}
 		ret.WriteString(")")
 		if i < len(keywords)-1 {

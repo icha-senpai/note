@@ -257,6 +257,9 @@ func InitConf() {
 	if nil == Conf.FileTree {
 		Conf.FileTree = conf.NewFileTree()
 	}
+	if Conf.FileTree.RestoreDocPosition == nil {
+		Conf.FileTree.RestoreDocPosition = new(true)
+	}
 	if 1 > Conf.FileTree.MaxListCount {
 		Conf.FileTree.MaxListCount = 512
 	}

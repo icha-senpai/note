@@ -119,6 +119,9 @@ var assetCleanCmd = &cobra.Command{
 				return nil
 			}
 			ret := model.RemoveUnusedAsset(singlePath)
+			if ret == "" {
+				return fmt.Errorf("asset was not removed; check usage and cleanup exclusions")
+			}
 			fmt.Println(ret)
 			return nil
 		}

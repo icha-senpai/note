@@ -325,8 +325,9 @@ func checkBlockFold(c *gin.Context) {
 	}
 
 	id := arg["id"].(string)
-	isFolded, isRoot := model.IsBlockFolded(id)
+	isFolded, isRoot, isHidden := model.IsBlockFolded(id)
 	ret.Data = map[string]any{
+		"isHidden": isHidden,
 		"isFolded": isFolded,
 		"isRoot":   isRoot,
 	}

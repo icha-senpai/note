@@ -12,7 +12,7 @@ const electron = require("electron");
 const env = {...process.env, NODE_ENV: "development"};
 delete env.ELECTRON_RUN_AS_NODE;
 
-const child = childProcess.spawn(electron, ["./electron/main.js"], {
+const child = childProcess.spawn(electron, ["./electron/main.js", ...process.argv.slice(2)], {
     cwd: process.cwd(),
     env,
     stdio: "inherit",

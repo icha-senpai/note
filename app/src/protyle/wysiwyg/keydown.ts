@@ -68,7 +68,7 @@ import {preventScroll} from "../scroll/preventScroll";
 import {getRefCreateSavePath, newFileBySelect} from "../../util/newFile";
 import {removeSearchMark} from "../toolbar/util";
 import {avKeydown} from "../render/av/keydown";
-import {checkFold} from "../../util/noRelyPCFunction";
+import {checkReferenceFold} from "../../util/noRelyPCFunction";
 import {AIActions} from "../../ai/actions";
 import {openLink} from "../../editor/openLink";
 import {onlyProtyleCommand} from "../../boot/globalEvent/command/protyle";
@@ -1791,7 +1791,7 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
                 }
             });
             const id = nodeElement.getAttribute("data-node-id");
-            checkFold(id, (zoomIn, action) => {
+            checkReferenceFold(id, (zoomIn, action) => {
                 openFileById({
                     app: protyle.app,
                     id,
@@ -1834,7 +1834,7 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
         if (refElement) {
             const id = refElement.getAttribute("data-id");
             if (matchHotKey(window.scribli.config.keymap.editor.general.openBy.custom, event)) {
-                checkFold(id, (zoomIn, action, isRoot) => {
+                checkReferenceFold(id, (zoomIn, action, isRoot) => {
                     if (!isRoot) {
                         action.push(Constants.CB_GET_HL);
                     }
@@ -1850,7 +1850,7 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
                 event.stopPropagation();
                 return true;
             } else if (matchHotKey(window.scribli.config.keymap.editor.general.refTab.custom, event)) {
-                checkFold(id, (zoomIn) => {
+                checkReferenceFold(id, (zoomIn) => {
                     openFileById({
                         app: protyle.app,
                         id,
@@ -1864,7 +1864,7 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
                 event.stopPropagation();
                 return true;
             } else if (matchHotKey(window.scribli.config.keymap.editor.general.insertRight.custom, event)) {
-                checkFold(id, (zoomIn, action, isRoot) => {
+                checkReferenceFold(id, (zoomIn, action, isRoot) => {
                     if (!isRoot) {
                         action.push(Constants.CB_GET_HL);
                     }
@@ -1881,7 +1881,7 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
                 event.stopPropagation();
                 return true;
             } else if (matchHotKey(window.scribli.config.keymap.editor.general.insertBottom.custom, event)) {
-                checkFold(id, (zoomIn, action, isRoot) => {
+                checkReferenceFold(id, (zoomIn, action, isRoot) => {
                     if (!isRoot) {
                         action.push(Constants.CB_GET_HL);
                     }

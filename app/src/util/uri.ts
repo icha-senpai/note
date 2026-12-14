@@ -5,7 +5,7 @@ import {ipcRenderer} from "electron";
 import {Constants} from "../constants";
 import {openFile, openFileById} from "../editor/util";
 import {fetchPost} from "./fetch";
-import {checkFold} from "./noRelyPCFunction";
+import {checkReferenceFold} from "./noRelyPCFunction";
 
 import type {App} from "../index";
 import {activateQueuedAVLocate, queueAVLocateRequest} from "../protyle/render/av/locate";
@@ -24,7 +24,7 @@ const processScribliUriBlocks = (app: App, uriObj: URL): boolean => {
         window.scribli.editorIsFullscreen = blockInfo.fullscreen;
         fetchPost("/api/block/checkBlockExist", { id }, existResponse => {
             if (existResponse.data) {
-                checkFold(id, (zoomIn) => {
+                checkReferenceFold(id, (zoomIn) => {
                     openFileById({
                         app,
                         id,

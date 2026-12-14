@@ -338,6 +338,7 @@ func setEditor(c *gin.Context) {
 		return
 	}
 
+	editor.UploadImgMaxWidthPercent = min(100, max(0, editor.UploadImgMaxWidthPercent))
 	if "" == editor.PlantUMLServePath {
 		editor.PlantUMLServePath = "https://www.plantuml.com/plantuml/svg/~1"
 	}

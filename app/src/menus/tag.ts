@@ -6,6 +6,7 @@ import {renameTag} from "../util/noRelyPCFunction";
 import {getDockByType} from "../layout/tabUtil";
 import {Tag} from "../layout/dock/Tag";
 import {Constants} from "../constants";
+import {manualTagSort, moveTag} from "../layout/dock/tagOrder";
 
 export const openTagMenu = (element: HTMLElement, event: MouseEvent, labelName: string) => {
     if (!window.scribli.menus.menu.element.classList.contains("fn__none") &&
@@ -14,6 +15,20 @@ export const openTagMenu = (element: HTMLElement, event: MouseEvent, labelName: 
         return;
     }
     window.scribli.menus.menu.remove();
+    if (!window.scribli.config.readonly) {
+        const siblings = Array.from(element.parentElement.querySelectorAll(":scope > li[data-label]"));
+        for (const delta of [-1, 1]) {
+            if (!siblings[siblings.indexOf(element) + delta]) continue;
+            window.scribli.menus.menu.append(new MenuItem({
+                label: delta < 0 ? window.scribli.languages.tagMoveUp : window.scribli.languages.tagMoveDown,
+                click: () => {
+                    moveTag(element, delta);
+                    window.scribli.config.tag.sort = manualTagSort;
+                    (getDockByType("tag").data.tag as Tag).update();
+                },
+            }).element);
+        }
+    }
     window.scribli.menus.menu.append(new MenuItem({
         icon: "iconEdit",
         label: window.scribli.languages.rename,

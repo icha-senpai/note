@@ -11,6 +11,8 @@ import {App} from "../../index";
 import {openTagMenu} from "../../menus/tag";
 import {hasClosestByClassName} from "../../protyle/util/hasClosest";
 import {Constants} from "../../constants";
+import {applyTagOrder, manualTagSort, recentTagSort} from "./tagOrder";
+import {decodeHTML} from "../../util/escape";
 
 export class Tag extends Model {
     private openNodes: string[];
@@ -134,6 +136,16 @@ export class Tag extends Model {
                                     this.update();
                                 },
                             }).element);
+                            for (const sort of [recentTagSort, manualTagSort]) {
+                                window.scribli.menus.menu.append(new MenuItem({
+                                    icon: window.scribli.config.tag.sort === sort ? "iconSelect" : undefined,
+                                    label: sort === manualTagSort ? window.scribli.languages.tagManualOrder : window.scribli.languages.tagRecentFirst,
+                                    click: () => {
+                                        window.scribli.config.tag.sort = sort;
+                                        this.update();
+                                    },
+                                }).element);
+                            }
                             window.scribli.menus.menu.popup({x: event.clientX, y: event.clientY});
                             event.preventDefault();
                             event.stopPropagation();
@@ -191,6 +203,7 @@ export class Tag extends Model {
             if (this.openNodes) {
                 this.openNodes = this.tree.getExpandIds();
             }
+            applyTagOrder(response.data, window.scribli.config.tag.sort, decodeHTML);
             this.tree.updateData(response.data);
             if (response.data.length === 0) {
                 this.tree.element.querySelector(".b3-list--empty").textContent = window.scribli.languages.tagEmptyAction;
