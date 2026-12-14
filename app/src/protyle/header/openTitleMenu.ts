@@ -15,6 +15,12 @@ import * as dayjs from "dayjs";
 import {hideTooltip} from "../../dialog/tooltip";
 import {openSearch} from "../../search/spread";
 import {openDocHistory} from "../../history/doc";
+import {openBranches} from "../../history/branches";
+import {openKnowledge} from "../../knowledge";
+import {openNotebookWorkspace} from "../../notebookWorkspace";
+import {openNotebookInbox} from "../../notebookInbox";
+import {openManuscripts} from "../../manuscripts";
+import {openDatabaseCatalog} from "../../databaseCatalog";
 import {openNewWindowById} from "../../window/openNewWindow";
 import {transferBlockRef} from "../../menus/block";
 import {addEditorToDatabase} from "../render/av/addToDatabase";
@@ -270,7 +276,43 @@ export const openTitleMenu = (protyle: IProtyle, position: IPosition, from: stri
             }
         }).element);
         /// #endif
+        window.scribli.menus.menu.append(new MenuItem({
+            id: "knowledge",
+            label: window.scribli.languages.knowledge,
+            icon: "iconAttr",
+            click: () => openKnowledge(protyle.notebookId, protyle.block.rootID)
+        }).element);
+        window.scribli.menus.menu.append(new MenuItem({
+            id: "notebookWorkspace",
+            label: window.scribli.languages.notebookWorkspace,
+            icon: "iconLayout",
+            click: () => openNotebookWorkspace(protyle.notebookId, protyle.block.rootID)
+        }).element);
+        window.scribli.menus.menu.append(new MenuItem({
+            id: "captureInbox",
+            label: window.scribli.languages.captureInbox,
+            icon: "iconInbox",
+            click: () => openNotebookInbox(protyle.notebookId, protyle.block.rootID)
+        }).element);
+        window.scribli.menus.menu.append(new MenuItem({
+            id: "databaseCatalog",
+            label: window.scribli.languages.databaseCatalog,
+            icon: "iconDatabase",
+            click: () => openDatabaseCatalog(protyle.notebookId, protyle.block.rootID)
+        }).element);
+        window.scribli.menus.menu.append(new MenuItem({
+            id: "writingDesk",
+            label: window.scribli.languages.writingDesk,
+            icon: "iconEdit",
+            click: () => openManuscripts(protyle.notebookId, protyle.block.rootID)
+        }).element);
         if (!protyle.disabled) {
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "documentBranches",
+                label: window.scribli.languages.documentBranches,
+                icon: "iconSplitLR",
+                click: () => openBranches(protyle.block.rootID, protyle.notebookId)
+            }).element);
             window.scribli.menus.menu.append(new MenuItem({
                 id: "fileHistory",
                 label: window.scribli.languages.fileHistory,

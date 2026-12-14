@@ -468,7 +468,7 @@ export const popTextCell = (protyle: IProtyle, cellElements: HTMLElement[], type
     if (!type) {
         type = getTypeByCellElement(cellElements[0]);
     }
-    if (type === "updated" || type === "created" || document.querySelector(".av__mask")) {
+    if (type === "updated" || type === "created" || document.querySelector(".av__mask") || cellElements.some(el => el.querySelector("[data-computed]"))) {
         return;
     }
     const blockElement = hasClosestBlock(cellElements[0]);
@@ -925,6 +925,9 @@ export const renderCellAttr = (cellElement: Element, value: IAVCellValue) => {
 };
 
 export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = true, type: TAVView = "table") => {
+    if (cellValue.computed && cellValue.formulaEmpty) {
+        return `<span class="av__celltext" data-computed="true">${Lute.EscapeHTMLStr(cellValue.formulaError || "")}</span>`;
+    }
     let text = "";
     if ("template" === cellValue.type) {
         text = `<span class="av__celltext">${cellValue ? getAVTemplateHTML(cellValue.template.content || "") : ""}</span>`;
@@ -1021,7 +1024,7 @@ export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = tru
         (cellValue.type === "block" && cellValue.block?.content)) {
         text += '<span data-type="copy" class="block__icon"><svg><use xlink:href="#iconCopy"></use></svg></span>';
     }
-    return text;
+    return cellValue.computed ? `<span data-computed="true" title="${escapeAttr(window.scribli.languages.knowledgeFormula)}">${text}</span>` : text;
 };
 
 const renderRollup = (cellValue: IAVCellValue, showIcon: boolean) => {

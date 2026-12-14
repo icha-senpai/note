@@ -4,6 +4,10 @@ import {FileFilter, ipcRenderer} from "electron";
 import * as path from "path";
 /// #endif
 import {MenuItem} from "./Menu";
+import {openNotebookHome, openNotebookWorkspace} from "../notebookWorkspace";
+import {openNotebookInbox} from "../notebookInbox";
+import {openManuscripts} from "../manuscripts";
+import {openDatabaseCatalog} from "../databaseCatalog";
 import {getDisplayName, getNotebookName, getTopPaths, isEncryptedBox, pathPosix, useShell} from "../util/pathName";
 import {showMessage} from "../dialog/message";
 import {confirmDialog} from "../dialog/confirmDialog";
@@ -217,6 +221,39 @@ export const initNavigationMenu = (app: App, liElement: HTMLElement) => {
     const notebookId = liElement.parentElement.getAttribute("data-url");
     const name = getNotebookName(notebookId);
     const boxDocID = liElement.getAttribute("data-node-id");
+    window.scribli.menus.menu.append(new MenuItem({
+        id: "notebookWorkspace",
+        label: window.scribli.languages.notebookWorkspace,
+        icon: "iconLayout",
+        click: () => openNotebookWorkspace(notebookId)
+    }).element);
+    window.scribli.menus.menu.append(new MenuItem({
+        id: "captureInbox",
+        label: window.scribli.languages.captureInbox,
+        icon: "iconInbox",
+        click: () => openNotebookInbox(notebookId)
+    }).element);
+    window.scribli.menus.menu.append(new MenuItem({
+        id: "databaseCatalog",
+        label: window.scribli.languages.databaseCatalog,
+        icon: "iconDatabase",
+        click: () => openDatabaseCatalog(notebookId)
+    }).element);
+    window.scribli.menus.menu.append(new MenuItem({
+        id: "writingDesk",
+        label: window.scribli.languages.writingDesk,
+        icon: "iconEdit",
+        click: () => openManuscripts(notebookId)
+    }).element);
+    window.scribli.menus.menu.append(new MenuItem({
+        id: "notebookHome",
+        label: window.scribli.languages.workspaceHome,
+        icon: "iconOpen",
+        click: () => openNotebookHome(notebookId, () => {
+            if (boxDocID) openFileById({app, id: boxDocID, action: [Constants.CB_GET_FOCUS, Constants.CB_GET_SCROLL]});
+            else openNotebookWorkspace(notebookId);
+        })
+    }).element);
     if (boxDocID && window.scribli.config.fileTree.parentDocClickExpand &&
         Number(liElement.getAttribute("data-count")) > 0) {
         window.scribli.menus.menu.append(new MenuItem({

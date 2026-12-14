@@ -261,19 +261,25 @@ func loadCurrentDocVersion(id, notebook string) (ret *loadedDocVersion, err erro
 	}
 	ret.title = ret.tree.Root.IALAttr("title")
 	ret.rootID = ret.tree.Root.ID
+	// Parsed document bytes don't carry the notebook storage boundary.
+	ret.tree.Box, ret.tree.Path = blockTree.BoxID, blockTree.Path
 	return
 }
 
 func readCurrentDocVersionData(blockTree *treenode.BlockTree) (ret []byte, err error) {
+	if IsEncryptedBox(blockTree.BoxID) {
+		HoldBoxReadLock(blockTree.BoxID)
+		defer ReleaseBoxReadLock(blockTree.BoxID)
+	}
+	return readCurrentDocVersionDataLocked(blockTree)
+}
+
+func readCurrentDocVersionDataLocked(blockTree *treenode.BlockTree) (ret []byte, err error) {
 	relPath, err := filesys.ValidateBoxRelativePath(blockTree.BoxID, blockTree.Path)
 	if err != nil {
 		return nil, err
 	}
 	encrypted := IsEncryptedBox(blockTree.BoxID)
-	if encrypted {
-		HoldBoxReadLock(blockTree.BoxID)
-		defer ReleaseBoxReadLock(blockTree.BoxID)
-	}
 	absPath := filepath.Join(util.DataDir, blockTree.BoxID, filepath.FromSlash(relPath))
 	ret, err = filelock.ReadFile(absPath)
 	if err != nil || !encrypted {
@@ -283,6 +289,7 @@ func readCurrentDocVersionData(blockTree *treenode.BlockTree) (ret []byte, err e
 	if err != nil {
 		return nil, errors.New(Conf.Language(314))
 	}
+	defer clear(dek)
 	ret, err = DecryptFile(blockTree.BoxID, relPath, dek, ret)
 	return
 }

@@ -506,6 +506,158 @@ func TestDecryptFileRejectsInvalidBaseName(t *testing.T) {
 	}
 }
 
+func TestInterruptedPasswordChangeAuthenticatesWholeBatch(t *testing.T) {
+	old, data, history := Conf, util.DataDir, util.HistoryDir
+	t.Cleanup(func() { Conf, util.DataDir, util.HistoryDir = old, data, history })
+	util.DataDir, util.HistoryDir = t.TempDir(), t.TempDir()
+	Conf = NewAppConf()
+	Conf.FileTree = conf.NewFileTree()
+	nc := conf.NewNotebookCrypto()
+	Conf.NotebookCrypto = nc
+	nc.Enabled = true
+	nc.MasterSalt = make([]byte, 16)
+	const password = "local-migration-fixture"
+	key := util.DeriveKey(password, nc.MasterSalt, nc.KDFParams)
+	defer clear(key)
+	var err error
+	nc.KEKVerifier, err = util.EncryptWithAAD(key, kekVerifierMagic, []byte("scribli:v1:kek-verifier"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc.VerifierNonce = mustEncryptionNonce(nc.KEKVerifier)
+	params, _ := json.Marshal(nc.KDFParams)
+	m := &masterPasswordMigration{OldVerifier: []byte("previous"), NewVerifier: nc.KEKVerifier, NewVerifierNonce: nc.VerifierNonce, NewKDFParams: params}
+	originals := map[string][]byte{}
+	for _, id := range []string{"20260814120000-aaaaaaa", "20260814120000-bbbbbbb"} {
+		enc, dek, e := WrapNewDEK(id, make([]byte, 32))
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer clear(dek)
+		box := &Box{ID: id}
+		cfg := conf.NewBoxConf()
+		cfg.Encrypted, cfg.BoxCrypt = true, enc
+		if e = box.SaveConf(cfg); e != nil {
+			t.Fatal(e)
+		}
+		if e = writeNotebookCryptBackup(id, enc); e != nil {
+			t.Fatal(e)
+		}
+		raw, e := util.EncryptWithAAD(key, dek, wrappedDEKAAD(id))
+		if e != nil {
+			t.Fatal(e)
+		}
+		m.Boxes = append(m.Boxes, migrationBoxEntry{BoxID: id, NewSpec: boxEncryptionSpec, NewWrappedDEK: raw, NewWrapNonce: mustEncryptionNonce(raw)})
+		originals[id] = dek
+	}
+	last := m.Boxes[1].NewWrappedDEK
+	last[len(last)-1] ^= 1
+	if err = writeMasterPasswordMigration(m); err != nil {
+		t.Fatal(err)
+	}
+	recoverMasterPasswordMigration()
+	if _, err = deriveKEK(password); err == nil {
+		t.Fatal("accepted damaged final envelope")
+	}
+	for id, expected := range originals {
+		enc, e := GetBoxEncryption(id)
+		if e != nil {
+			t.Fatal(e)
+		}
+		actual, e := decryptWrappedDEK(id, enc, make([]byte, 32))
+		if e != nil || !bytes.Equal(actual, expected) || needWriteNotebookCryptBackup(id, enc) {
+			t.Fatal("original changed before all entries authenticated")
+		}
+		clear(actual)
+	}
+	last[len(last)-1] ^= 1
+	if err = writeMasterPasswordMigration(m); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := deriveKEK(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(resumed)
+	for id, expected := range originals {
+		actual, enc, e := decryptBoxCrypt(id, resumed)
+		if e != nil || !bytes.Equal(actual, expected) || needWriteNotebookCryptBackup(id, enc) || IsBoxUnlocked(id) {
+			t.Fatal("recovery lost notebook identity or unlocked another notebook")
+		}
+		clear(actual)
+	}
+	report := EncryptedNotebookStatus()
+	if report["migrationPending"] != false || report["backupStatus"] != "consistent" {
+		t.Fatal(report)
+	}
+}
+
+func TestRecoveryInspectionDoesNotRepairOrUnlock(t *testing.T) {
+	old, data, history := Conf, util.DataDir, util.HistoryDir
+	t.Cleanup(func() { Conf, util.DataDir, util.HistoryDir = old, data, history })
+	Conf = NewAppConf()
+	Conf.NotebookCrypto = conf.NewNotebookCrypto()
+	util.DataDir, util.HistoryDir = t.TempDir(), t.TempDir()
+	id := "20260814120000-abcdefg"
+	key := make([]byte, 32)
+	enc, dek, err := WrapNewDEK(id, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(dek)
+	if err = writeNotebookCryptBackup(id, enc); err != nil {
+		t.Fatal(err)
+	}
+	report := EncryptedNotebookStatus()
+	row := report["boxes"].([]map[string]any)[0]
+	if report["scanComplete"] != false || row["primary"] != "missing" || row["backup"] != "present" || row["unlocked"] != false {
+		t.Fatal(report)
+	}
+	if _, err = os.Stat(filepath.Join(util.DataDir, id, ".scribli", "conf.json")); !os.IsNotExist(err) {
+		t.Fatal("inspection created configuration")
+	}
+	if DisableEncryptedNotebook() == nil {
+		t.Fatal("disabled with incomplete scan")
+	}
+	other, otherDEK, err := WrapNewDEK(id, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(otherDEK)
+	box := &Box{ID: id}
+	cfg := conf.NewBoxConf()
+	cfg.Encrypted, cfg.BoxCrypt = true, other
+	if err = box.SaveConf(cfg); err != nil {
+		t.Fatal(err)
+	}
+	report = EncryptedNotebookStatus()
+	row = report["boxes"].([]map[string]any)[0]
+	if row["matched"] != false || row["primary"] != "present" || report["scanComplete"] != true {
+		t.Fatal(report)
+	}
+	enc.WrappedDEK = enc.WrappedDEK[:len(enc.WrappedDEK)-1]
+	if err = writeNotebookCryptBackup(id, enc); err != nil {
+		t.Fatal(err)
+	}
+	if EncryptedNotebookStatus()["boxes"].([]map[string]any)[0]["backup"] != "invalid" {
+		t.Fatal("accepted truncated notebook backup")
+	}
+	if err = os.MkdirAll(filepath.Dir(masterPasswordMigrationPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(masterPasswordMigrationPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report = EncryptedNotebookStatus()
+	if report["migrationStatus"] != "invalid" || report["migrationPending"] != true || report["scanComplete"] != false {
+		t.Fatal(report)
+	}
+	util.DataDir = masterPasswordMigrationPath()
+	if EncryptedNotebookStatus()["scanComplete"] != false {
+		t.Fatal("unreadable workspace reported empty")
+	}
+}
+
 func TestEnabledWithoutBackupReturnsRecoveryError(t *testing.T) {
 	origDataDir := util.DataDir
 	tempDir := t.TempDir()

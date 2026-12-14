@@ -11,6 +11,7 @@ import {pickCanvasReference} from "./canvasPicker";
 import {canvasColor} from "../../util/color";
 import {openColorPicker} from "../../util/colorPicker";
 import {getAllEditor} from "../../layout/getAll";
+import {openRecordPage} from "../../databaseRecord";
 
 interface ICanvasNode {
     id: string;
@@ -23,17 +24,23 @@ interface ICanvasNode {
     width?: number;
     height?: number;
     scribli?: {
+        shape?: string;
         kind?: string;
         label?: string;
         refID?: string;
         query?: string;
         assetPath?: string;
         databaseID?: string;
+        notebook?: string;
         viewID?: string;
     };
 }
 
 interface ICanvasEdge {
+    label?: string;
+    fromEnd?: string;
+    toEnd?: string;
+    scribli?: {stroke?: string; width?: number};
     id?: string;
     color?: string;
     fromNode: string;
@@ -71,6 +78,8 @@ type InlineTextEditorElement = HTMLTextAreaElement & {
 };
 
 const canvasStates = new WeakMap<HTMLElement, ICanvasViewState>();
+const canvasRevisions = new WeakMap<ICanvasPayload, string>();
+const drafts = new WeakMap<HTMLElement, {canvas: ICanvasPayload; changed: (canvas: ICanvasPayload) => void}>();
 const canvasRuntime = new WeakMap<HTMLElement, { canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement, placeholder?: boolean }>();
 let canvasToolbarDelegationWired = false;
 let lastCanvasPointerCommand = 0;
@@ -132,6 +141,49 @@ const isCanvasBlock = (element: Element) => {
     return language === "scribli-canvas";
 };
 
+// A branch surface has no live block ID. Keep every read and write local,
+// including callbacks from a picker that outlives the review dialog.
+export const mountCanvasDraft = (host: HTMLElement, payload: ICanvasPayload, changed: (canvas: ICanvasPayload) => void) => {
+    const surface = document.createElement("div");
+    surface.className = "scribli-canvas";
+    host.replaceChildren(surface);
+    drafts.set(host, {canvas: payload, changed});
+    renderCanvasSurface(surface, cloneCanvas(payload), "draft", host);
+    return {
+        flush: async () => {
+            for (const editor of Array.from(surface.querySelectorAll<InlineTextEditorElement>("[data-type='canvas-inline-text-editor']"))) {
+                if (editor.value !== editor.defaultValue) await editor.scribliFinishTextEdit?.(true);
+            }
+        },
+        destroy: () => {
+            drafts.delete(host);
+            canvasRuntime.delete(surface);
+            canvasStates.delete(surface);
+            surface.remove();
+        },
+    };
+};
+
+const canvasCall = async (block: HTMLElement | undefined, args: Record<string, unknown>) => {
+    const draft = drafts.get(block);
+    if (draft) {
+        if (args.action === "update") {
+            draft.canvas = cloneCanvas(args.canvas as ICanvasPayload);
+            draft.changed(draft.canvas);
+        } else if (args.action !== "get") {
+            throw new Error(lang("readonly", "Read-only"));
+        }
+        return {code: 0, msg: "", data: {isError: false, structuredContent: {canvas: cloneCanvas(draft.canvas), id: "draft"}}};
+    }
+    if (block?.hasAttribute("data-canvas-draft")) throw new Error(lang("readonly", "Read-only"));
+    const contextBlock = block?.dataset.nodeId;
+    if (!contextBlock && args.action !== "get") throw new Error(lang("canvasLoadFailed", "Canvas load failed"));
+    const response = await fetchSyncPost("/api/canvas/call", {...args, contextBlock});
+    const data = response.data?.structuredContent;
+    if (data?.canvas && data.revision) canvasRevisions.set(data.canvas, data.revision);
+    return response;
+};
+
 const loadCanvas = async (blockElement: HTMLElement): Promise<ILoadedCanvas> => {
     const content = canvasBlockContent(blockElement);
     if (content === "") {
@@ -141,7 +193,7 @@ const loadCanvas = async (blockElement: HTMLElement): Promise<ILoadedCanvas> => 
         return {canvas: JSON.parse(content)};
     }
     const id = content.split(/\s+/)[0];
-    const response = await fetchSyncPost("/api/canvas/call", {action: "get", id});
+    const response = await canvasCall(blockElement, {action: "get", id});
     if (response.code !== 0 || response.data?.isError) {
         throw new Error(response.msg || lang("canvasLoadFailed", "Canvas load failed"));
     }
@@ -159,6 +211,10 @@ const canvasBlockContent = (blockElement: Element) => {
 const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement, placeholder = false) => {
     canvas = normalizeCanvasPayload(canvas);
     const state = canvasState(surfaceElement);
+    if (canvasRuntime.get(surfaceElement)?.id !== id) {
+        state.history = [];
+        state.selectedNodeID = state.connectFromID = undefined;
+    }
     const nodes = canvas.nodes || [];
     const edges = canvas.edges || [];
     const bounds = canvasBounds(nodes);
@@ -177,6 +233,9 @@ const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload
     ${panelHTML}
 </div>`;
     wireCanvasToolbar(surfaceElement, canvas, id, blockElement, placeholder);
+    if (drafts.has(blockElement)) {
+        surfaceElement.querySelectorAll('[data-type="canvas-library"], [data-type="canvas-import"], [data-type="canvas-import-file"]').forEach(item => item.remove());
+    }
     wireCanvasActions(surfaceElement, canvas, id, blockElement);
     wireCanvasDragging(surfaceElement, canvas, id, blockElement);
     wireCanvasResizing(surfaceElement, canvas, id, blockElement);
@@ -199,6 +258,7 @@ const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload
 
 const canEditCanvasColors = (blockElement?: HTMLElement, includeReadOnly = false) => {
     if (!blockElement || (!includeReadOnly && window.scribli.config.readonly)) { return false; }
+    if (drafts.has(blockElement)) return true;
     if (!window.scribli.layout || !window.scribli.dialogs || !window.scribli.blockPanels) { return false; }
     const protyle = getAllEditor().find(editor => editor.protyle.wysiwyg.element.contains(blockElement))?.protyle;
     return Boolean(protyle && (includeReadOnly || !protyle.disabled) && !protyle.options.history);
@@ -209,7 +269,7 @@ const editCanvasColor = (surfaceElement: HTMLElement, id: string, blockElement: 
     const isEdge = "fromNode" in item;
     openColorPicker({title: lang(isEdge ? "canvasEdgeColor" : "canvasNodeColor", "Color"), color: canvasColor(item.color), allowReset: true, async onApply(color) {
         if (!canEditCanvasColors(blockElement)) { throw new Error(lang("readonly", "Read-only")); }
-        const response = await fetchSyncPost("/api/canvas/call", {action: "get", id});
+        const response = await canvasCall(blockElement, {action: "get", id});
         if (response.code !== 0 || response.data?.isError) { throw new Error(response.msg || lang("canvasLoadFailed", "Canvas load failed")); }
         const latest = normalizeCanvasPayload(response.data?.structuredContent?.canvas);
         const previous = cloneCanvas(latest);
@@ -229,6 +289,7 @@ const canvasToolbarHTML = (state: ICanvasViewState) => `<div class="scribli-canv
     ${iconButton("canvas-add-database", "iconDatabase", lang("database", "Database"))}
     <span class="fn__space"></span>
     ${iconButton("canvas-connect", "iconLink", lang("canvasConnect", "Connect"), state.connectFromID ? " scribli-canvas__toolbar-button--active" : "")}
+    ${iconButton("canvas-style", "iconSettings", lang("canvasStyle", "Shapes and connectors"))}
     ${iconButton("canvas-duplicate", "iconCopy", lang("duplicate", "Duplicate"))}
     ${iconButton("canvas-delete", "iconTrashcan", lang("delete", "Delete"))}
     ${iconButton("canvas-undo", "iconRefresh", lang("undo", "Undo"))}
@@ -427,10 +488,10 @@ const resolveCanvasRuntime = async (surfaceElement: HTMLElement) => {
     return resolved;
 };
 
-const loadStoredCanvas = async (id: string, fallback: ICanvasPayload) => {
-    const response = await fetchSyncPost("/api/canvas/call", {action: "get", id});
+const loadStoredCanvas = async (id: string, fallback: ICanvasPayload, blockElement?: HTMLElement) => {
+    const response = await canvasCall(blockElement, {action: "get", id});
     if (response.code !== 0 || response.data?.isError) {
-        return normalizeCanvasPayload(cloneCanvas(fallback));
+        throw new Error(response.msg || lang("canvasLoadFailed", "Canvas load failed"));
     }
     return normalizeCanvasPayload(response.data?.structuredContent?.canvas || fallback);
 };
@@ -469,6 +530,9 @@ const handleCanvasCommand = async (surfaceElement: HTMLElement, canvas: ICanvasP
         return;
     }
     switch (type) {
+        case "canvas-style":
+            if (canEditCanvasColors(blockElement)) openCanvasStyle(surfaceElement, canvas, id, blockElement);
+            return;
         case "canvas-add-text":
             await addTextNode(surfaceElement, canvas, id, blockElement);
             return;
@@ -537,7 +601,7 @@ const createCanvasFromPlaceholder = async (surfaceElement: HTMLElement, blockEle
         buttonElement.disabled = true;
     }
     try {
-        const response = await fetchSyncPost("/api/canvas/call", {
+        const response = await canvasCall(blockElement, {
             action: "create",
             title: initialCanvas?.scribli?.title || lang("canvas", "Canvas"),
             canvas: initialCanvas,
@@ -654,7 +718,7 @@ const addTextNode = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, 
     if (text === null) {
         return;
     }
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const previous = cloneCanvas(latestCanvas);
     const nodes = latestCanvas.nodes || [];
     nodes.push({
@@ -670,16 +734,26 @@ const addTextNode = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, 
 };
 
 const addScribliNodeFromPrompt = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, id: string, blockElement: HTMLElement | undefined, kind: string) => {
-    const reference = kind === "query" ? null : await pickCanvasReference(kind, blockElement?.dataset.nodeId);
+    const reference = kind === "query" ? null : await pickCanvasReference(kind, blockElement?.dataset.nodeId, !drafts.has(blockElement));
     const value = kind === "query" ? await canvasInputDialog(scribliNodeValueLabel(kind)) : reference?.value;
     if (!value) {
         return;
     }
     const label = reference?.label || value;
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const position = nextNodePosition(latestCanvas.nodes || []);
+    if (drafts.has(blockElement)) {
+        const previous = cloneCanvas(latestCanvas);
+        const node: ICanvasNode = {id: Lute.NewNodeID(), type: kind === "asset" ? "file" : "text",
+            text: label, scribli: {kind, label}, ...position, width: DEFAULT_NODE_WIDTH, height: DEFAULT_NODE_HEIGHT};
+        applyScribliNodeValue(node, kind, value);
+        latestCanvas.nodes.push(node);
+        await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
+        return;
+    }
     const args: Record<string, any> = {
         action: "add_scribli_node",
+        revision: canvasRevisions.get(latestCanvas),
         id,
         kind,
         label,
@@ -698,7 +772,7 @@ const addScribliNodeFromPrompt = async (surfaceElement: HTMLElement, canvas: ICa
         args.refID = value;
     }
     const previous = cloneCanvas(latestCanvas);
-    const response = await fetchSyncPost("/api/canvas/call", args);
+    const response = await canvasCall(blockElement, args);
     if (response.code === 0 && !response.data?.isError) {
         pushCanvasHistory(surfaceElement, previous);
         renderCanvasSurface(surfaceElement, response.data?.structuredContent?.canvas || canvas, id, blockElement);
@@ -709,7 +783,7 @@ const editScribliNodeInfo = async (surfaceElement: HTMLElement, canvas: ICanvasP
     if (!nodeID) {
         return;
     }
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const node = (latestCanvas.nodes || []).find((item) => item.id === nodeID);
     if (!node) {
         return;
@@ -718,9 +792,9 @@ const editScribliNodeInfo = async (surfaceElement: HTMLElement, canvas: ICanvasP
     if (!canEditScribliNodeInfo(node, kind)) {
         return;
     }
-    const reference = kind === "query" ? null : await pickCanvasReference(kind === "executable_output" ? "block" : kind, blockElement?.dataset.nodeId);
+    const reference = kind === "query" ? null : await pickCanvasReference(kind === "executable_output" ? "block" : kind, blockElement?.dataset.nodeId, !drafts.has(blockElement));
     const nextValue = kind === "query" ? await canvasInputDialog(scribliNodeValueLabel(kind), scribliNodeCurrentValue(node, kind)) : reference?.value;
-    if (nextValue === null || !nextValue.trim()) {
+    if (!nextValue?.trim()) {
         return;
     }
     const currentLabel = node.scribli?.label || firstLine(node.text) || scribliNodeCurrentValue(node, kind);
@@ -823,7 +897,7 @@ const appendTemplate = async (surfaceElement: HTMLElement, canvas: ICanvasPayloa
     if (!template) {
         return;
     }
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const previous = cloneCanvas(latestCanvas);
     const offset = (latestCanvas.nodes || []).length * 24;
     const nextNodes = (latestCanvas.nodes || []).concat((template.nodes || []).map((node) => ({
@@ -835,6 +909,7 @@ const appendTemplate = async (surfaceElement: HTMLElement, canvas: ICanvasPayloa
     const idMap = new Map<string, string>();
     (template.nodes || []).forEach((node, index) => idMap.set(node.id, nextNodes[(latestCanvas.nodes || []).length + index].id));
     const nextEdges = (latestCanvas.edges || []).concat((template.edges || []).map((edge) => ({
+        ...edge,
         id: Lute.NewNodeID(),
         fromNode: idMap.get(edge.fromNode) || edge.fromNode,
         toNode: idMap.get(edge.toNode) || edge.toNode,
@@ -846,7 +921,7 @@ const appendTemplate = async (surfaceElement: HTMLElement, canvas: ICanvasPayloa
 
 const duplicateSelectedNode = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, id: string, blockElement?: HTMLElement) => {
     const state = canvasState(surfaceElement);
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const node = (latestCanvas.nodes || []).find((item) => item.id === state.selectedNodeID);
     if (!node) {
         return;
@@ -854,8 +929,7 @@ const duplicateSelectedNode = async (surfaceElement: HTMLElement, canvas: ICanva
     const previous = cloneCanvas(latestCanvas);
     const clone = cloneNode(node);
     clone.id = Lute.NewNodeID();
-    clone.x = numberValue(node.x, 0) + 36;
-    clone.y = numberValue(node.y, 0) + 36;
+    Object.assign(clone, nextNodePosition(latestCanvas.nodes, numberValue(node.x, 0) + 36, numberValue(node.y, 0) + 36));
     latestCanvas.nodes = (latestCanvas.nodes || []).concat(clone);
     state.selectedNodeID = clone.id;
     await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
@@ -885,7 +959,7 @@ const wireCanvasTextEditing = (surfaceElement: HTMLElement, canvas: ICanvasPaylo
                 if (!id) {
                     return;
                 }
-                const latestCanvas = await loadStoredCanvas(id, canvas);
+                const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
                 if (!save) {
                     renderCanvasSurface(surfaceElement, latestCanvas, id, blockElement);
                     return;
@@ -935,7 +1009,7 @@ const deleteSelectedNode = async (surfaceElement: HTMLElement, canvas: ICanvasPa
     if (!selectedID) {
         return;
     }
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const previous = cloneCanvas(latestCanvas);
     latestCanvas.nodes = (latestCanvas.nodes || []).filter((node) => node.id !== selectedID);
     latestCanvas.edges = (latestCanvas.edges || []).filter((edge) => edge.fromNode !== selectedID && edge.toNode !== selectedID);
@@ -944,20 +1018,113 @@ const deleteSelectedNode = async (surfaceElement: HTMLElement, canvas: ICanvasPa
     await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
 };
 
+const openCanvasStyle = (surface: HTMLElement, canvas: ICanvasPayload, id: string, block: HTMLElement) => {
+    const l = window.scribli.languages;
+    const close = (): void => dialog.destroy();
+    const dialog = new Dialog({title: l.canvasStyle, width: "min(440px, 94vw)",
+        destroyCallback: () => window.removeEventListener("scribli:closeNotebook", close),
+        content: `<div class="b3-dialog__content canvas-style"><div role="alert" class="ft__error"></div></div>
+        <div class="b3-dialog__action"><button class="b3-button b3-button--cancel">${l.cancel}</button>
+        <button class="b3-button">${l.apply}</button></div>`});
+    window.addEventListener("scribli:closeNotebook", close);
+    const root = dialog.element.querySelector<HTMLElement>(".canvas-style");
+    const [cancel, apply] = Array.from(dialog.element.querySelectorAll<HTMLButtonElement>(".b3-dialog__action button"));
+    cancel.onclick = () => dialog.destroy();
+    const control = <T extends HTMLSelectElement | HTMLInputElement>(name: string, el: T) => {
+        const label = document.createElement("label");
+        label.className = "fn__flex fn__flex-center";
+        label.textContent = name;
+        el.setAttribute("aria-label", name);
+        el.className = el instanceof HTMLSelectElement ? "b3-select" : "b3-text-field";
+        el.style.cssText = "max-width:62%;margin:6px 0 6px auto";
+        label.append(el);
+        root.append(label);
+        return el;
+    };
+    const pick = (name: string, options: Record<string, string>) => {
+        const select = control(name, document.createElement("select"));
+        for (const [value, text] of Object.entries(options)) select.add(new Option(text, value));
+        return select;
+    };
+    const items = pick(l.canvasStyleItem, {});
+    const titles = new Map(canvas.nodes.map(n => [n.id, n.scribli?.label || firstLine(n.text) || n.file || n.id]));
+    canvas.nodes.forEach((n, i) => items.add(new Option(titles.get(n.id), `n${i}`)));
+    canvas.edges.forEach((e, i) => items.add(new Option(`${titles.get(e.fromNode) || e.fromNode} → ${titles.get(e.toNode) || e.toNode}`, `e${i}`)));
+    const shape = pick(l.canvasShape, {card: l.canvasCard, round: l.canvasRound, ellipse: l.canvasEllipse, diamond: l.canvasDiamond});
+    const label = control(l.canvasConnectorLabel, document.createElement("input"));
+    label.maxLength = 128;
+    const ends = {none: l.canvasNone, arrow: l.canvasArrow};
+    const start = pick(l.canvasStart, ends);
+    const end = pick(l.canvasEnd, ends);
+    const stroke = pick(l.canvasStroke, {solid: l.canvasSolid, dashed: l.canvasDashed, dotted: l.canvasDotted});
+    const width = pick(l.canvasWeight, Object.fromEntries(Array.from({length: 8}, (_, i) => [i + 1, `${i + 1} px`])));
+    const selected = canvas.nodes.findIndex(n => n.id === canvasState(surface).selectedNodeID);
+    if (selected >= 0) items.value = `n${selected}`;
+    const load = () => {
+        const index = Number(items.value.slice(1));
+        const edge = items.value.startsWith("e") && canvas.edges[index];
+        shape.parentElement.hidden = !!edge;
+        for (const el of [label, start, end, stroke, width]) el.parentElement.hidden = !edge;
+        if (edge) {
+            label.value = edge.label || "";
+            start.value = edge.fromEnd || "none";
+            end.value = edge.toEnd || "none";
+            stroke.value = edge.scribli?.stroke || "solid";
+            width.value = String(edge.scribli?.width || 2);
+        } else shape.value = canvas.nodes[index]?.scribli?.shape || "card";
+        apply.disabled = !items.value;
+    };
+    items.onchange = load;
+    load();
+    apply.onclick = async () => {
+        if (!canEditCanvasColors(block) || !surface.isConnected || canvasRuntime.get(surface)?.id !== id) return dialog.destroy();
+        apply.disabled = true;
+        const next = cloneCanvas(canvas);
+        const index = Number(items.value.slice(1));
+        const edge = items.value.startsWith("e") ? next.edges[index] : undefined;
+        const node = next.nodes[index];
+        const style = edge ? {edge: edge.id, label: label.value, fromEnd: start.value, toEnd: end.value, stroke: stroke.value, width: Number(width.value)} :
+            {node: node.id, shape: shape.value};
+        try {
+            if (drafts.has(block) || !(edge || node).id) {
+                if (edge) {
+                    edge.id ||= Lute.NewNodeID();
+                    edge.label = label.value;
+                    edge.fromEnd = start.value;
+                    edge.toEnd = end.value;
+                    edge.scribli = {...edge.scribli, stroke: stroke.value, width: Number(width.value)};
+                } else node.scribli = {...node.scribli, shape: shape.value};
+                if (!await persistCanvas(surface, next, id, block, canvas)) throw new Error(l.canvasConflict);
+            } else {
+                const response = await canvasCall(block, {action: "style", id, revision: canvasRevisions.get(canvas), style});
+                if (response.code || response.data?.isError) throw new Error(response.msg || l.canvasConflict);
+                pushCanvasHistory(surface, canvas);
+                renderCanvasSurface(surface, response.data.structuredContent.canvas, id, block);
+            }
+            dialog.destroy();
+        } catch (error) {
+            root.querySelector("[role=alert]").textContent = error.message;
+            apply.disabled = false;
+        }
+    };
+    items.focus();
+};
+
 const undoCanvas = async (surfaceElement: HTMLElement, id: string, blockElement?: HTMLElement) => {
     const state = canvasState(surfaceElement);
-    const previous = state.history.pop();
+    const previous = state.history.at(-1);
     if (!previous) {
         return;
     }
     state.selectedNodeID = undefined;
     state.connectFromID = undefined;
-    await persistCanvas(surfaceElement, previous, id, blockElement, undefined, false);
+    if (await persistCanvas(surfaceElement, previous, id, blockElement, undefined, false)) state.history.pop();
 };
 
 const persistCanvas = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, id: string, blockElement: HTMLElement | undefined, previous?: ICanvasPayload, pushHistory = true) => {
     canvas = normalizeCanvasPayload(canvas);
-    const response = await fetchSyncPost("/api/canvas/call", {action: "update", id, canvas});
+    const revision = canvasRevisions.get(previous || canvasRuntime.get(surfaceElement)?.canvas);
+    const response = await canvasCall(blockElement, {action: "update", id, canvas, revision});
     if (response.code === 0 && !response.data?.isError) {
         if (pushHistory && previous) {
             pushCanvasHistory(surfaceElement, previous);
@@ -965,11 +1132,17 @@ const persistCanvas = async (surfaceElement: HTMLElement, canvas: ICanvasPayload
         renderCanvasSurface(surfaceElement, response.data?.structuredContent?.canvas || canvas, id, blockElement);
         return true;
     }
+    const error = document.createElement("div");
+    error.setAttribute("role", "alert");
+    error.textContent = response.msg || lang("canvasConflict", "Canvas changed; reload before saving");
+    surfaceElement.querySelector("[role=alert]")?.remove();
+    surfaceElement.prepend(error);
     return false;
 };
 
 const pushCanvasHistory = (surfaceElement: HTMLElement, canvas: ICanvasPayload) => {
     const state = canvasState(surfaceElement);
+    if (canvasRevisions.get(canvas) !== canvasRevisions.get(canvasRuntime.get(surfaceElement)?.canvas)) state.history = [];
     state.history.push(cloneCanvas(canvas));
     if (state.history.length > 30) {
         state.history.shift();
@@ -1002,7 +1175,7 @@ const connectNode = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, 
         renderCanvasSurface(surfaceElement, canvas, id, blockElement);
         return;
     }
-    const latestCanvas = await loadStoredCanvas(id, canvas);
+    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
     const previous = cloneCanvas(latestCanvas);
     latestCanvas.edges = (latestCanvas.edges || []).concat({
         id: Lute.NewNodeID(),
@@ -1020,6 +1193,13 @@ const openCanvasNode = async (buttonElement: HTMLElement) => {
     }
     const kind = nodeElement.dataset.kind || "";
     const refID = nodeElement.dataset.refId || "";
+    if (kind === "record") {
+        const box = nodeElement.querySelector<HTMLElement>("[data-record-box]")?.dataset.recordBox;
+        if (/^\d{14}-[a-z0-9]{7}$/.test(box || "") && /^record:\d{14}-[a-z0-9]{7}:\d{14}-[a-z0-9]{7}$/.test(refID)) {
+            await openRecordPage(box, refID);
+        }
+        return;
+    }
     if (["document", "block", "executable_output"].includes(kind) && refID) {
         window.openFileByURL(`scribli://blocks/${refID}?focus=1`);
         return;
@@ -1075,7 +1255,7 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
         document.removeEventListener("mousemove", handleDragMove, true);
         document.removeEventListener("mouseup", handleDragUp, true);
         if (id) {
-            const latestCanvas = await loadStoredCanvas(id, canvas);
+            const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
             const latestNode = (latestCanvas.nodes || []).find((node) => node.id === movedNodeID);
             if (latestNode) {
                 latestNode.x = nextX;
@@ -1149,7 +1329,7 @@ const wireCanvasResizing = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
         document.removeEventListener("pointermove", handleResizeMove, true);
         document.removeEventListener("pointerup", handleResizeUp, true);
         if (id) {
-            const latestCanvas = await loadStoredCanvas(id, canvas);
+            const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
             const latestNode = (latestCanvas.nodes || []).find((node) => node.id === resizedNodeID);
             if (latestNode) {
                 latestNode.width = nextWidth;
@@ -1239,7 +1419,7 @@ const renderCanvasLibrary = async (surfaceElement: HTMLElement, blockElement?: H
     if (!bodyElement) {
         return;
     }
-    const response = await fetchSyncPost("/api/canvas/call", {action: "list"});
+    const response = await canvasCall(blockElement, {action: "list"});
     if (response.code !== 0 || response.data?.isError) {
         bodyElement.innerHTML = `<div class="scribli-canvas__status ft__error">${escapeHtml(response.msg || lang("canvasLoadFailed", "Canvas load failed"))}</div>`;
         return;
@@ -1264,7 +1444,7 @@ const openCanvasFromLibrary = async (surfaceElement: HTMLElement, id: string) =>
     if (!id || !currentBlock) {
         return;
     }
-    const getResponse = await fetchSyncPost("/api/canvas/call", {action: "get", id});
+    const getResponse = await canvasCall(currentBlock, {action: "get", id});
     if (getResponse.code !== 0 || getResponse.data?.isError) {
         const bodyElement = surfaceElement.querySelector('.scribli-canvas__panel[data-panel="library"] .scribli-canvas__panel-body');
         if (bodyElement) {
@@ -1312,7 +1492,9 @@ const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean)
     const kind = node.scribli?.kind || node.type || "text";
     const title = node.scribli?.label || firstLine(node.text) || node.file || node.id;
     const body = nodeBody(node);
-    const selectedClass = state.selectedNodeID === node.id ? " scribli-canvas__node--selected" : "";
+    const shape = node.scribli?.shape;
+    const selectedClass = (state.selectedNodeID === node.id ? " scribli-canvas__node--selected" : "") +
+        (["round", "ellipse", "diamond"].includes(shape) ? ` scribli-canvas__node--${shape}` : "");
     const connectClass = state.connectFromID === node.id ? " scribli-canvas__node--connecting" : "";
     const color = canvasColor(node.color);
     return `<div class="scribli-canvas__node${selectedClass}${connectClass}${color ? " scribli-canvas__node--colored" : ""}" data-node-id="${escapeAttr(node.id)}" data-kind="${escapeAttr(kind)}" data-ref-id="${escapeAttr(node.scribli?.refID || "")}" data-query="${escapeAttr(node.scribli?.query || "")}" data-asset-path="${escapeAttr(node.file || node.scribli?.assetPath || "")}" data-database-id="${escapeAttr(node.scribli?.databaseID || "")}" style="left:${numberValue(node.x, 0)}px;top:${numberValue(node.y, 0)}px;width:${numberValue(node.width, DEFAULT_NODE_WIDTH)}px;height:${numberValue(node.height, DEFAULT_NODE_HEIGHT)}px;${color ? `--scribli-canvas-color:${color}` : ""}">
@@ -1324,6 +1506,9 @@ const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean)
 
 const nodeBody = (node: ICanvasNode) => {
     const kind = node.scribli?.kind || node.type || "text";
+    if (kind === "record") {
+        return `<div class="scribli-canvas__node-kicker" data-record-box="${escapeAttr(node.scribli?.notebook || "")}">${escapeHtml(window.scribli.languages.recordPage)}</div><code>${escapeHtml(node.scribli?.refID || "")}</code>`;
+    }
     const assetPath = node.file || node.scribli?.assetPath || "";
     if (kind === "asset" && assetPath) {
         const ext = pathPosix().extname(assetPath).toLowerCase();
@@ -1353,6 +1538,7 @@ const nodeActionHTML = (node: ICanvasNode, kind: string) => {
 };
 
 const nodeActionLabel = (kind: string) => {
+    if (kind === "record") return window.scribli.languages.recordPage;
     if (kind === "asset") {
         return lang("assets", "Assets");
     }
@@ -1366,6 +1552,7 @@ const nodeActionLabel = (kind: string) => {
 };
 
 const isActionableNode = (node: ICanvasNode, kind: string) => {
+    if (kind === "record") return Boolean(node.scribli?.notebook && node.scribli.refID);
     if (["document", "block", "executable_output"].includes(kind)) {
         return Boolean(node.scribli?.refID);
     }
@@ -1389,13 +1576,39 @@ const edgeHTML = (edges: ICanvasEdge[], nodes: ICanvasNode[], editable: boolean)
         if (!fromNode || !toNode) {
             return "";
         }
-        const x1 = numberValue(fromNode.x, 0) + numberValue(fromNode.width, DEFAULT_NODE_WIDTH) / 2;
-        const y1 = numberValue(fromNode.y, 0) + numberValue(fromNode.height, DEFAULT_NODE_HEIGHT) / 2;
-        const x2 = numberValue(toNode.x, 0) + numberValue(toNode.width, DEFAULT_NODE_WIDTH) / 2;
-        const y2 = numberValue(toNode.y, 0) + numberValue(toNode.height, DEFAULT_NODE_HEIGHT) / 2;
+        const center = (n: ICanvasNode) => {
+            const w = Math.max(1, numberValue(n.width, DEFAULT_NODE_WIDTH) / 2);
+            const h = Math.max(1, numberValue(n.height, DEFAULT_NODE_HEIGHT) / 2);
+            return {x: numberValue(n.x, 0) + w, y: numberValue(n.y, 0) + h, w, h, shape: n.scribli?.shape};
+        };
+        const a = center(fromNode);
+        const b = center(toNode);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        // Intersect the center ray with the visible outline rather than hiding the arrow inside a card.
+        const distance = (n: typeof a) => {
+            const x = Math.abs(dx / n.w);
+            const y = Math.abs(dy / n.h);
+            return Math.min(.5, 1 / (n.shape === "ellipse" ? Math.hypot(x, y) : n.shape === "diamond" ? x + y : Math.max(x, y)));
+        };
+        const x1 = a.x + dx * distance(a);
+        const y1 = a.y + dy * distance(a);
+        const x2 = b.x - dx * distance(b);
+        const y2 = b.y - dy * distance(b);
         const color = canvasColor(edge.color);
         const coordinates = `x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"`;
-        return `<line ${coordinates}${color ? ` style="stroke:${color};stroke-opacity:1"` : ""}></line>${editable ? `<line ${coordinates} class="scribli-canvas__edge-hit" data-canvas-edge="${index}" tabindex="0" role="button" aria-label="${escapeAttr(lang("canvasEdgeColor", "Connector color"))}"></line>` : ""}`;
+        const ink = color || "var(--b3-theme-on-surface-light)";
+        const width = Math.min(8, Math.max(1, numberValue(edge.scribli?.width, 2)));
+        const dash = edge.scribli?.stroke === "dashed" ? "10 6" : edge.scribli?.stroke === "dotted" ? "1 6" : "none";
+        const arrow = (x: number, y: number, sign: number) => {
+            const angle = Math.atan2(dy * sign, dx * sign) * 180 / Math.PI;
+            return `<polygon points="0,0 -12,-6 -12,6" transform="translate(${x} ${y}) rotate(${angle})" fill="${ink}"/>`;
+        };
+        const text = typeof edge.label === "string" ? edge.label : "";
+        const label = text ? `<text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 7}" text-anchor="middle">${escapeHtml(text)}</text>` : "";
+        return `<line ${coordinates} style="stroke:${ink};stroke-opacity:${color ? 1 : .75};stroke-width:${width};stroke-dasharray:${dash};stroke-linecap:round"></line>` +
+            (edge.fromEnd === "arrow" ? arrow(x1, y1, -1) : "") + (edge.toEnd === "arrow" ? arrow(x2, y2, 1) : "") + label +
+            (editable ? `<line ${coordinates} class="scribli-canvas__edge-hit" data-canvas-edge="${index}" tabindex="0" role="button" aria-label="${escapeAttr(lang("canvasEdgeColor", "Connector color") + (text ? `: ${text}` : ""))}"></line>` : "");
     }).join("");
 };
 
@@ -1420,9 +1633,14 @@ const canvasBounds = (nodes: ICanvasNode[]) => {
     return {minX, minY, width: Math.max(1100, maxX - minX), height: Math.max(560, maxY - minY)};
 };
 
-const nextNodePosition = (nodes: ICanvasNode[]) => {
-    const offset = nodes.length * 36;
-    return {x: offset, y: offset};
+const nextNodePosition = (nodes: ICanvasNode[], x = nodes.length * 36, y = nodes.length * 36) => {
+    // Removing a card leaves gaps; never cover an existing card's drag handle.
+    const occupied = new Set(nodes.map(node => `${Math.round(node.x)},${Math.round(node.y)}`));
+    for (let i = 0; i < nodes.length && occupied.has(`${Math.round(x)},${Math.round(y)}`); i++) {
+        x += 36;
+        y += 36;
+    }
+    return {x, y};
 };
 
 const canvasState = (surfaceElement: HTMLElement) => {
@@ -1439,7 +1657,12 @@ const templateCanvas = (id: string): ICanvasPayload | undefined => {
     return template ? cloneCanvas(template.canvas) : undefined;
 };
 
-const cloneCanvas = (canvas: ICanvasPayload): ICanvasPayload => JSON.parse(JSON.stringify(normalizeCanvasPayload(canvas)));
+const cloneCanvas = (canvas: ICanvasPayload): ICanvasPayload => {
+    const copy = JSON.parse(JSON.stringify(normalizeCanvasPayload(canvas)));
+    const revision = canvasRevisions.get(canvas);
+    if (revision) canvasRevisions.set(copy, revision);
+    return copy;
+};
 
 const cloneNode = (node: ICanvasNode): ICanvasNode => JSON.parse(JSON.stringify(node));
 

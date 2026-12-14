@@ -122,6 +122,7 @@ class App {
                                 break;
                             case "closeBox":
                             case "removeBox":
+                                window.dispatchEvent(new CustomEvent("scribli:closeNotebook", {detail: data.data.box}));
                                 getAllTabs().forEach((tab) => {
                                     if (tab.headElement) {
                                         const initTab = tab.headElement.getAttribute("data-initdata");

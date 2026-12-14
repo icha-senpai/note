@@ -17,6 +17,7 @@ var sensitiveTextRedactors = []*regexp.Regexp{
 	regexp.MustCompile(`(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
 	regexp.MustCompile(`(?i)\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}`),
 	regexp.MustCompile(`(?i)\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}`),
+	regexp.MustCompile(`\bscribli_local_[A-Za-z0-9_-]{20,}\b`),
 	regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`),
 	regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{20,}\b`),
 	regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`),
@@ -26,6 +27,10 @@ var sensitiveTextRedactors = []*regexp.Regexp{
 	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b`),
 	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}`),
 	regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|token|secret|password|passwd|authorization)\b\s*[:=]\s*["']?[^"',;\s]+`),
+}
+
+func RedactConnectorText(text string) string {
+	return redactSensitiveText(text)
 }
 
 func redactSensitiveText(text string) string {

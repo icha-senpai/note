@@ -227,6 +227,10 @@ export const getViewHTML = (data: IAV) => {
     <svg class="b3-menu__icon b3-menu__icon--small"><use xlink:href="#iconRight"></use></svg>
 </button>
 <button class="b3-menu__separator"></button>
+<button class="b3-menu__item" data-type="database-catalog">
+    <svg class="b3-menu__icon"><use xlink:href="#iconDatabase"></use></svg>
+    <span class="b3-menu__label">${window.scribli.languages.databaseCatalog}</span>
+</button>
 <button class="b3-menu__item" data-type="go-properties">
     <svg class="b3-menu__icon"><use xlink:href="#iconList"></use></svg>
     <span class="b3-menu__label">${window.scribli.languages.fields}</span>

@@ -39,6 +39,7 @@ The main README is now the public Scribli surface. Keep it focused on Scribli's 
 9. Do not claim Scribli LLC unless that legal entity exists. Use `Scribli contributors` or another accurate author value.
 10. Phase out inherited upstream identifiers in favor of Scribli. Do not use blind global replacement; follow `docs/INTERNAL-NAMING.md`, classify each name, and migrate risky compatibility or stored-data surfaces with tests.
 11. Do not reintroduce native mobile, macOS, or Linux build/package targets unless Boss explicitly restarts those platforms as a separate project.
+12. Provide functional parity for meaningful new workflows through the UI, HTTP API and MCP. Share kernel behavior and permission checks, document contracts and gaps, and verify cross-client behavior. See `docs/KNOWLEDGE-ROADMAP.md`.
 
 ---
 

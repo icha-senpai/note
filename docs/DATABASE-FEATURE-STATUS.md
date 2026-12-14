@@ -1,5 +1,7 @@
 # Scribli Database Feature Status
 
+Historical assessment of one test session. See the [Phase D roadmap](DATABASE-ROADMAP.md) for approved product decisions and the planned capability audit.
+
 This document captures the current state of Scribli database blocks after the mixed document workflow testing that placed databases above and below a live Canvas block.
 
 ## Short Version
@@ -27,6 +29,22 @@ Each tested database block was created as a distinct database block with its own
 The editor recognized the database blocks as real `NodeAttributeView` blocks rather than plain text placeholders.
 
 The current behavior is good enough to use databases as structured document content in mixed pages.
+
+## Native storage baseline
+
+The notebook explorer resolves embedded native database IDs, not copies. Each database owns its schema, views and item IDs. A bound row references a separate document or block ID. Native binding updates membership attributes on that source; removing one membership must preserve other memberships, prose and block references. Discovery does not include orphan files.
+
+| Workflow | Desktop | HTTP | MCP |
+| --- | --- | --- | --- |
+| Inventory and source memberships | Database explorer | Knowledge `describe_database`, `memberships` | Database `describe`, `memberships` |
+| Current records | Embedded views | AV `renderAttributeView` | Database `render` across four native layouts |
+| Stored history | History and snapshot views | AV history and snapshot renderers | Database `history`, `snapshot` |
+| Schema and cells | Editor transactions | AV key, cell and batch routes | Database key and item actions; no general bulk preview contract yet |
+| Filters, ordering and templates | Native view editor | AV filter/sort and create-item routes, transactions | Partial; not all editor operations have dedicated actions |
+
+`BenchmarkDatabaseRoundTrip` exercises native parse, one text-cell edit and save with two columns at 100, 1,000 and 10,000 rows. A five-iteration Windows run measured approximately 7.1, 10.6 and 40.8 ms per operation respectively. This excludes rendering, relationships, sync and encryption. It is not an interactive latency target.
+
+The native save path checks the loaded file digest under an in-process write lock. It rejects stale copies and newer unsupported specs, and preserves unfamiliar JSON on matching database, field, row and view identities. This is not a transaction spanning documents, related databases or external processes. An ordinary save is not a historical capture. Current history sources are retained files and repository snapshots; missing intervals are unknown. No new durable event stream, retention policy or migration is enabled here.
 
 ## Verified Workflows
 

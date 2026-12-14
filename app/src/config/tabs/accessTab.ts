@@ -373,6 +373,11 @@ const registerEncryptedNotebookGroup = (tab: SettingTabBuilder) => {
     <span class="fn__space"></span>
     <input class="b3-switch fn__flex-center" id="encryptedNotebookSwitch" type="checkbox">
 </label>
+<div class="b3-label config-item" id="notebookRecovery">
+    <button type="button" class="b3-button b3-button--outline">${window.scribli.languages.recoveryCheck}</button>
+    <div class="b3-label__text">${window.scribli.languages.recoveryScope}</div>
+    <div role="status" aria-live="polite"></div>
+</div>
 <div class="b3-label config-item fn__none" id="encryptedNotebookMigrationAlert">
     <div class="ft__error">${window.scribli.languages.masterPasswordMigrationPending}</div>
 </div>
@@ -415,8 +420,38 @@ const mountEncryptedNotebook = (root: HTMLElement) => {
     const enabledActionsElement = root.querySelector("#encryptedNotebookEnabledActions");
     const importCryptoBackupBtnElement = root.querySelector("#importCryptoBackupBtn");
     const migrationAlertElement = root.querySelector("#encryptedNotebookMigrationAlert");
+    const lang = window.scribli.languages;
+    const recovery = root.querySelector("#notebookRecovery [role=status]");
+    const states: Record<string, string> = {consistent: lang.recoveryConsistent, different: lang.recoveryDifferent,
+        present: lang.recoveryPresent, available: lang.recoveryAvailable, missing: lang.recoveryMissing,
+        invalid: lang.recoveryInvalid, unreadable: lang.recoveryUnreadable};
+    let sequence = 0;
     const refresh = () => {
+        const request = ++sequence;
+        recovery.textContent = lang.loading;
         fetchPost("/api/notebook/getEncryptedNotebookStatus", {}, (response) => {
+            if (request !== sequence) return;
+            recovery.replaceChildren();
+            const line = (text: string, warn = false) => {
+                const row = document.createElement("div");
+                row.textContent = text;
+                row.className = warn ? "ft__error" : "b3-label__text";
+                recovery.append(row);
+            };
+            const status = response.data;
+            if (!status.scanComplete) line(lang.recoveryIncomplete, true);
+            if (status.enabled || status.backupStatus !== "missing" || status.count) {
+                line(`${lang.recoveryGlobal}: ${states[status.backupStatus]}`, !["available", "consistent"].includes(status.backupStatus));
+            } else if (status.scanComplete) line(lang.encryptedNotebookDisabled);
+            if (status.migrationPending) line(`${lang.recoveryMigration}: ${states[status.migrationStatus]}`, true);
+            if (status.hasHistoryDependency && status.historyChecked) line(lang.recoveryHistory);
+            for (const box of status.boxes) {
+                const detail = box.matched ? lang.recoveryConsistent :
+                    box.primary === "present" && box.backup === "present" ? lang.recoveryDifferent :
+                        `${lang.recoveryPrimary}: ${states[box.primary]} / ${lang.recoveryCopy}: ${states[box.backup]}`;
+                line(`${box.name || box.id} (${box.unlocked ? lang.recoveryUnlocked : lang.recoveryLocked}): ${detail}`, !box.matched);
+            }
+            switchElement.disabled = !status.scanComplete || status.migrationPending;
             const enabled = response.data.enabled;
             switchElement.checked = enabled;
             window.scribli.config.notebookCrypto.enabled = enabled;
@@ -426,6 +461,7 @@ const mountEncryptedNotebook = (root: HTMLElement) => {
             migrationAlertElement.classList.toggle("fn__none", !response.data.migrationPending);
         });
     };
+    root.querySelector<HTMLButtonElement>("#notebookRecovery button").onclick = refresh;
     refresh();
 
     actionsElement.querySelector("#changeMasterPasswordBtn")?.addEventListener("click", () => {
@@ -500,7 +536,10 @@ const mountEncryptedNotebook = (root: HTMLElement) => {
             openEnableEncryptedDialog(refresh, refresh);
         } else {
             fetchPost("/api/notebook/getEncryptedNotebookStatus", {}, (response) => {
-                if (response.data.count > 0) {
+                if (!response.data.scanComplete || response.data.migrationPending) {
+                    switchElement.checked = true;
+                    refresh();
+                } else if (response.data.count > 0) {
                     showMessage(window.scribli.languages.encryptedNotebookDisableTip.replace("${x}", response.data.count), 4000);
                     switchElement.checked = true;
                 } else if (response.data.hasHistoryDependency) {

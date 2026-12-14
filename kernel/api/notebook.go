@@ -711,36 +711,8 @@ func getEncryptedNotebookStatus(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
 
-	model.NotebookCryptoMuLock()
-	boxIDs := model.ListAllEncryptedBoxIDs()
-	enabled := model.NotebookCryptoEnabled()
-	model.NotebookCryptoMuUnlock()
-	pendingMigration, migrationBoxes := model.MasterPasswordMigrationStatus()
-
-	hasHistoryDependency := model.HasEncryptedNotebookHistory()
-
-	boxes := make([]map[string]any, 0, len(boxIDs))
-	for _, id := range boxIDs {
-		box := model.Conf.Box(id)
-		name := ""
-		if box != nil {
-			name = box.Name
-		}
-		boxes = append(boxes, map[string]any{
-			"id":       id,
-			"name":     name,
-			"unlocked": model.IsBoxUnlocked(id),
-		})
-	}
-
-	ret.Data = map[string]any{
-		"enabled":              enabled,
-		"count":                len(boxIDs),
-		"boxes":                boxes,
-		"migrationPending":     pendingMigration,
-		"migrationBoxes":       migrationBoxes,
-		"hasHistoryDependency": hasHistoryDependency,
-	}
+	c.Header("Cache-Control", "no-store")
+	ret.Data = model.EncryptedNotebookStatus()
 }
 
 func exportNotebookCryptoBackup(c *gin.Context) {

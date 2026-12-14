@@ -1628,38 +1628,41 @@ func DuplicateAttributeViewRow(tx *Transaction, avID, previousItemID, srcRowID, 
 		destAvID := p.key.Relation.AvID
 		twoWayByDestAv[destAvID] = append(twoWayByDestAv[destAvID], p)
 	}
+	group := []*av.AttributeView{attrView}
 	for destAvID, items := range twoWayByDestAv {
 		if destAvID == attrView.ID {
 
 			for _, p := range items {
-				updateTwoWayRelationDestAttrView(attrView, p.key, p.val, 1, nil)
+				if err = updateTwoWayRelationDestAttrView(attrView, p.key, p.val, nil); err != nil {
+					return
+				}
 			}
 			continue
 		}
 
 		destAv, parseErr := av.ParseAttributeView(destAvID)
-		if nil != parseErr || nil == destAv {
-			logging.LogWarnf("parse dest attribute view [%s] failed: %s", destAvID, parseErr)
-			continue
+		if parseErr != nil {
+			return parseErr
 		}
 		for _, p := range items {
 
-			updateTwoWayRelationDestAttrView(destAv, p.key, p.val, 1, nil)
+			if err = updateTwoWayRelationDestAttrView(destAv, p.key, p.val, nil); err != nil {
+				return
+			}
 		}
 		regenAttrViewGroups(destAv)
-		if saveErr := av.SaveAttributeView(destAv); nil != saveErr {
-			logging.LogErrorf("save dest attribute view [%s] failed: %s", destAvID, saveErr)
-		}
+		group = append(group, destAv)
+	}
+	regenAttrViewGroups(attrView)
+	if err = av.SaveRelationGroup(group...); err != nil {
+		return
+	}
+	for _, dest := range group[1:] {
+		destAvID := dest.ID
 		if nil != tx {
 			tx.relatedAvIDs = append(tx.relatedAvIDs, destAvID)
 		}
 		ReloadAttrView(destAvID)
-	}
-
-	regenAttrViewGroups(attrView)
-	if err = av.SaveAttributeView(attrView); err != nil {
-		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
-		return
 	}
 	return
 }
@@ -1788,19 +1791,30 @@ func GetAttributeViewKeysByID(avID string, keyIDs ...string) (ret []*av.Key) {
 	return ret
 }
 
-func SetDatabaseBlockView(blockID, avID, viewID string) (err error) {
-	attrView, err := av.ParseAttributeView(avID)
-	if nil != err {
-		logging.LogErrorf("parse attribute view [%s] failed: %s", avID, err)
-		return
+func databasePlacement(blockID, avID string) (*ast.Node, *parse.Tree, *av.AttributeView, error) {
+	if !ast.IsNodeIDPattern(blockID) || !ast.IsNodeIDPattern(avID) {
+		return nil, nil, nil, ErrInvalidID
 	}
-	if attrView.ViewID != viewID {
-		attrView.ViewID = viewID
-		if err = av.SaveAttributeView(attrView); err != nil {
-			return
-		}
+	node, tree, err := getNodeByBlockID(nil, blockID)
+	if err != nil {
+		return nil, nil, nil, err
 	}
+	if node == nil || node.Type != ast.NodeAttributeView || node.AttributeViewID != avID {
+		return nil, nil, nil, errors.New("block does not embed this database")
+	}
+	scope := ""
+	if IsEncryptedBox(tree.Box) {
+		scope = tree.Box
+	}
+	db, err := av.ParseAttributeViewInBox(avID, scope)
+	return node, tree, db, err
+}
 
+func SetDatabaseBlockView(blockID, avID, viewID string) (err error) {
+	node, tree, attrView, err := databasePlacement(blockID, avID)
+	if err != nil {
+		return err
+	}
 	view := attrView.GetView(viewID)
 	if nil == view {
 		err = av.ErrViewNotFound
@@ -1808,9 +1822,8 @@ func SetDatabaseBlockView(blockID, avID, viewID string) (err error) {
 		return
 	}
 
-	node, tree, err := getNodeByBlockID(nil, blockID)
-	if err != nil {
-		return
+	if node.IALAttr(av.NodeAttrView) == viewID && node.AttributeViewType == string(view.LayoutType) {
+		return nil
 	}
 
 	node.AttributeViewType = string(view.LayoutType)
@@ -2393,7 +2406,7 @@ func GetAttributeViewItemKeys(avID, itemID, valueID string) (ret []*BlockAttribu
 		return
 	}
 
-	view, err := getRenderAttributeViewView(attrView, "", "", true)
+	view, err := getRenderAttributeViewView(attrView, "", "")
 	if nil != err {
 		return
 	}
@@ -2471,7 +2484,7 @@ func GetBlockAttributeViewKeys(nodeID string) (ret []*BlockAttributeViewKeys) {
 		}
 
 		itemID := blockVal.BlockID
-		view, err := getRenderAttributeViewView(attrView, "", nodeID, true)
+		view, err := getRenderAttributeViewView(attrView, "", nodeID)
 		if nil != err {
 			continue
 		}
@@ -3129,6 +3142,7 @@ func updateAttributeViewColRelation(operation *Operation) (err error) {
 	}
 
 	oldDestAvID := ""
+	group := []*av.AttributeView{srcAv}
 	for _, keyValues := range srcAv.KeyValues {
 		if keyValues.Key.ID != operation.KeyID {
 			continue
@@ -3139,11 +3153,16 @@ func updateAttributeViewColRelation(operation *Operation) (err error) {
 		if nil != srcRel {
 			oldDestAvID = srcRel.AvID
 			if srcRel.IsTwoWay {
-				oldDestAv, _ := av.ParseAttributeView(srcRel.AvID)
+				oldDestAv, parseErr := av.ParseAttributeView(srcRel.AvID)
+				if parseErr != nil {
+					return parseErr
+				}
 				if nil != oldDestAv {
 					isOldSameAv := oldDestAv.ID == destAv.ID
 					if isOldSameAv {
 						oldDestAv = destAv
+					} else if oldDestAv.ID == srcAv.ID {
+						oldDestAv = srcAv
 					}
 
 					oldDestKey, _ := oldDestAv.GetKey(srcRel.BackKeyID)
@@ -3152,16 +3171,12 @@ func updateAttributeViewColRelation(operation *Operation) (err error) {
 						oldDestKey.Relation.BackKeyID = ""
 					}
 
-					if !isOldSameAv {
-						err = av.SaveAttributeView(oldDestAv)
-						if err != nil {
-							return
-						}
+					if !isOldSameAv && oldDestAv != srcAv {
+						group = append(group, oldDestAv)
 					}
 				}
 			}
 
-			av.RemoveAvRel(srcAv.ID, srcRel.AvID)
 		}
 
 		srcRel = &av.Relation{
@@ -3239,10 +3254,14 @@ func updateAttributeViewColRelation(operation *Operation) (err error) {
 			}
 
 			for _, srcVal := range keyValues.Values {
+				if srcVal.Relation == nil {
+					continue
+				}
 				for _, blockID := range srcVal.Relation.BlockIDs {
 					destVal := destAv.GetValue(destKeyValues.Key.ID, blockID)
 					if nil == destVal {
 						destVal = &av.Value{ID: ast.NewNodeID(), KeyID: destKeyValues.Key.ID, BlockID: blockID, Type: keyValues.Key.Type, Relation: &av.ValueRelation{}, CreatedAt: now, UpdatedAt: now + 1000}
+						destKeyValues.Values = append(destKeyValues.Values, destVal)
 					} else {
 						destVal.Type = keyValues.Key.Type
 						if nil == destVal.Relation {
@@ -3253,23 +3272,25 @@ func updateAttributeViewColRelation(operation *Operation) (err error) {
 					}
 					destVal.Relation.BlockIDs = append(destVal.Relation.BlockIDs, srcVal.BlockID)
 					destVal.Relation.BlockIDs = gulu.Str.RemoveDuplicatedElem(destVal.Relation.BlockIDs)
-					destKeyValues.Values = append(destKeyValues.Values, destVal)
 				}
 			}
 		}
 	}
 
 	regenAttrViewGroups(srcAv)
-	err = av.SaveAttributeView(srcAv)
-	if err != nil {
+	if !isSameAv && (operation.IsTwoWay || destAdded || oldDestAvID == destAv.ID) {
+		regenAttrViewGroups(destAv)
+		group = append(group, destAv)
+	}
+	if err = av.SaveRelationGroup(group...); err != nil {
 		return
 	}
 	if !isSameAv {
-		regenAttrViewGroups(destAv)
-		err = av.SaveAttributeView(destAv)
 		ReloadAttrView(destAv.ID)
 	}
-
+	if oldDestAvID != "" && oldDestAvID != destAv.ID {
+		av.RemoveAvRel(srcAv.ID, oldDestAvID)
+	}
 	av.UpsertAvBackRel(srcAv.ID, destAv.ID)
 	if operation.IsTwoWay && !isSameAv {
 		av.UpsertAvBackRel(destAv.ID, srcAv.ID)
@@ -3361,7 +3382,9 @@ func (tx *Transaction) doRemoveAttrViewView(operation *Operation) (ret *TxErr) {
 	}
 
 	view = attrView.Views[index]
-	attrView.ViewID = view.ID
+	if attrView.ViewID == viewID {
+		attrView.ViewID = view.ID
+	}
 	if err = av.SaveAttributeView(attrView); err != nil {
 		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
 		return &TxErr{code: TxErrCodeWriteTree, msg: err.Error(), id: avID}
@@ -3372,7 +3395,7 @@ func (tx *Transaction) doRemoveAttrViewView(operation *Operation) (ret *TxErr) {
 		attrs := parse.IAL2Map(node.KramdownIAL)
 		blockViewID := attrs[av.NodeAttrView]
 		if blockViewID == viewID {
-			attrs[av.NodeAttrView] = attrView.ViewID
+			attrs[av.NodeAttrView] = view.ID
 			node.AttributeViewType = string(view.LayoutType)
 
 			boxID := ""
@@ -3435,7 +3458,7 @@ func (tx *Transaction) doDuplicateAttrViewRow(operation *Operation) (ret *TxErr)
 func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr) {
 	var err error
 	avID := operation.AvID
-	attrView, err := av.ParseAttributeView(avID)
+	_, _, attrView, err := databasePlacement(operation.BlockID, avID)
 	if err != nil {
 		logging.LogErrorf("parse attribute view [%s] failed: %s", avID, err)
 		return &TxErr{code: TxErrHandleAttributeView, id: avID}
@@ -3445,21 +3468,6 @@ func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr
 	if nil == masterView {
 		logging.LogErrorf("get master view failed: %s", avID)
 		return &TxErr{code: TxErrHandleAttributeView, id: avID}
-	}
-
-	node, tree, _ := getNodeByBlockID(nil, operation.BlockID)
-	if nil == node {
-		logging.LogErrorf("get node by block ID [%s] failed", operation.BlockID)
-		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID}
-	}
-
-	attrs := parse.IAL2Map(node.KramdownIAL)
-	attrs[av.NodeAttrView] = operation.ID
-	node.AttributeViewType = string(masterView.LayoutType)
-	err = setNodeAttrs(node, tree, attrs)
-	if err != nil {
-		logging.LogWarnf("set node [%s] attrs failed: %s", operation.BlockID, err)
-		return
 	}
 
 	var view *av.View
@@ -3474,7 +3482,6 @@ func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr
 
 	view.ID = operation.ID
 	attrView.Views = append(attrView.Views, view)
-	attrView.ViewID = view.ID
 
 	view.Icon = masterView.Icon
 	view.Name = util.GetDuplicateName(masterView.Name)
@@ -3571,6 +3578,11 @@ func (tx *Transaction) doDuplicateAttrViewView(operation *Operation) (ret *TxErr
 		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
 		return &TxErr{code: TxErrHandleAttributeView, msg: err.Error(), id: avID}
 	}
+	if operation.BlockID != "" {
+		if err = SetDatabaseBlockView(operation.BlockID, avID, view.ID); err != nil {
+			return &TxErr{code: TxErrHandleAttributeView, msg: err.Error(), id: avID}
+		}
+	}
 	return
 }
 
@@ -3583,21 +3595,32 @@ func (tx *Transaction) doAddAttrViewView(operation *Operation) (ret *TxErr) {
 }
 
 func addAttrViewView(avID, viewID, blockID string, layout av.LayoutType) (err error) {
-	attrView, err := av.ParseAttributeView(avID)
+	_, _, attrView, err := databasePlacement(blockID, avID)
 	if err != nil {
 		logging.LogErrorf("parse attribute view [%s] failed: %s", avID, err)
 		return
 	}
 
-	if 1 > len(attrView.Views) {
-		logging.LogErrorf("no view in attribute view [%s]", avID)
-		return
+	view, err := AppendDatabaseView(attrView, viewID, layout)
+	if err != nil {
+		return err
 	}
+	if err = av.SaveAttributeView(attrView); err != nil {
+		return err
+	}
+	return SetDatabaseBlockView(blockID, avID, view.ID)
+}
 
+// Initialize the same fields, item order and grouping for embedded and
+// standalone views. Only the embedded caller changes the active block.
+func AppendDatabaseView(attrView *av.AttributeView, viewID string, layout av.LayoutType) (*av.View, error) {
+	if len(attrView.Views) == 0 || attrView.Views[0] == nil {
+		return nil, av.ErrViewNotFound
+	}
 	firstView := attrView.Views[0]
-	if nil == firstView {
-		logging.LogErrorf("get first view failed: %s", avID)
-		return
+	if (firstView.LayoutType == av.LayoutTypeTable || firstView.LayoutType == av.LayoutTypeCalendar) && firstView.Table == nil ||
+		firstView.LayoutType == av.LayoutTypeGallery && firstView.Gallery == nil || firstView.LayoutType == av.LayoutTypeKanban && firstView.Kanban == nil {
+		return nil, av.ErrWrongLayoutType
 	}
 
 	if "" == layout {
@@ -3657,9 +3680,7 @@ func addAttrViewView(avID, viewID, blockID string, layout av.LayoutType) (err er
 			}
 		}
 	default:
-		err = av.ErrWrongLayoutType
-		logging.LogErrorf("wrong layout type [%s] for attribute view [%s]", layout, avID)
-		return
+		return nil, av.ErrWrongLayoutType
 	}
 
 	if layout == av.LayoutTypeCalendar {
@@ -3667,8 +3688,7 @@ func addAttrViewView(avID, viewID, blockID string, layout av.LayoutType) (err er
 		view.Calendar = &av.CalendarConfig{}
 		view.Name = av.GetAttributeViewI18n("calendar")
 	}
-	view.ItemIDs = firstView.ItemIDs
-	attrView.ViewID = viewID
+	view.ItemIDs = slices.Clone(firstView.ItemIDs)
 	view.ID = viewID
 	attrView.Views = append(attrView.Views, view)
 
@@ -3678,26 +3698,7 @@ func addAttrViewView(avID, viewID, blockID string, layout av.LayoutType) (err er
 		setAttributeViewGroup(attrView, view, group)
 	}
 
-	node, tree, _ := getNodeByBlockID(nil, blockID)
-	if nil == node {
-		logging.LogErrorf("get node by block ID [%s] failed", blockID)
-		return
-	}
-
-	node.AttributeViewType = string(view.LayoutType)
-	attrs := parse.IAL2Map(node.KramdownIAL)
-	attrs[av.NodeAttrView] = viewID
-	err = setNodeAttrs(node, tree, attrs)
-	if err != nil {
-		logging.LogWarnf("set node [%s] attrs failed: %s", blockID, err)
-		return
-	}
-
-	if err = av.SaveAttributeView(attrView); err != nil {
-		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
-		return
-	}
-	return
+	return view, nil
 }
 
 func getKanbanPreferredGroupKey(attrView *av.AttributeView) (ret *av.Key) {
@@ -4336,12 +4337,17 @@ func fillDefaultValue(attrView *av.AttributeView, view, groupView *av.View, prev
 			}
 		}
 
-		if av.KeyTypeRelation == newValue.Type && nil != keyValues.Key.Relation && keyValues.Key.Relation.IsTwoWay {
-
-			updateTwoWayRelationDestAttrView(attrView, keyValues.Key, newValue, 1, []string{})
-		}
-
 		existingVal := keyValues.GetValue(addingItemID)
+		if av.KeyTypeRelation == newValue.Type && nil != keyValues.Key.Relation && keyValues.Key.Relation.IsTwoWay {
+			var old []string
+			if existingVal != nil && existingVal.Relation != nil {
+				old = existingVal.Relation.BlockIDs
+			}
+			if err := updateTwoWayRelationDestAttrView(attrView, keyValues.Key, newValue, old); err != nil {
+				logging.LogWarnf("skip unavailable relation default [%s]: %s", keyID, err)
+				continue
+			}
+		}
 		if nil == existingVal {
 			newValue.IsRenderAutoFill = false
 			keyValues.Values = append(keyValues.Values, newValue)
@@ -5412,6 +5418,9 @@ func updateAttributeViewColumn(operation *Operation) (err error) {
 		for _, keyValues := range attrView.KeyValues {
 			if keyValues.Key.ID == operation.ID {
 				isPrimaryKey := av.KeyTypeBlock == keyValues.Key.Type
+				if keyValues.Key.Formula != "" && colType != keyValues.Key.Type {
+					return errors.New("formula result type cannot change")
+				}
 				if isPrimaryKey != (av.KeyTypeBlock == colType) {
 					if isPrimaryKey {
 						err = errors.New("cannot change type of primary key field")
@@ -5498,6 +5507,15 @@ func RemoveAttributeViewKey(avID, keyID string, removeRelationDest bool) (err er
 	if av.KeyTypeBlock == key.Type {
 		err = errors.New("cannot remove primary key field")
 		return
+	}
+	formulas, compileErr := compileDatabaseFormulas(attrView)
+	if compileErr != nil {
+		return compileErr
+	}
+	for _, formula := range formulas {
+		if slices.Contains(formula.refs, keyID) {
+			return fmt.Errorf("field is referenced by formula %s", formula.column.Key.ID)
+		}
 	}
 
 	var removedKey *av.Key
@@ -5772,26 +5790,52 @@ func BatchUpdateAttributeViewCells(tx *Transaction, avID string, values []any) (
 		return
 	}
 
+	// Scalar edits have no cross-file side effects. Stage them together so
+	// uniqueness is evaluated on the final rows (including value swaps).
+	scalarBatch := len(values) > 0
+	for _, value := range values {
+		v, ok := value.(map[string]any)
+		if !ok {
+			return errors.New("invalid cell edit")
+		}
+		keyID, _ := v["keyID"].(string)
+		key, keyErr := attrView.GetKey(keyID)
+		if keyErr != nil || key == nil {
+			return av.ErrKeyNotFound
+		}
+		if !databaseScalar(key.Type) {
+			scalarBatch = false
+		}
+		if _, ok = v["itemID"].(string); !ok || v["value"] == nil {
+			return errors.New("cell edit requires itemID and value")
+		}
+	}
 	for _, value := range values {
 		v := value.(map[string]any)
 		keyID := v["keyID"].(string)
-		var itemID string
-		if _, ok := v["itemID"]; ok {
-			itemID = v["itemID"].(string)
-		} else if _, ok := v["rowID"]; ok {
-
-			itemID = v["rowID"].(string)
-			msg := fmt.Sprintf("[%s] parameter [%s] is deprecated, check Scribli documentation for details",
-				"/api/av/batchSetAttributeViewBlockAttrs", "rowID")
-			logging.LogWarn(msg)
-			err = errors.New(msg)
-			return
-		}
+		itemID := v["itemID"].(string)
 		valueData := v["value"]
-		_, err = updateAttributeViewValue(tx, attrView, keyID, itemID, valueData)
+		_, err = updateAttributeViewValue(tx, attrView, keyID, itemID, valueData, scalarBatch)
 		if err != nil {
 			return
 		}
+	}
+	if scalarBatch {
+		before := attrView.FormulaRevision()
+		if err = attrView.ValidateFields(); err != nil {
+			return err
+		}
+		regenAttrViewGroups(attrView)
+		if err = av.SaveAttributeView(attrView); err != nil {
+			return err
+		}
+		var changes []DatabaseDelta
+		for _, value := range values {
+			v := value.(map[string]any)
+			changes = append(changes, DatabaseDelta{ItemID: v["itemID"].(string), KeyID: v["keyID"].(string)})
+		}
+		advanceFormulaRevision(before, attrView.FormulaRevision(), changes)
+		refreshRelatedSrcAvs(avID, tx)
 	}
 	return
 }
@@ -5802,14 +5846,14 @@ func UpdateAttributeViewCell(tx *Transaction, avID, keyID, itemID string, valueD
 		return
 	}
 
-	val, err = updateAttributeViewValue(tx, attrView, keyID, itemID, valueData)
+	val, err = updateAttributeViewValue(tx, attrView, keyID, itemID, valueData, false)
 	if nil != err {
 		return
 	}
 	return
 }
 
-func updateAttributeViewValue(tx *Transaction, attrView *av.AttributeView, keyID, itemID string, valueData any) (val *av.Value, err error) {
+func updateAttributeViewValue(tx *Transaction, attrView *av.AttributeView, keyID, itemID string, valueData any, stageOnly bool) (val *av.Value, err error) {
 	avID := attrView.ID
 	var blockVal *av.Value
 	for _, kv := range attrView.KeyValues {
@@ -5851,10 +5895,19 @@ func updateAttributeViewValue(tx *Transaction, attrView *av.AttributeView, keyID
 		break
 	}
 
+	if val == nil {
+		return nil, av.ErrKeyNotFound
+	}
+	if field, _ := attrView.GetKey(keyID); field.Formula != "" {
+		return nil, errors.New("computed fields are read-only")
+	}
 	isUpdatingBlockKey := av.KeyTypeBlock == val.Type
 	var oldRelationBlockIDs []string
+	var previousEdges map[string]string
 	if av.KeyTypeRelation == val.Type {
 		if nil != val.Relation {
+			previousEdges = val.Relation.EdgeIDs
+			val.Relation.EdgeIDs = nil
 			for _, bID := range val.Relation.BlockIDs {
 				oldRelationBlockIDs = append(oldRelationBlockIDs, bID)
 			}
@@ -5871,6 +5924,9 @@ func updateAttributeViewValue(tx *Transaction, attrView *av.AttributeView, keyID
 	}
 
 	key, _ := attrView.GetKey(keyID)
+	if val == nil || (stageOnly || key.Validation != nil) && (val.Type != key.Type || val.BlockID != itemID || val.KeyID != keyID || blockVal == nil) {
+		return nil, errors.New("invalid validated cell identity")
+	}
 
 	if av.KeyTypeNumber == val.Type {
 		if nil != val.Number {
@@ -5919,19 +5975,28 @@ func updateAttributeViewValue(tx *Transaction, attrView *av.AttributeView, keyID
 		}
 	}
 
-	relationChangeMode := 0
+	relationChanged := false
 	if av.KeyTypeRelation == val.Type {
-
+		if val.Relation == nil || key.Type != av.KeyTypeRelation || val.BlockID != itemID || val.KeyID != keyID || blockVal == nil {
+			return nil, errors.New("invalid relation cell")
+		}
 		val.Relation.Contents = nil
 		val.Relation.BlockIDs = gulu.Str.RemoveDuplicatedElem(val.Relation.BlockIDs)
-
-		if !slices.Equal(oldRelationBlockIDs, val.Relation.BlockIDs) {
-			if len(oldRelationBlockIDs) > len(val.Relation.BlockIDs) {
-				relationChangeMode = 2
-			} else {
-				relationChangeMode = 1
+		// A new link must not inherit annotations from a previous link to
+		// the same record. Never accept an edge identity from the editor.
+		val.Relation.EdgeIDs = map[string]string{}
+		retained := map[string]bool{}
+		for _, id := range oldRelationBlockIDs {
+			retained[id] = true
+		}
+		for _, id := range val.Relation.BlockIDs {
+			if !retained[id] {
+				val.Relation.EdgeIDs[id] = ast.NewNodeID()
+			} else if previousEdges[id] != "" {
+				val.Relation.EdgeIDs[id] = previousEdges[id]
 			}
 		}
+		relationChanged = !slices.Equal(oldRelationBlockIDs, val.Relation.BlockIDs)
 	}
 
 	if isUpdatingBlockKey {
@@ -5978,17 +6043,40 @@ func updateAttributeViewValue(tx *Transaction, attrView *av.AttributeView, keyID
 	}
 	val.SetUpdatedAt(now)
 
-	if nil != key && av.KeyTypeRelation == key.Type && nil != key.Relation && key.Relation.IsTwoWay {
-
-		updateTwoWayRelationDestAttrView(attrView, key, val, relationChangeMode, oldRelationBlockIDs)
+	if stageOnly {
+		return val, nil
+	}
+	var reciprocal *av.AttributeView
+	beforeRevision := attrView.FormulaRevision()
+	if relationChanged && key.Relation != nil && key.Relation.IsTwoWay {
+		if key.Relation.AvID != attrView.ID {
+			reciprocal, err = av.ParseAttributeView(key.Relation.AvID)
+			if err != nil {
+				return
+			}
+			if err = updateTwoWayRelationDestAttrView(reciprocal, key, val, oldRelationBlockIDs); err != nil {
+				return
+			}
+			regenAttrViewGroups(reciprocal)
+		} else if err = updateTwoWayRelationDestAttrView(attrView, key, val, oldRelationBlockIDs); err != nil {
+			return
+		}
 	}
 
 	regenAttrViewGroups(attrView)
-	if err = av.SaveAttributeView(attrView); nil != err {
+	if reciprocal != nil {
+		err = av.SaveRelationGroup(attrView, reciprocal)
+	} else {
+		err = av.SaveAttributeView(attrView)
+	}
+	if err != nil {
 		return
 	}
-	if 0 != relationChangeMode && nil != key && nil != key.Relation && "" != key.Relation.AvID && key.Relation.AvID != avID {
+	if relationChanged && nil != key.Relation && "" != key.Relation.AvID && key.Relation.AvID != avID {
 		ReloadAttrView(key.Relation.AvID)
+	}
+	if databaseScalar(key.Type) && val.Type == key.Type && val.BlockID == itemID && val.KeyID == keyID {
+		advanceFormulaRevision(beforeRevision, attrView.FormulaRevision(), []DatabaseDelta{{ItemID: itemID, KeyID: keyID}})
 	}
 
 	refreshRelatedSrcAvs(avID, tx)
@@ -6025,71 +6113,86 @@ func refreshRelatedSrcAvs(destAvID string, tx *Transaction) {
 	}
 }
 
-// relationChangeMode
-
-func updateTwoWayRelationDestAttrView(attrView *av.AttributeView, relKey *av.Key, val *av.Value, relationChangeMode int, oldRelationBlockIDs []string) {
-	var destAv *av.AttributeView
-	if attrView.ID == relKey.Relation.AvID {
-		destAv = attrView
-	} else {
-		destAv, _ = av.ParseAttributeView(relKey.Relation.AvID)
+// A replacement can both add and remove links, even at identical cardinality.
+func updateTwoWayRelationDestAttrView(attrView *av.AttributeView, key *av.Key, val *av.Value, old []string) error {
+	if val.Relation == nil {
+		return errors.New("missing relation value")
 	}
-
-	if nil == destAv {
-		return
+	dest := attrView
+	if key.Relation.AvID != attrView.ID {
+		var err error
+		dest, err = av.ParseAttributeView(key.Relation.AvID)
+		if err != nil {
+			return err
+		}
 	}
-
+	back, err := dest.GetKeyValues(key.Relation.BackKeyID)
+	if err != nil || back.Key.Type != av.KeyTypeRelation || back.Key.Relation == nil || !back.Key.Relation.IsTwoWay || back.Key.Relation.BackKeyID != key.ID {
+		return errors.New("reciprocal field is unavailable")
+	}
+	previous, current := map[string]bool{}, map[string]bool{}
+	for _, id := range old {
+		previous[id] = true
+	}
+	for _, id := range val.Relation.BlockIDs {
+		current[id] = true
+	}
+	rows := map[string]bool{}
+	if primary := dest.GetBlockKeyValues(); primary != nil {
+		for _, row := range primary.Values {
+			rows[row.BlockID] = true
+		}
+	}
+	for id := range current {
+		if !previous[id] && !rows[id] {
+			return fmt.Errorf("relation target %s not found", id)
+		}
+	}
 	now := util.CurrentTimeMillis()
-	if 1 == relationChangeMode {
-		addBlockIDs := val.Relation.BlockIDs
-		for _, bID := range oldRelationBlockIDs {
-			addBlockIDs = gulu.Str.RemoveElem(addBlockIDs, bID)
+	changed := false
+	for _, cell := range back.Values {
+		if !previous[cell.BlockID] || current[cell.BlockID] || cell.Relation == nil {
+			continue
 		}
-
-		for _, blockID := range addBlockIDs {
-			for _, keyValues := range destAv.KeyValues {
-				if keyValues.Key.ID != relKey.Relation.BackKeyID {
-					continue
-				}
-
-				destVal := keyValues.GetValue(blockID)
-				if nil == destVal {
-					destVal = &av.Value{ID: ast.NewNodeID(), KeyID: keyValues.Key.ID, BlockID: blockID, Type: keyValues.Key.Type, Relation: &av.ValueRelation{}, CreatedAt: now, UpdatedAt: now + 1000}
-					keyValues.Values = append(keyValues.Values, destVal)
-				}
-
-				destVal.Relation.BlockIDs = append(destVal.Relation.BlockIDs, val.BlockID)
-				destVal.Relation.BlockIDs = gulu.Str.RemoveDuplicatedElem(destVal.Relation.BlockIDs)
-				break
-			}
-		}
-	} else if 2 == relationChangeMode {
-		removeBlockIDs := oldRelationBlockIDs
-		for _, bID := range val.Relation.BlockIDs {
-			removeBlockIDs = gulu.Str.RemoveElem(removeBlockIDs, bID)
-		}
-
-		for _, blockID := range removeBlockIDs {
-			for _, keyValues := range destAv.KeyValues {
-				if keyValues.Key.ID != relKey.Relation.BackKeyID {
-					continue
-				}
-
-				for _, value := range keyValues.Values {
-					if value.BlockID == blockID {
-						value.Relation.BlockIDs = gulu.Str.RemoveElem(value.Relation.BlockIDs, val.BlockID)
-						value.SetUpdatedAt(now)
-						break
-					}
-				}
-			}
+		if slices.Contains(cell.Relation.BlockIDs, val.BlockID) {
+			cell.Relation.BlockIDs = slices.DeleteFunc(cell.Relation.BlockIDs, func(id string) bool { return id == val.BlockID })
+			delete(cell.Relation.EdgeIDs, val.BlockID)
+			cell.Relation.Contents = nil
+			cell.SetUpdatedAt(now)
+			changed = true
 		}
 	}
-
-	if destAv != attrView {
-		regenAttrViewGroups(destAv)
-		av.SaveAttributeView(destAv)
+	for _, id := range val.Relation.BlockIDs {
+		if previous[id] {
+			continue
+		}
+		cell := back.GetValue(id)
+		if cell == nil {
+			cell = &av.Value{ID: ast.NewNodeID(), KeyID: back.Key.ID, BlockID: id, Type: av.KeyTypeRelation, CreatedAt: now}
+			back.Values = append(back.Values, cell)
+		}
+		if cell.Relation == nil {
+			cell.Relation = &av.ValueRelation{}
+		}
+		if !slices.Contains(cell.Relation.BlockIDs, val.BlockID) {
+			cell.Relation.BlockIDs = append(cell.Relation.BlockIDs, val.BlockID)
+			if token := val.Relation.EdgeIDs[id]; token != "" {
+				if cell.Relation.EdgeIDs == nil {
+					cell.Relation.EdgeIDs = map[string]string{}
+				}
+				cell.Relation.EdgeIDs[val.BlockID] = token
+			}
+			cell.Relation.Contents = nil
+			cell.IsRenderAutoFill = false
+			cell.SetUpdatedAt(now)
+			changed = true
+		}
 	}
+	if changed && dest != attrView {
+		regenAttrViewGroups(dest)
+		return av.SaveAttributeView(dest)
+	}
+	return nil
 }
 
 func regenAttrViewGroups(attrView *av.AttributeView) {

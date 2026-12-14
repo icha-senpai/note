@@ -33,6 +33,22 @@ func ValidateConditionalColors(view *AttributeView, rules []*ConditionalColorRul
 		return errors.New("too many color rules")
 	}
 	seen := map[string]bool{}
+	for _, rule := range rules {
+		if rule == nil || rule.ID == "" || seen[rule.ID] || !conditionalColorPattern.MatchString(rule.Color) {
+			return errors.New("invalid color rule")
+		}
+		seen[rule.ID] = true
+		if err := ValidateScalarFilter(view, rule.Filter); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidateScalarFilter(view *AttributeView, filter *ViewFilter) error {
+	if err := ValidateFilterDepth([]*ViewFilter{filter}); err != nil {
+		return err
+	}
 	var validate func(*ViewFilter) error
 	validate = func(filter *ViewFilter) error {
 		if filter == nil {
@@ -56,6 +72,19 @@ func ValidateConditionalColors(view *AttributeView, rules []*ConditionalColorRul
 		if filter.Value == nil || filter.Value.Type != key.Type {
 			return errors.New("invalid color condition value")
 		}
+		if filter.Operator != FilterOperatorIsEmpty && filter.Operator != FilterOperatorIsNotEmpty {
+			if key.Type == KeyTypeNumber && (filter.Value.Number == nil || !filter.Value.Number.IsNotEmpty) {
+				return errors.New("numeric comparisons require a value")
+			}
+			if key.Type == KeyTypeDate && filter.RelativeDate == nil && (filter.Value.Date == nil || !filter.Value.Date.IsNotEmpty) {
+				return errors.New("date comparisons require a date")
+			}
+		}
+		for _, option := range filter.Value.MSelect {
+			if option == nil {
+				return errors.New("missing condition option")
+			}
+		}
 		switch key.Type {
 		case KeyTypeBlock, KeyTypeText, KeyTypeNumber, KeyTypeDate, KeyTypeCreated, KeyTypeUpdated,
 			KeyTypeSelect, KeyTypeMSelect, KeyTypeCheckbox, KeyTypeURL, KeyTypeEmail, KeyTypePhone:
@@ -72,19 +101,7 @@ func ValidateConditionalColors(view *AttributeView, rules []*ConditionalColorRul
 		}
 		return nil
 	}
-	for _, rule := range rules {
-		if rule == nil || rule.ID == "" || seen[rule.ID] || !conditionalColorPattern.MatchString(rule.Color) {
-			return errors.New("invalid color rule")
-		}
-		seen[rule.ID] = true
-		if err := ValidateFilterDepth([]*ViewFilter{rule.Filter}); err != nil {
-			return err
-		}
-		if err := validate(rule.Filter); err != nil {
-			return err
-		}
-	}
-	return nil
+	return validate(filter)
 }
 
 // Color conditions use the same values and evaluator as ordinary database filters.
@@ -106,7 +123,24 @@ func ConditionalItemColors(viewable Viewable, attrView *AttributeView, rules []*
 			if _, matched := colors[item.GetID()]; matched {
 				continue
 			}
-			if evalNode(rule.Filter, item.GetValues(), indexes, attrView, item.GetID(), rollups, cached) {
+			values := item.GetValues()
+			// Native rendering can allocate a numeric placeholder for a
+			// blank cell. Treat it like an absent cell, not a measured zero.
+			copied := false
+			for _, index := range indexes {
+				if index < 0 || index >= len(values) {
+					continue
+				}
+				v := values[index]
+				if v != nil && v.Type == KeyTypeNumber && v.IsEmpty() {
+					if !copied {
+						values = append([]*Value(nil), values...)
+						copied = true
+					}
+					values[index] = nil
+				}
+			}
+			if evalNode(rule.Filter, values, indexes, attrView, item.GetID(), rollups, cached) {
 				colors[item.GetID()] = rule.Color
 			}
 		}

@@ -19,6 +19,7 @@ import {openEmojiPanel, unicode2Emoji} from "../../emoji";
 import {newEncryptedNotebook, newNotebook, openEncryptedNotebook} from "../../util/mount";
 import {isNotCtrl, isOnlyMeta, setStorageVal, updateHotkeyAfterTip} from "../../protyle/util/compatibility";
 import {openFileById} from "../../editor/util";
+import {openNotebookHome} from "../../notebookWorkspace";
 import {
     hasClosestByAttribute,
     hasClosestByClassName,
@@ -332,7 +333,10 @@ export class Files extends Model {
                             (target.parentElement.getAttribute("data-type") === "navigation-root" && target.parentElement.getAttribute("data-node-id"))) &&
                         window.scribli.config.fileTree.parentDocClickExpand &&
                         Number(target.parentElement.getAttribute("data-count")) > 0) {
-                        this.getLeaf(target.parentElement, notebookId);
+                        const parent = target.parentElement;
+                        if (parent.dataset.type === "navigation-root") {
+                            void openNotebookHome(notebookId, () => this.getLeaf(parent, notebookId));
+                        } else this.getLeaf(parent, notebookId);
                         event.preventDefault();
                         event.stopPropagation();
                         window.scribli.menus.menu.remove();
@@ -369,7 +373,17 @@ export class Files extends Model {
                         } else {
                             this.lastSelectedElement = target;
                             this.setCurrent(target, false);
-                            if (target.getAttribute("data-type") === "navigation-file" ||
+                            if (target.dataset.type === "navigation-root" && isNotCtrl(event) && !event.altKey && !event.shiftKey) {
+                                const notebookRow = target;
+                                needFocus = false;
+                                void openNotebookHome(notebookId, () => {
+                                    if (!notebookRow.isConnected) return;
+                                    if (notebookRow.dataset.nodeId) {
+                                        openFileById({app: options.app, id: notebookRow.dataset.nodeId,
+                                            action: [Constants.CB_GET_FOCUS, Constants.CB_GET_SCROLL]});
+                                    } else this.getLeaf(notebookRow, notebookId);
+                                });
+                            } else if (target.getAttribute("data-type") === "navigation-file" ||
                                 (target.getAttribute("data-type") === "navigation-root" && target.getAttribute("data-node-id"))) {
                                 needFocus = false;
                                 if (target.getAttribute("data-opening")) {

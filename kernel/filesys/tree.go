@@ -415,9 +415,24 @@ func WriteTree(tree *parse.Tree, options ...WriteTreeOptions) (size uint64, err 
 	return
 }
 
+// Stage the same on-disk representation as an atomic tree write. The
+// transaction publishes caches only after every source has been installed.
+func StageTree(tree *parse.Tree) (data []byte, err error) {
+	data, _, err = prepareWriteTree(tree, true)
+	if err != nil {
+		return nil, err
+	}
+	return encryptData(tree.Box, tree.Path, data)
+}
+
 func writeTreeAtomically(filePath string, data []byte) error {
 	filelock.Lock(filePath)
 	defer filelock.Unlock(filePath)
+	return ReplaceLockedFile(filePath, data)
+}
+
+// ReplaceLockedFile requires the caller to hold filelock for filePath.
+func ReplaceLockedFile(filePath string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(filePath), ".scribli-restore-*.tmp")
 	if err != nil {
 		return err

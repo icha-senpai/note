@@ -91,6 +91,16 @@ func Decrypt(key, ciphertext []byte) ([]byte, error) {
 	return decryptGCM(key, ciphertext, nil, "Decrypt")
 }
 
+// Check framing only. Authentication still requires decryption with the key.
+func ValidEncryptionFrame(data, nonce []byte, plaintextSize int) bool {
+	size := 12 + plaintextSize + 16
+	if hasEncryptionMagic(data) {
+		size += encryptionEnvelopeHeaderSize
+	}
+	actual, err := EncryptionNonce(data)
+	return err == nil && len(data) == size && len(actual) == 12 && bytes.Equal(actual, nonce)
+}
+
 func EncryptionNonce(ciphertext []byte) ([]byte, error) {
 	if hasEncryptionMagic(ciphertext) {
 		if len(ciphertext) < encryptionEnvelopeHeaderSize {

@@ -17,6 +17,7 @@
 package model
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -26,7 +27,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/icha-senpai/note/kernel/cache"
 	"github.com/icha-senpai/note/kernel/sql"
 	"github.com/icha-senpai/note/kernel/treenode"
 	"github.com/icha-senpai/note/kernel/util"
@@ -39,11 +39,22 @@ import (
 	"github.com/open-spaced-repetition/go-fsrs/v3"
 )
 
-func GetFlashcardsByBlockIDs(blockIDs []string) (ret []*Block) {
-	deckLock.Lock()
-	defer deckLock.Unlock()
+// Sync reloads the decks before clearing the storage flag. Never wait for it
+// while holding the lock that reload needs.
+func lockStudyDecks() {
+	for {
+		waitForSyncingStorages()
+		deckLock.Lock()
+		if !isSyncingStorages() {
+			return
+		}
+		deckLock.Unlock()
+	}
+}
 
-	waitForSyncingStorages()
+func GetFlashcardsByBlockIDs(blockIDs []string) (ret []*Block) {
+	lockStudyDecks()
+	defer deckLock.Unlock()
 
 	ret = []*Block{}
 	deck := Decks[builtinDeckID]
@@ -81,10 +92,8 @@ type SetFlashcardDueTime struct {
 func SetFlashcardsDueTime(cardDues []*SetFlashcardDueTime) (err error) {
 	// Add internal kernel API `/api/riff/batchSetRiffCardsDueTime`
 
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
-
-	waitForSyncingStorages()
 
 	deck := Decks[builtinDeckID]
 	if nil == deck {
@@ -114,100 +123,89 @@ func SetFlashcardsDueTime(cardDues []*SetFlashcardDueTime) (err error) {
 }
 
 func ResetFlashcards(typ, id, deckID string, blockIDs []string) error {
-	// Support resetting the learning progress of flashcards
-
-	if 0 < len(blockIDs) {
-		if "" == deckID {
-
-			for _, deck := range Decks {
-				allBlockIDs := deck.GetBlockIDs()
-				for _, blockID := range blockIDs {
-					if gulu.Str.Contains(blockID, allBlockIDs) {
-						deckID = deck.ID
-						break
-					}
-				}
-				if "" == deckID {
-					logging.LogWarnf("deck not found for blocks [%s]", strings.Join(blockIDs, ","))
-					continue
-				}
-				if err := resetFlashcards(deckID, blockIDs); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-
-		return resetFlashcards(deckID, blockIDs)
-	}
-
-	var blocks []*Block
-	switch typ {
-	case "notebook":
-		for i := 1; ; i++ {
-			pagedBlocks, _, _ := GetNotebookFlashcards(id, i, 20)
-			if 1 > len(pagedBlocks) {
-				break
-			}
-			blocks = append(blocks, pagedBlocks...)
-		}
-		for _, block := range blocks {
-			blockIDs = append(blockIDs, block.ID)
-		}
-	case "tree":
-		for i := 1; ; i++ {
-			pagedBlocks, _, _ := GetTreeFlashcards(id, i, 20)
-			if 1 > len(pagedBlocks) {
-				break
-			}
-			blocks = append(blocks, pagedBlocks...)
-		}
-		for _, block := range blocks {
-			blockIDs = append(blockIDs, block.ID)
-		}
-	case "deck":
-		for i := 1; ; i++ {
-			pagedBlocks, _, _ := GetDeckFlashcards(id, i, 20)
-			if 1 > len(pagedBlocks) {
-				break
-			}
-			blocks = append(blocks, pagedBlocks...)
-		}
-	default:
-		logging.LogErrorf("invalid type [%s]", typ)
-	}
-
-	blockIDs = gulu.Str.RemoveDuplicatedElem(blockIDs)
-	return resetFlashcards(deckID, blockIDs)
-}
-
-func resetFlashcards(deckID string, blockIDs []string) error {
-	transactions := []*Transaction{
-		{
-			DoOperations: []*Operation{
-				{
-					Action:   "removeFlashcards",
-					DeckID:   deckID,
-					BlockIDs: blockIDs,
-				},
-			},
-		},
-		{
-			DoOperations: []*Operation{
-				{
-					Action:   "addFlashcards",
-					DeckID:   deckID,
-					BlockIDs: blockIDs,
-				},
-			},
-		},
-	}
-
-	if err := PerformTransactions(&transactions); err != nil {
+	FlushTxQueue()
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
 		return err
 	}
-	FlushTxQueue()
+	defer release()
+	tx := &Transaction{}
+	defer func() {
+		if tx.study != nil {
+			tx.study.abort()
+		}
+	}()
+	if err = tx.beginStudy(); err != nil {
+		return err
+	}
+	if isSyncingStorages() {
+		return errors.New("study storage is syncing")
+	}
+	if len(blockIDs) == 0 {
+		switch typ {
+		case "notebook", "tree":
+			if !ast.IsNodeIDPattern(id) {
+				return errors.New("invalid study source")
+			}
+			if deckID == "" {
+				deckID = builtinDeckID
+			}
+			if typ == "tree" {
+				_, blockIDs = getTreeSubTreeChildBlocks(id)
+			} else {
+				_, blockIDs = getBoxBlocks(id)
+			}
+			if len(blockIDs) == 0 {
+				return errors.New("study source unavailable")
+			}
+		case "deck":
+			if deckID == "" {
+				deckID = id
+			}
+			if deckID == "" || id != "" && deckID != id {
+				return errors.New("select one study deck")
+			}
+		default:
+			return errors.New("invalid study scope")
+		}
+	}
+	ids := []string{deckID}
+	if deckID == "" {
+		ids = tx.study.ids()
+	}
+	for _, key := range ids {
+		d, e := tx.study.deck(key, false)
+		if e != nil {
+			return e
+		}
+		selected := blockIDs
+		if len(selected) == 0 {
+			selected = d.GetBlockIDs()
+		}
+		for _, card := range d.GetCardsByBlockIDs(selected) {
+			if _, e = studyBlockRoots([]string{card.BlockID()}); e != nil {
+				return e
+			}
+			tx.study.reset(key, card)
+		}
+	}
+	if err = tx.study.install(); err != nil {
+		return err
+	}
+	if err = tx.study.finalize(); err != nil {
+		return err
+	}
+	tx.study = nil
+	IncSync()
 	return nil
+}
+
+// Reset the scheduler, not the membership or its review-log identity.
+func (s *studyMutation) reset(id string, card riff.Card) {
+	fresh := fsrs.NewCard()
+	card.SetImpl(&fresh)
+	card.SetNextDues(nil)
+	s.dirty[id] = true
 }
 
 func GetFlashcardNotebooks() (ret []*Box) {
@@ -395,7 +393,7 @@ func getCardsBlocks(cards []riff.Card, page, pageSize int) (blocks []*Block, tot
 	sort.Slice(cards, func(i, j int) bool {
 		due1 := cards[i].(*riff.FSRSCard).C.Due
 		due2 := cards[j].(*riff.FSRSCard).C.Due
-		if due1.IsZero() || due2.IsZero() {
+		if due1.Equal(due2) {
 			// Improve flashcard management sorting
 			cid1 := cards[i].ID()
 			cid2 := cards[j].ID()
@@ -471,39 +469,72 @@ var (
 )
 
 func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs []string) (err error) {
-	deckLock.Lock()
-	defer deckLock.Unlock()
-
-	waitForSyncingStorages()
-
-	deck := Decks[deckID]
+	if rating < riff.Again || rating > riff.Easy {
+		return errors.New("invalid deck or review rating")
+	}
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx := &Transaction{}
+	defer func() {
+		if tx.study != nil {
+			tx.study.abort()
+		}
+	}()
+	if err = tx.beginStudy(); err != nil {
+		return err
+	}
+	deck, err := tx.study.deck(deckID, false)
+	if err != nil {
+		return err
+	}
 	card := deck.GetCard(cardID)
 	if nil == card {
-		return
+		return errors.New("study card unavailable")
+	}
+	if bt := treenode.GetBlockTree(card.BlockID()); bt == nil || IsEncryptedBox(bt.BoxID) {
+		return errors.New("study source unavailable")
 	}
 
-	if cachedCard := reviewCardCache[cardID]; nil != cachedCard {
-
-		deck.SetCard(cachedCard)
-
-		delete(skipCardCache, cardID)
+	original := reviewCardCache[cardID]
+	if original != nil {
+		if original.BlockID() != card.BlockID() {
+			return errors.New("study card changed")
+		}
+		copy := original.Clone()
+		if copy == nil {
+			return errors.New("cannot stage study review")
+		}
+		deck.SetCard(copy)
 	} else {
-
-		reviewCardCache[cardID] = card.Clone()
+		original = card.Clone()
+		if original == nil {
+			return errors.New("cannot stage study review")
+		}
 	}
-
-	log := deck.Review(cardID, rating)
-	if err = deck.Save(); err != nil {
-		logging.LogErrorf("save deck [%s] failed: %s", deckID, err)
-		return
+	if err = tx.study.appendReview(deck.Review(cardID, rating)); err != nil {
+		return err
 	}
-
-	if err = deck.SaveLog(log); err != nil {
-		logging.LogErrorf("save review log [%s] failed: %s", deckID, err)
-		return
+	tx.study.dirty[deckID] = true
+	if err = tx.study.install(); err != nil {
+		return err
 	}
+	if err = tx.study.commitLocked(); err != nil {
+		return err
+	}
+	tx.study = nil
+	defer syncLock.Unlock()
+	defer deckLock.Unlock()
+	IncSync()
+	reviewCardCache[cardID] = original
+	delete(skipCardCache, cardID)
 
-	_, unreviewedCount, _, _ := getDueFlashcards(deckID, reviewedCardIDs)
+	// Only session counts are needed here; do not format every pending
+	// card's intervals after the review has already committed.
+	cfg := Conf.Flashcard
+	_, unreviewedCount, _, _ := getDeckDueCards(deck, reviewedCardIDs, nil, cfg.NewCardLimit, cfg.ReviewCardLimit, cfg.ReviewMode)
 	if 1 > unreviewedCount {
 
 		reviewCardCache = map[string]riff.Card{}
@@ -513,12 +544,13 @@ func ReviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs 
 }
 
 func SkipReviewFlashcard(deckID, cardID string) (err error) {
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
 
-	waitForSyncingStorages()
-
 	deck := Decks[deckID]
+	if deck == nil {
+		return errors.New("study deck unavailable")
+	}
 	card := deck.GetCard(cardID)
 	if nil == card {
 		return
@@ -558,10 +590,8 @@ func newFlashcard(card riff.Card, deckID string, now time.Time) *Flashcard {
 }
 
 func GetNotebookDueFlashcards(boxID string, reviewedCardIDs []string) (ret []*Flashcard, unreviewedCount, unreviewedNewCardCount, unreviewedOldCardCount int, err error) {
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
-
-	waitForSyncingStorages()
 
 	entries, err := os.ReadDir(filepath.Join(util.DataDir, boxID))
 	if err != nil {
@@ -610,10 +640,8 @@ func GetNotebookDueFlashcards(boxID string, reviewedCardIDs []string) (ret []*Fl
 }
 
 func GetTreeDueFlashcards(rootID string, reviewedCardIDs []string) (ret []*Flashcard, unreviewedCount, unreviewedNewCardCount, unreviewedOldCardCount int, err error) {
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
-
-	waitForSyncingStorages()
 
 	deck := Decks[builtinDeckID]
 	if nil == deck {
@@ -693,10 +721,8 @@ func getBoxBlocks(boxID string) (blockIDsMap map[string]bool, blockIDs []string)
 }
 
 func GetDueFlashcards(deckID string, reviewedCardIDs []string) (ret []*Flashcard, unreviewedCount, unreviewedNewCardCount, unreviewedOldCardCount int, err error) {
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
-
-	waitForSyncingStorages()
 
 	if "" == deckID {
 		ret, unreviewedCount, unreviewedNewCardCount, unreviewedOldCardCount = getAllDueFlashcards(reviewedCardIDs)
@@ -752,8 +778,9 @@ func getAllDueFlashcards(reviewedCardIDs []string) (ret []*Flashcard, unreviewed
 }
 
 func (tx *Transaction) doRemoveFlashcards(operation *Operation) (ret *TxErr) {
-	deckLock.Lock()
-	defer deckLock.Unlock()
+	if err := tx.beginStudy(); err != nil {
+		return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+	}
 
 	if isSyncingStorages() {
 		ret = &TxErr{code: TxErrCodeDataIsSyncing}
@@ -767,33 +794,28 @@ func (tx *Transaction) doRemoveFlashcards(operation *Operation) (ret *TxErr) {
 		return &TxErr{code: TxErrCodeWriteTree, msg: err.Error(), id: deckID}
 	}
 
-	if "" == deckID {
-		for _, deck := range Decks {
-			removeFlashcardsByBlockIDs(blockIDs, deck)
+	ids := []string{deckID}
+	if deckID == "" {
+		ids = tx.study.ids()
+	}
+	for _, id := range ids {
+		deck, err := tx.study.deck(id, false)
+		if err != nil {
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
 		}
-	} else {
-		removeFlashcardsByBlockIDs(blockIDs, Decks[deckID])
+		for _, card := range deck.GetCardsByBlockIDs(blockIDs) {
+			deck.RemoveCard(card.ID())
+			tx.study.dirty[id] = true
+		}
 	}
 	return
 }
 
 func (tx *Transaction) removeBlocksDeckAttr(blockIDs []string, deckID string) (err error) {
-	var rootIDs []string
-	blockRoots := map[string]string{}
-	for _, blockID := range blockIDs {
-		bt := treenode.GetBlockTree(blockID)
-		if nil == bt {
-			continue
-		}
-
-		if IsEncryptedBox(bt.BoxID) {
-			continue
-		}
-
-		rootIDs = append(rootIDs, bt.RootID)
-		blockRoots[blockID] = bt.RootID
+	blockRoots, err := studyBlockRoots(blockIDs)
+	if err != nil {
+		return err
 	}
-	rootIDs = gulu.Str.RemoveDuplicatedElem(rootIDs)
 
 	trees := map[string]*parse.Tree{}
 	for _, blockID := range blockIDs {
@@ -804,13 +826,13 @@ func (tx *Transaction) removeBlocksDeckAttr(blockIDs []string, deckID string) (e
 			tree, _ = tx.loadTree(blockID)
 		}
 		if nil == tree {
-			continue
+			return ErrBlockNotFound
 		}
 		trees[rootID] = tree
 
 		node := treenode.GetNodeInTree(tree, blockID)
 		if nil == node {
-			continue
+			return ErrBlockNotFound
 		}
 
 		oldAttrs := parse.IAL2Map(node.KramdownIAL)
@@ -818,9 +840,8 @@ func (tx *Transaction) removeBlocksDeckAttr(blockIDs []string, deckID string) (e
 		deckAttrs := node.IALAttr(NodeAttrRiffDecks)
 		var deckIDs []string
 		if "" != deckID {
-			availableDeckIDs := getDeckIDs()
 			for dID := range strings.SplitSeq(deckAttrs, ",") {
-				if dID != deckID && gulu.Str.Contains(dID, availableDeckIDs) {
+				if dID != deckID && dID != "" {
 					deckIDs = append(deckIDs, dID)
 				}
 			}
@@ -836,38 +857,43 @@ func (tx *Transaction) removeBlocksDeckAttr(blockIDs []string, deckID string) (e
 			node.SetIALAttr(NodeAttrRiffDecks, val)
 		}
 
-		tx.writeTree(tree)
-
-		cache.PutBlockIALInBox(blockID, tree.Box, parse.IAL2Map(node.KramdownIAL))
-		pushBlockAttrs(oldAttrs, node)
+		if err = tx.study.track(tree, node, oldAttrs); err != nil {
+			return err
+		}
 	}
 
 	return
 }
 
-func removeFlashcardsByBlockIDs(blockIDs []string, deck *riff.Deck) {
-	if nil == deck {
-		logging.LogErrorf("deck is nil")
-		return
+func studyBlockRoots(ids []string) (map[string]string, error) {
+	if len(ids) == 0 {
+		return nil, errors.New("select a study source")
 	}
+	roots := map[string]string{}
+	for _, id := range ids {
+		bt := treenode.GetBlockTree(id)
+		if bt == nil || IsEncryptedBox(bt.BoxID) {
+			return nil, errors.New("study requires an available source outside encrypted notebooks")
+		}
+		roots[id] = bt.RootID
+	}
+	return roots, nil
+}
 
-	cards := deck.GetCardsByBlockIDs(blockIDs)
-	if 1 > len(cards) {
-		return
+func ValidateStudyAddition(deckID string, ids []string) error {
+	deckLock.Lock()
+	defer deckLock.Unlock()
+	if deckID != builtinDeckID && Decks[deckID] == nil {
+		return errors.New("study deck unavailable")
 	}
-
-	for _, card := range cards {
-		deck.RemoveCard(card.ID())
-	}
-	err := deck.Save()
-	if err != nil {
-		logging.LogErrorf("save deck [%s] failed: %s", deck.ID, err)
-	}
+	_, err := studyBlockRoots(ids)
+	return err
 }
 
 func (tx *Transaction) doAddFlashcards(operation *Operation) (ret *TxErr) {
-	deckLock.Lock()
-	defer deckLock.Unlock()
+	if err := tx.beginStudy(); err != nil {
+		return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+	}
 
 	if isSyncingStorages() {
 		ret = &TxErr{code: TxErrCodeDataIsSyncing}
@@ -877,32 +903,13 @@ func (tx *Transaction) doAddFlashcards(operation *Operation) (ret *TxErr) {
 	deckID := operation.DeckID
 	blockIDs := operation.BlockIDs
 
-	foundDeck := false
-	for _, deck := range Decks {
-		if deckID == deck.ID {
-			foundDeck = true
-			break
-		}
+	blockRoots, err := studyBlockRoots(blockIDs)
+	if err != nil {
+		return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
 	}
-	if !foundDeck {
-		deck, createErr := createDeck0("Built-in Deck", builtinDeckID)
-		if nil == createErr {
-			Decks[deck.ID] = deck
-		}
-	}
-
-	blockRoots := map[string]string{}
-	for _, blockID := range blockIDs {
-		bt := treenode.GetBlockTree(blockID)
-		if nil == bt {
-			continue
-		}
-
-		if IsEncryptedBox(bt.BoxID) {
-			continue
-		}
-
-		blockRoots[blockID] = bt.RootID
+	deck, err := tx.study.deck(deckID, true)
+	if err != nil {
+		return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
 	}
 
 	trees := map[string]*parse.Tree{}
@@ -913,15 +920,14 @@ func (tx *Transaction) doAddFlashcards(operation *Operation) (ret *TxErr) {
 		if nil == tree {
 			tree, _ = tx.loadTree(blockID)
 		}
-		if nil == tree {
-			continue
+		if tree == nil || IsEncryptedBox(tree.Box) || treenode.GetNodeInTree(tree, blockID) == nil {
+			return &TxErr{code: TxErrCodeBlockNotFound, id: blockID}
 		}
 		trees[rootID] = tree
-
+	}
+	for _, blockID := range blockIDs {
+		tree := trees[blockRoots[blockID]]
 		node := treenode.GetNodeInTree(tree, blockID)
-		if nil == node {
-			continue
-		}
 
 		oldAttrs := parse.IAL2Map(node.KramdownIAL)
 
@@ -934,16 +940,9 @@ func (tx *Transaction) doAddFlashcards(operation *Operation) (ret *TxErr) {
 		val = strings.TrimSuffix(val, ",")
 		node.SetIALAttr(NodeAttrRiffDecks, val)
 
-		tx.writeTree(tree)
-
-		cache.PutBlockIALInBox(blockID, tree.Box, parse.IAL2Map(node.KramdownIAL))
-		pushBlockAttrs(oldAttrs, node)
-	}
-
-	deck := Decks[deckID]
-	if nil == deck {
-		logging.LogWarnf("deck [%s] not found", deckID)
-		return
+		if err = tx.study.track(tree, node, oldAttrs); err != nil {
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+		}
 	}
 
 	for _, blockID := range blockIDs {
@@ -954,29 +953,40 @@ func (tx *Transaction) doAddFlashcards(operation *Operation) (ret *TxErr) {
 		}
 
 		deck.AddCard(ast.NewNodeID(), blockID)
-	}
-
-	if err := deck.Save(); err != nil {
-		logging.LogErrorf("save deck [%s] failed: %s", deckID, err)
-		return
+		tx.study.dirty[deckID] = true
 	}
 	return
 }
 
 func LoadFlashcards() {
+	deckLock.Lock()
+	defer deckLock.Unlock()
+	loadFlashcardsLocked()
+}
+
+func loadFlashcardsLocked() {
+	reviewCardCache = map[string]riff.Card{}
+	skipCardCache = map[string]riff.Card{}
 	riffSavePath := getRiffDir()
+	if err := finishStudySwap(); err != nil {
+		logging.LogErrorf("study recovery pending: %s", err)
+		return
+	}
+	if err := recoverStudyMutation(); err != nil {
+		logging.LogErrorf("study transaction recovery blocked: %s", err)
+		return
+	}
 	if err := os.MkdirAll(riffSavePath, 0755); err != nil {
 		logging.LogErrorf("create riff dir [%s] failed: %s", riffSavePath, err)
 		return
 	}
-
-	Decks = map[string]*riff.Deck{}
 
 	entries, err := os.ReadDir(riffSavePath)
 	if err != nil {
 		logging.LogErrorf("read riff dir failed: %s", err)
 		return
 	}
+	Decks = map[string]*riff.Deck{}
 	for _, entry := range entries {
 		name := entry.Name()
 		if before, ok := strings.CutSuffix(name, ".deck"); ok {
@@ -1002,12 +1012,13 @@ func LoadFlashcards() {
 const builtinDeckID = "20230218211946-2kw8jgx"
 
 func RenameDeck(deckID, name string) (err error) {
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
 
-	waitForSyncingStorages()
-
 	deck := Decks[deckID]
+	if deck == nil {
+		return errors.New("study deck unavailable")
+	}
 	deck.Name = name
 	err = deck.Save()
 	if err != nil {
@@ -1017,11 +1028,19 @@ func RenameDeck(deckID, name string) (err error) {
 	return
 }
 
-func RemoveDeck(deckID string) (err error) {
+func StudyDeckByID(id string) *riff.Deck {
 	deckLock.Lock()
 	defer deckLock.Unlock()
+	return Decks[id]
+}
 
-	waitForSyncingStorages()
+func RemoveDeck(deckID string) (err error) {
+	lockStudyDecks()
+	defer deckLock.Unlock()
+
+	if Decks[deckID] == nil {
+		return errors.New("study deck unavailable")
+	}
 
 	riffSavePath := getRiffDir()
 	deckPath := filepath.Join(riffSavePath, deckID+".deck")
@@ -1038,19 +1057,13 @@ func RemoveDeck(deckID string) (err error) {
 		}
 	}
 
-	LoadFlashcards()
+	loadFlashcardsLocked()
 	return
 }
 
 func CreateDeck(name string) (deck *riff.Deck, err error) {
-	deckLock.Lock()
+	lockStudyDecks()
 	defer deckLock.Unlock()
-	return createDeck(name)
-}
-
-func createDeck(name string) (deck *riff.Deck, err error) {
-	waitForSyncingStorages()
-
 	deckID := ast.NewNodeID()
 	deck, err = createDeck0(name, deckID)
 	return

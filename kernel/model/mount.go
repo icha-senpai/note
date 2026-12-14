@@ -50,6 +50,10 @@ func CreateBox(name string) (id string, err error) {
 }
 
 func createBoxWithChange(name string, markChanged func()) (id string, err error) {
+	return createBoxStorage(name, markChanged, true)
+}
+
+func createBoxStorage(name string, markChanged func(), initializeDocument bool) (id string, err error) {
 	name = normalizeBoxName(name)
 	if 512 < utf8.RuneCountInString(name) {
 
@@ -97,8 +101,14 @@ func createBoxWithChange(name string, markChanged func()) (id string, err error)
 	box := &Box{ID: id, Name: name}
 	boxConf := box.GetConf()
 	boxConf.Name = name
+	if !initializeDocument {
+		boxConf.Closed = true
+	}
 	if err := box.SaveConf(boxConf); err != nil {
 		logging.LogErrorf("save box conf [%s] failed: %s", id, err)
+	}
+	if !initializeDocument {
+		return id, nil
 	}
 	if _, err = ensureBoxDoc0(id); err != nil {
 		treenode.RemoveBlockTreesByBoxID(id)
@@ -240,6 +250,7 @@ func clearDEKIfUnlockedEncryptedBox(boxID string) {
 }
 
 func unmount0(boxID string) {
+	revokeConnector(boxID)
 	box := Conf.Box(boxID)
 	if nil == box {
 

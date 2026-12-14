@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/icha-senpai/note/kernel/mcp/tools"
+	"github.com/icha-senpai/note/kernel/model"
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 )
@@ -27,6 +28,35 @@ func executableBlockCall(c *gin.Context) {
 	}
 	result, err := tools.ExecutableBlockTool.Handler(arg)
 	writeToolCallResult(ret, result, err)
+}
+
+func knowledgeCall(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	var req model.KnowledgeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	if !model.KnowledgeRead(req.Action) && model.IsReadOnlyRoleContext(c) {
+		ret.Code, ret.Msg = -1, "read-only account"
+		return
+	}
+	source := "http"
+	if c.FullPath() == "/api/knowledge/desktop" {
+		if !localBranchApproval(c, desktopBranchKey) {
+			ret.Code, ret.Msg = -1, "desktop editor required"
+			return
+		}
+		source = "local-ui"
+	}
+	data, err := model.Knowledge(req, source)
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	ret.Data = data
 }
 
 func canvasCall(c *gin.Context) {

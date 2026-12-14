@@ -11,7 +11,7 @@ const plainText = (html: string) => {
     return template.content.textContent.trim();
 };
 
-export const pickCanvasReference = (kind: string, blockID?: string): Promise<CanvasReference | null> => new Promise(resolve => {
+export const pickCanvasReference = (kind: string, blockID?: string, allowUpload = true): Promise<CanvasReference | null> => new Promise(resolve => {
     let completed = false;
     let requestID = 0;
     let timer: number;
@@ -29,7 +29,7 @@ export const pickCanvasReference = (kind: string, blockID?: string): Promise<Can
         width: "min(90vw, 720px)",
         content: `<div class="fn__flex-column b3-dialog__content">
 <input class="b3-text-field fn__block" data-type="reference-search" aria-label="${window.scribli.languages.search}" placeholder="${window.scribli.languages.canvasSearchOrLink}">
-${kind === "asset" ? `<div class="fn__hr"></div><label class="b3-button b3-button--outline" style="position:relative;align-self:flex-start">${window.scribli.languages.browseLocalFile}<input class="b3-form__upload" type="file" data-type="asset-file" aria-label="${window.scribli.languages.browseLocalFile}"></label>` : ""}
+${kind === "asset" && allowUpload ? `<div class="fn__hr"></div><label class="b3-button b3-button--outline" style="position:relative;align-self:flex-start">${window.scribli.languages.browseLocalFile}<input class="b3-form__upload" type="file" data-type="asset-file" aria-label="${window.scribli.languages.browseLocalFile}"></label>` : ""}
 <div class="fn__hr"></div><div class="ft__smaller ft__error fn__none" data-type="picker-error" role="alert"></div>
 <ul class="b3-list b3-list--background" data-type="reference-results" style="max-height:45vh;overflow:auto"></ul>
 </div><div class="b3-dialog__action"><button type="button" class="b3-button b3-button--cancel" data-type="cancel">${window.scribli.languages.cancel}</button></div>`,

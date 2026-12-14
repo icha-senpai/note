@@ -46,6 +46,7 @@ func StartCron() {
 	go every(7*24*time.Hour, model.AutoCheckMicrosoftDefenderJob)
 	go every(24*time.Hour, model.ClearOutdatedHistoryDirJob)
 	go every(1*time.Minute, model.AutoLockIdleEncryptedBoxesJob)
+	go every(time.Minute, model.KnowledgeScheduleJob)
 	if util.IsMobileContainer() {
 		go every(3*time.Second, model.AutoConsumeShorthandsJob)
 	}

@@ -45,6 +45,7 @@ const {
 } = electron;
 const path = require("path");
 const fs = require("fs");
+const {randomBytes} = require("node:crypto");
 const markdownArgs = process.argv.slice(1).filter(arg => !arg.startsWith("--inspect=") && !arg.startsWith("--remote-debugging-port="));
 if (!electron.app.isPackaged) markdownArgs.shift();
 if (markdownArgs[0] === "--scribli-markdown" || (markdownArgs.length === 1 && /\.(md|markdown|mdown)$/i.test(markdownArgs[0]) && !markdownArgs[0].startsWith("-"))) {
@@ -78,6 +79,7 @@ const expectedRendererExitIds = new Set();
 const expectedKernelExitPorts = new Set();
 const handledCrashWebContents = new Set();
 const kernelProcesses = new Map();
+const branchApprovalKeys = new Map();
 let bootWindow;
 let latestActiveWindow;
 let firstOpen = false;
@@ -700,6 +702,17 @@ const initMainWindow = (currentKernelPort = kernelPort) => {
     // Bypass security policy for internet service requests.
     // 
     currentWindow.webContents.session.webRequest.onBeforeSendHeaders((details, cb) => {
+        // The session is shared by windows from multiple workspaces. Only the
+        // top-level editor may send an approval to its own kernel.
+        if (details.method === "POST" && (details.url.endsWith("/api/history/approveBranch") || details.url.endsWith("/api/knowledge/desktop")) &&
+            details.frame && details.frame === details.webContents?.mainFrame) {
+            const target = new URL(details.url);
+            const key = branchApprovalKeys.get(target.port);
+            if (key && target.origin === getServer(target.port) &&
+                details.frame.url.startsWith(`${target.origin}/stage/build/app/`)) {
+                details.requestHeaders["X-Scribli-Branch-Approval"] = key;
+            }
+        }
         if (-1 < details.url.toLowerCase().indexOf("youtube")) {
             // Set Referer handling for YouTube.
             // 
@@ -899,22 +912,27 @@ const initKernel = (workspace, port, lang, safeMode) => {
         }
         let cmd = `ui version [${appVer}], booting kernel [${kernelPath} ${cmds.join(" ")}]`;
         writeLog(cmd);
+        const approvalKey = randomBytes(32).toString("hex");
         const kernelProcess = childProcess.spawn(kernelPath, cmds, {
+            env: {...process.env, SCRIBLI_BRANCH_APPROVAL: approvalKey},
             detached: false, // Do not launch the desktop kernel process in detached mode.
             stdio: "ignore",
         },);
 
         const kernelPortKey = currentKernelPort.toString();
         kernelProcesses.set(kernelPortKey, kernelProcess);
+        branchApprovalKeys.set(kernelPortKey, approvalKey);
         writeLog("booted kernel process [pid=" + kernelProcess.pid + ", port=" + currentKernelPort + "]");
         kernelProcess.on("error", (error) => {
             if (kernelProcesses.get(kernelPortKey) === kernelProcess) {
+                branchApprovalKeys.delete(kernelPortKey);
                 kernelProcesses.delete(kernelPortKey);
             }
             writeLog(`kernel spawn failed [port=${currentKernelPort}]: ${error.message}`);
         });
         kernelProcess.on("close", (code, signal) => {
             if (kernelProcesses.get(kernelPortKey) === kernelProcess) {
+                branchApprovalKeys.delete(kernelPortKey);
                 kernelProcesses.delete(kernelPortKey);
             }
             const expectedExit = expectedKernelExitPorts.delete(kernelPortKey);

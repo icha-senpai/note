@@ -27,6 +27,27 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/riff"
 )
 
+func study(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	var req model.StudyRequest
+	if c.ShouldBindJSON(&req) != nil {
+		ret.Code, ret.Msg = -1, "invalid study request"
+		return
+	}
+	if req.Writes() && model.IsReadOnlyRoleContext(c) {
+		ret.Code, ret.Msg = -1, "read-only account"
+		return
+	}
+	data, err := model.Study(req)
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	ret.Data = data
+}
+
 func getRiffCardsByBlockIDs(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
@@ -177,7 +198,12 @@ func reviewRiffCard(c *gin.Context) {
 
 	deckID := arg["deckID"].(string)
 	cardID := arg["cardID"].(string)
-	rating := int(arg["rating"].(float64))
+	value, ok := arg["rating"].(float64)
+	if !ok || value < 1 || value > 4 || value != float64(int(value)) {
+		ret.Code, ret.Msg = -1, "expected a rating from 1 to 4"
+		return
+	}
+	rating := int(value)
 	reviewedCardIDs := getReviewedCards(arg)
 	err := model.ReviewFlashcard(deckID, cardID, riff.Rating(rating), reviewedCardIDs)
 	if err != nil {
@@ -326,14 +352,18 @@ func removeRiffCards(c *gin.Context) {
 		},
 	}
 
-	if err := model.PerformTransactions(&transactions); err != nil {
+	model.FlushTxQueue()
+	if err := model.PerformTxSync(transactions[0]); err != nil {
 		ret.Code, ret.Msg = -1, err.Error()
 		return
 	}
-	model.FlushTxQueue()
 
 	if "" != deckID {
-		deck := model.Decks[deckID]
+		deck := model.StudyDeckByID(deckID)
+		if deck == nil {
+			ret.Code, ret.Msg = -1, "study deck unavailable"
+			return
+		}
 		ret.Data = deckData(deck)
 	}
 
@@ -348,11 +378,19 @@ func addRiffCards(c *gin.Context) {
 		return
 	}
 
-	deckID := arg["deckID"].(string)
-	blockIDsArg := arg["blockIDs"].([]any)
+	deckID, _ := arg["deckID"].(string)
+	blockIDsArg, _ := arg["blockIDs"].([]any)
 	var blockIDs []string
 	for _, blockID := range blockIDsArg {
-		blockIDs = append(blockIDs, blockID.(string))
+		id, _ := blockID.(string)
+		if util.InvalidIDPattern(id, ret) {
+			return
+		}
+		blockIDs = append(blockIDs, id)
+	}
+	if err := model.ValidateStudyAddition(deckID, blockIDs); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
 	}
 
 	transactions := []*model.Transaction{
@@ -367,13 +405,17 @@ func addRiffCards(c *gin.Context) {
 		},
 	}
 
-	if err := model.PerformTransactions(&transactions); err != nil {
+	model.FlushTxQueue()
+	if err := model.PerformTxSync(transactions[0]); err != nil {
 		ret.Code, ret.Msg = -1, err.Error()
 		return
 	}
-	model.FlushTxQueue()
 
-	deck := model.Decks[deckID]
+	deck := model.StudyDeckByID(deckID)
+	if deck == nil {
+		ret.Code, ret.Msg = -1, "study deck unavailable"
+		return
+	}
 	ret.Data = deckData(deck)
 }
 

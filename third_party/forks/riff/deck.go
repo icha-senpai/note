@@ -158,6 +158,24 @@ func (deck *Deck) CountCards() int {
 	return deck.store.CountCards()
 }
 
+// EncodeFSRS stages both native files without publishing a partial deck.
+func (deck *Deck) EncodeFSRS() (metadata, cards []byte, err error) {
+	deck.lock.Lock()
+	defer deck.lock.Unlock()
+	store, ok := deck.store.(*FSRSStore)
+	if !ok {
+		return nil, nil, errors.New("unsupported study scheduler")
+	}
+	store.lock.Lock()
+	defer store.lock.Unlock()
+	deck.Updated = time.Now().UnixMilli()
+	if cards, err = msgpack.Marshal(store.cards); err != nil {
+		return
+	}
+	metadata, err = msgpack.Marshal(deck)
+	return
+}
+
 func (deck *Deck) Save() (err error) {
 	deck.lock.Lock()
 	defer deck.lock.Unlock()

@@ -150,13 +150,18 @@ const (
 
 func renderAttributeView(attrView *av.AttributeView, nodeID, viewID, query string, page, pageSize int, groupPaging map[string]any, ignoreRows bool, target *AttributeViewRenderTarget, targetGroupID string) (viewable av.Viewable, err error) {
 
-	view, err := getRenderAttributeViewView(attrView, viewID, nodeID, nil == target)
+	view, err := getRenderAttributeViewView(attrView, viewID, nodeID)
 	if nil != err {
 		return
 	}
 
 	checkAttrView(attrView, view)
 	upgradeAttributeViewSpec(attrView)
+	if !ignoreRows {
+		if _, err = projectDatabaseFormulas(attrView, ""); err != nil {
+			return nil, err
+		}
+	}
 
 	viewable = sql.RenderView(attrView, view, query, ignoreRows)
 	renderTargetItemID := targetItemID(target)
@@ -633,7 +638,7 @@ func setAttributeViewRenderTarget(target *AttributeViewRenderTarget, groupID str
 	target.PageSize = pageSize
 }
 
-func getRenderAttributeViewView(attrView *av.AttributeView, viewID, nodeID string, persistView bool) (ret *av.View, err error) {
+func getRenderAttributeViewView(attrView *av.AttributeView, viewID, nodeID string) (ret *av.View, err error) {
 	if 1 > len(attrView.Views) {
 		view, _, _ := av.NewTableViewWithBlockKey(ast.NewNodeID())
 		attrView.Views = append(attrView.Views, view)
@@ -646,20 +651,13 @@ func getRenderAttributeViewView(attrView *av.AttributeView, viewID, nodeID strin
 
 	if "" == viewID && "" != nodeID {
 		node, _, _ := getNodeByBlockID(nil, nodeID)
-		if nil != node {
+		if node != nil && node.Type == ast.NodeAttributeView && node.AttributeViewID == attrView.ID {
 			viewID = node.IALAttr(av.NodeAttrView)
 		}
 	}
 
 	if "" != viewID {
 		ret, _ = attrView.GetCurrentView(viewID)
-		if persistView && nil != ret && ret.ID != attrView.ViewID {
-			attrView.ViewID = ret.ID
-			if err = av.SaveAttributeView(attrView); err != nil {
-				logging.LogErrorf("save attribute view [%s] failed: %s", attrView.ID, err)
-				return
-			}
-		}
 	} else {
 		ret = attrView.GetView(attrView.ViewID)
 	}
@@ -677,6 +675,44 @@ func avBoxIDFromRepoPath(repoPath string) string {
 		return parts[1]
 	}
 	return ""
+}
+
+func PreviewDatabase(avID, viewID, query string, page, pageSize int) (av.Viewable, *av.AttributeView, error) {
+	db, err := av.ParseAttributeView(avID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return projectDatabase(db, avID, viewID, query, page, pageSize, nil)
+}
+
+func PreviewDatabasePlacement(blockID, avID, viewID, query string, page, pageSize int) (av.Viewable, *av.AttributeView, error) {
+	node, _, db, err := databasePlacement(blockID, avID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if viewID == "" {
+		view, viewErr := db.GetCurrentView(node.IALAttr(av.NodeAttrView))
+		if viewErr != nil {
+			return nil, nil, viewErr
+		}
+		viewID = view.ID
+	}
+	return projectDatabase(db, avID, viewID, query, page, pageSize, nil)
+}
+
+func projectDatabase(db *av.AttributeView, avID, viewID, query string, page, pageSize int, groups map[string]any) (av.Viewable, *av.AttributeView, error) {
+	if db.ID != avID {
+		return nil, nil, av.ErrInvalidAttributeViewID
+	}
+	if err := av.CheckSpec(db); err != nil {
+		return nil, nil, err
+	}
+	if viewID != "" && db.GetView(viewID) == nil {
+		return nil, nil, av.ErrViewNotFound
+	}
+	db.MakeProjection()
+	view, err := renderAttributeView(db, "", viewID, query, page, pageSize, groups, false, nil, "")
+	return view, db, err
 }
 
 func RenderRepoSnapshotAttributeView(indexID, avID string) (viewable av.Viewable, attrView *av.AttributeView, err error) {
@@ -737,8 +773,7 @@ func RenderRepoSnapshotAttributeView(indexID, avID string) (viewable av.Viewable
 		return
 	}
 
-	viewable, err = renderAttributeView(attrView, "", "", "", 1, -1, nil, false, nil, "")
-	return
+	return projectDatabase(attrView, avID, "", "", 1, -1, nil)
 }
 
 func RenderHistoryAttributeView(blockID, avID, viewID, query string, page, pageSize int, groupPaging map[string]any, created string) (viewable av.Viewable, attrView *av.AttributeView, err error) {
@@ -782,19 +817,7 @@ func RenderHistoryAttributeView(blockID, avID, viewID, query string, page, pageS
 		}
 	}
 	if !gulu.File.IsExist(avJSONPath) {
-		logging.LogWarnf("attribute view [%s] not found in history data [%s], use current data instead", avID, historyDir)
-
-		_, boxID := av.FindAttributeViewPath(avID)
-		if boxID != "" {
-			avJSONPath = filepath.Join(util.DataDir, boxID, "storage", "av", avID+".json")
-		} else {
-			avJSONPath = filepath.Join(util.DataDir, "storage", "av", avID+".json")
-		}
-	}
-	if !gulu.File.IsExist(avJSONPath) {
-		logging.LogWarnf("attribute view [%s] not found in current data", avID)
-		attrView = av.NewAttributeView(avID)
-		err = av.ErrAttributeViewNotFound
+		err = fmt.Errorf("database not captured in this history version: %w", av.ErrAttributeViewNotFound)
 		return
 	}
 
@@ -839,6 +862,5 @@ func RenderHistoryAttributeView(blockID, avID, viewID, query string, page, pageS
 		return
 	}
 
-	viewable, err = renderAttributeView(attrView, blockID, viewID, query, page, pageSize, groupPaging, false, nil, "")
-	return
+	return projectDatabase(attrView, avID, viewID, query, page, pageSize, groupPaging)
 }

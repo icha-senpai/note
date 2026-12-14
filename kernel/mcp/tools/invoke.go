@@ -59,6 +59,20 @@ func safeRestoreTool(tool *Tool, args map[string]any) bool {
 	return false
 }
 
+type agentInvocation struct{}
+
+// Keep caller attribution out of model-supplied arguments.
+func InvokeAgentTool(ctx context.Context, tool *Tool, args map[string]any) (CallToolResult, error) {
+	return InvokeTool(context.WithValue(ctx, agentInvocation{}, true), tool, args)
+}
+
+func invocationSource(ctx context.Context) string {
+	if ctx.Value(agentInvocation{}) == true {
+		return "agent"
+	}
+	return "mcp"
+}
+
 func InvokeTool(ctx context.Context, tool *Tool, args map[string]any) (CallToolResult, error) {
 	if tool == nil {
 		return CallToolResult{}, errors.New("tool is not configured")

@@ -28,11 +28,11 @@ import (
 
 var NotebookTool = &Tool{
 	Name:        "notebook",
-	Description: "Notebook management. Actions: list(), open(id), close(id), create(name), rename(id, name), remove(id), set_icon(id, icon), random_icon(id?).",
+	Description: "Notebook management. Actions: list(), recovery_status() (read-only local metadata checks, not authentication; check scanComplete before interpreting count), open(id), close(id), create(name), rename(id, name), remove(id), set_icon(id, icon), random_icon(id?).",
 	InputSchema: ToolSchema{
 		Type: "object",
 		Properties: map[string]Property{
-			"action": {Type: "string", Description: "Operation", Enum: []string{"list", "open", "close", "create", "rename", "remove", "set_icon", "random_icon"}},
+			"action": {Type: "string", Description: "Operation", Enum: []string{"list", "recovery_status", "open", "close", "create", "rename", "remove", "set_icon", "random_icon"}},
 			"id":     {Type: "string", Description: "Notebook ID (for open, close, rename, remove, set_icon, random_icon)"},
 			"name":   {Type: "string", Description: "Notebook name (for create, rename)"},
 			"icon":   {Type: "string", Description: "Notebook icon (for set_icon). Emoji hex codepoint like \"1f4ca\", emoji character like \"📊\", custom image path like \"1/custom-icon.png\", or dynamic icon URL like \"api/icon/getDynamicIcon?type=8&color=%23d23f31&content=Scribli&id=xxx\""},
@@ -42,7 +42,7 @@ var NotebookTool = &Tool{
 	OutputSchema: structuredOutputSchema(),
 	EffectScope:  EffectScopeLocal,
 	ActionEffects: mergeEffectMaps(
-		effectMap(ToolEffects{LocalRead: true}, "list"),
+		effectMap(ToolEffects{LocalRead: true}, "list", "recovery_status"),
 		effectMap(ToolEffects{LocalStateWrite: true}, "open", "close"),
 		effectMap(ToolEffects{LocalWrite: true}, "create", "rename", "remove", "set_icon", "random_icon"),
 	),
@@ -56,6 +56,12 @@ func init() {
 func notebookHandler(args map[string]any) (CallToolResult, error) {
 	action, _ := args["action"].(string)
 	switch action {
+	case "recovery_status":
+		status := model.EncryptedNotebookStatus()
+		for _, box := range status["boxes"].([]map[string]any) {
+			box["name"] = redactSensitiveText(box["name"].(string))
+		}
+		return structuredTextResult("Notebook recovery metadata inspected", status), nil
 	case "list":
 		return notebookList(args)
 	case "open":

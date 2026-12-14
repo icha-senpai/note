@@ -531,6 +531,16 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
                 targetItemID: locateParams?.targetItemID || "",
                 targetGroupID: locateParams?.targetGroupID || "",
             });
+            if (response.code || !response.data?.view) {
+                if (isCurrentAVRender(e, renderToken)) {
+                    const message = document.createElement("div");
+                    message.className = "ft__error";
+                    message.textContent = created || snapshot ? window.scribli.languages.databaseNotCaptured :
+                        response.msg || window.scribli.languages.branchUnavailable;
+                    e.firstElementChild.replaceChildren(message);
+                }
+                continue;
+            }
             data = response.data;
         } else {
             data = avData;
@@ -888,6 +898,10 @@ export const refreshAV = (protyle: IProtyle, operation: IOperation) => {
             renderAVAttribute(attrElement.parentElement, attrElement.dataset.nodeId, protyle);
         }
         getAVElements(protyle, avID).forEach((item) => {
+            if (operation.action === "setAttrViewBlockView" && operation.blockID && item.dataset.nodeId !== operation.blockID) return;
+            if (operation.blockID === item.dataset.nodeId && ["setAttrViewBlockView", "addAttrViewView", "duplicateAttrViewView"].includes(operation.action)) {
+                item.setAttribute(Constants.CUSTOM_SY_AV_VIEW, operation.id);
+            }
             item.removeAttribute("data-render");
             if (operation.action === "replaceAttrViewBlock" && operation.retData?.duplicate &&
                 (!operation.blockID || operation.blockID === item.dataset.nodeId) &&

@@ -25,6 +25,12 @@ Scribli is a fork in active cleanup. The Windows desktop path builds and package
 - Ebook bridge workflows: import EPUB into editable Scribli documents, optionally import/export MOBI and AZW/AZW3 through a user-configured local `ebook-convert` executable.
 - Local snapshots, repository history, manual backups, and restore workflows.
 - Side-by-side document comparisons in **File history > Compare**, including earlier versions and local snapshots, without restoring either copy.
+- **Document branches** in the title menu for visual and Markdown proposals, nested moves, conflict resolution and selective acceptance. Drafts stay encrypted locally. Save a checkpoint to include a revision in future snapshots and configured sync. See [review and storage behavior](docs/API-MCP-SURFACE.md#local-document-branches).
+- **Properties and relationships** in the title menu for reusable object types, typed notebook defaults, document and block overrides, computed properties, directional links and metadata history. Save filtered collections and inspect grouped totals across documents or blocks. See [knowledge operations](docs/API-MCP-SURFACE.md#knowledge-properties-and-relationships).
+- **Collection automations** for previewing bulk field changes, reacting to direct property edits and undoing recorded runs. The desktop can set separate [knowledge access levels](docs/API-MCP-SURFACE.md#knowledge-api-access) for HTTP and MCP.
+- **Notebook workspace** for choosing a notebook home, pinning destinations and private branch shortcuts, arranging collection panels and checking for unavailable resources or disconnected documents. See [workspace operations](docs/API-MCP-SURFACE.md#notebook-workspace).
+- **Capture inbox** for taking notes from a document, filing them without changing the original, and reviewing earlier versions. [Capture operations](docs/API-MCP-SURFACE.md#capture-inbox) are also available through HTTP and MCP.
+- **Writing desk** for arranging documents, blocks and captures into manuscripts with live or pinned sections, word goals, editorial notes, citations and Markdown export. See [manuscript operations](docs/API-MCP-SURFACE.md#writing-desk).
 - User-controlled sync through S3, WebDAV, or local-folder providers.
 - Optional local HTTP API, WebSocket UI channel, plugin system, AI provider configuration, and MCP support when enabled or configured by the user.
 

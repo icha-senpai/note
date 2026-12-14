@@ -152,6 +152,8 @@ export class Protyle {
                             }
                             break;
                         case "refreshAttributeView":
+                            document.querySelectorAll("[data-dashboard-live]").forEach(el =>
+                                el.dispatchEvent(new CustomEvent("scribli:dashboardChange", {detail: data.data.id})));
                             Array.from(this.protyle.wysiwyg.element.querySelectorAll(`.av[data-av-id="${data.data.id}"]`)).forEach((item: HTMLElement) => {
                                 item.removeAttribute("data-render");
                                 avRender(item, this.protyle);
@@ -175,6 +177,8 @@ export class Protyle {
                             setFoldById(data.data, this.protyle);
                             break;
                         case "transactions":
+                            document.querySelectorAll("[data-dashboard-live]").forEach(el =>
+                                el.dispatchEvent(new CustomEvent("scribli:dashboardChange")));
                             this.onTransaction(data);
                             break;
                         case "readonly":

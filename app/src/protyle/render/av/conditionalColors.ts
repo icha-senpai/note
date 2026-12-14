@@ -8,6 +8,20 @@ import {openColorPicker} from "../../../util/colorPicker";
 
 const supportedTypes = ["block", "text", "url", "email", "phone", "number", "select", "mSelect", "checkbox", "date", "created", "updated"];
 const dateTypes = ["date", "created", "updated"];
+export const colorRuleSummary = (filter: IAVFilter, fields: Array<{id: string; name: string}>): string => {
+    if (filter.filters?.length) {
+        return `(${filter.filters.map(child => colorRuleSummary(child, fields)).join(filter.combination === "or" ? " OR " : " AND ")})`;
+    }
+    const field = fields.find(f => f.id === filter.column);
+    if (filter.relativeDate2 || filter.value?.date?.hasEndDate || filter.quantifier ||
+        filter.relativeDate && (filter.relativeDate.count !== 0 || filter.relativeDate.direction !== 0 || filter.relativeDate.unit !== 0)) {
+        return `${field?.name || filter.column} ${window.scribli.languages.advancedColorCondition}: ${JSON.stringify(filter)}`;
+    }
+    if (["Is empty", "Is not empty", "Is true", "Is false"].includes(filter.operator)) return `${field?.name || filter.column} ${filter.operator}`;
+    const operand = filter.relativeDate ? window.scribli.languages.today : filter.value?.mSelect?.map(o => o.content).join(", ") || textValue(filter);
+    return `${field?.name || filter.column} ${filter.operator} ${operand}`;
+};
+
 const textValue = (filter: IAVFilter) => {
     const value = filter.value;
     if (!value) { return ""; }
@@ -42,9 +56,23 @@ export const openConditionalColors = async (protyle: IProtyle, blockElement: HTM
     const data = response.data as IAV;
     const fields = getFieldsByData(data).filter(field => supportedTypes.includes(field.type));
     const original = JSON.parse(JSON.stringify(data.view.conditionalColors || [])) as IAVConditionalColor[];
+    editColorRules(fields, original, rules => {
+        transaction(protyle, [{action: "setAttrViewConditionalColors", avID: data.id, blockID: blockElement.dataset.nodeId, viewID: data.viewID, data: rules}],
+            [{action: "setAttrViewConditionalColors", avID: data.id, blockID: blockElement.dataset.nodeId, viewID: data.viewID, data: original}]);
+    });
+};
+
+type ColorField = {id: string; name: string; type: TAVCol; options?: Array<{name: string}>};
+
+export const editColorRules = (available: ColorField[], original: IAVConditionalColor[], save: (rules: IAVConditionalColor[]) => void,
+                              label = window.scribli.languages.save, box?: string) => {
+    const fields = available.filter(field => supportedTypes.includes(field.type));
     const rules = JSON.parse(JSON.stringify(original)) as IAVConditionalColor[];
-    const dialog = new Dialog({title: window.scribli.languages.conditionalColors, width: "min(95vw, 800px)", content: `<div class="b3-dialog__content">
-<div class="av__color-rules"></div><div class="fn__hr"></div><div class="fn__flex"><button type="button" class="b3-button b3-button--outline" data-color-action="add">${window.scribli.languages.addColorRule}</button><span class="fn__flex-1"></span><button type="button" class="b3-button" data-color-action="save">${window.scribli.languages.save}</button></div></div>`});
+    const close = (event: CustomEvent<string>) => { if (event.detail === box) dialog.destroy(); };
+    const dialog = new Dialog({title: window.scribli.languages.conditionalColors, width: "min(95vw, 800px)",
+        destroyCallback: () => window.removeEventListener("scribli:closeNotebook", close), content: `<div class="b3-dialog__content">
+<div class="av__color-rules"></div><div class="fn__hr"></div><div class="fn__flex"><button type="button" class="b3-button b3-button--outline" data-color-action="add">${window.scribli.languages.addColorRule}</button><span class="fn__flex-1"></span><button type="button" class="b3-button" data-color-action="save">${escapeHtml(label)}</button></div></div>`});
+    if (box) window.addEventListener("scribli:closeNotebook", close);
     const list = dialog.element.querySelector<HTMLElement>(".av__color-rules");
     const render = () => {
         list.innerHTML = rules.length ? rules.map((rule, index) => `<div class="av__color-rule" data-index="${index}">
@@ -89,6 +117,10 @@ export const openConditionalColors = async (protyle: IProtyle, blockElement: HTM
                 options.forEach(option => { const item = document.createElement("option"); item.value = option.value; item.textContent = option.name; input.appendChild(item); });
             } else { input = document.createElement("input"); input.type = dateTypes.includes(field?.type) ? "date" : field?.type === "number" ? "number" : "text"; input.className = "b3-text-field"; }
             input.setAttribute("data-color-control", "value"); input.setAttribute("aria-label", window.scribli.languages.value);
+            if (input instanceof HTMLInputElement && (input.type === "number" || input.type === "date")) {
+                input.required = true;
+                if (input.type === "number") input.step = "any";
+            }
             input.value = textValue(rule.filter); wrapper.appendChild(input);
         });
     };
@@ -130,9 +162,11 @@ export const openConditionalColors = async (protyle: IProtyle, blockElement: HTM
         if (!target) { return; }
         const action = target.dataset.colorAction;
         if (action === "save") {
+            for (const input of Array.from(list.querySelectorAll<HTMLInputElement>("input[required]"))) {
+                if (!input.reportValidity()) return;
+            }
             list.querySelectorAll<HTMLElement>("[data-index]").forEach(readRule);
-            transaction(protyle, [{action: "setAttrViewConditionalColors", avID: data.id, blockID: blockElement.dataset.nodeId, viewID: data.viewID, data: rules}],
-                [{action: "setAttrViewConditionalColors", avID: data.id, blockID: blockElement.dataset.nodeId, viewID: data.viewID, data: original}]);
+            save(rules);
             dialog.destroy(); return;
         }
         if (action === "add") {

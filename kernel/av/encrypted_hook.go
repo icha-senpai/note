@@ -5,11 +5,15 @@
 package av
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/icha-senpai/note/kernel/cache"
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/filelock"
 	"github.com/icha-senpai/note/third_party/forks/logging"
@@ -109,6 +113,9 @@ func readAttributeViewData(avID string) ([]byte, error) {
 	if path == "" {
 		return nil, nil
 	}
+	if err := recoverRelationPair(boxID, avID, false); err != nil {
+		return nil, err
+	}
 	data, err := filelock.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -128,6 +135,22 @@ func ReadAttributeViewData(avID string) ([]byte, error) {
 }
 
 func ReadAttributeViewDataInBox(avID, boxID string) ([]byte, error) {
+	if err := recoverRelationPair(boxID, avID, false); err != nil {
+		return nil, err
+	}
+	return readAttributeViewDataInBox(avID, boxID, decryptAVData)
+}
+
+// ReadAttributeViewDataInBoxLocked requires the caller to hold the notebook
+// lifecycle read lock. Do not take a second RLock while a lock is pending.
+func ReadAttributeViewDataInBoxLocked(avID, boxID string) ([]byte, error) {
+	if err := recoverRelationPair(boxID, avID, true); err != nil {
+		return nil, err
+	}
+	return readAttributeViewDataInBox(avID, boxID, decryptAVDataLocked)
+}
+
+func readAttributeViewDataInBox(avID, boxID string, decrypt func(string, string, []byte) ([]byte, error)) ([]byte, error) {
 	path, retBoxID := FindAttributeViewPathInBox(avID, boxID)
 	if path == "" {
 		return nil, nil
@@ -137,7 +160,7 @@ func ReadAttributeViewDataInBox(avID, boxID string) ([]byte, error) {
 		return nil, err
 	}
 	if retBoxID != "" {
-		data, err = decryptAVData(retBoxID, avID, data)
+		data, err = decrypt(retBoxID, avID, data)
 		if err != nil {
 			return nil, err
 		}
@@ -255,6 +278,10 @@ func encryptAVData(boxID, avID string, data []byte) ([]byte, error) {
 		AVLockAcquire(boxID)
 		defer AVLockRelease(boxID)
 	}
+	return encryptAVDataLocked(boxID, avID, data)
+}
+
+func encryptAVDataLocked(boxID, avID string, data []byte) ([]byte, error) {
 	dek, err := AVDEKProvider(boxID)
 	if err != nil {
 		return nil, err
@@ -265,6 +292,47 @@ func encryptAVData(boxID, avID string, data []byte) ([]byte, error) {
 	avKey := util.DeriveSubKey(dek, "scribli/av")
 	aad := avAAD(boxID, avID)
 	return util.EncryptWithAAD(avKey, data, []byte(aad))
+}
+
+// The caller owns the notebook read lock. Do not wait behind a native
+// writer which may itself be waiting to acquire that notebook lock.
+func ReplaceDatabaseLocked(id, box string, before, after []byte) error {
+	lock := &saveStripes[sha256.Sum256([]byte(id))[0]%64]
+	if !lock.TryLock() {
+		return ErrDatabaseChanged
+	}
+	defer lock.Unlock()
+	path, _ := FindAttributeViewPathInBox(id, box)
+	if path == "" || util.IsSymlinkPath(path) {
+		return ErrDatabaseChanged
+	}
+	current, err := ReadAttributeViewDataInBoxLocked(id, box)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, before) {
+		return ErrDatabaseChanged
+	}
+	if _, err = DecodeDatabaseForInspection(after, id); err != nil {
+		return err
+	}
+	if box != "" {
+		if AVDEKProvider == nil {
+			return errors.New("missing encryption context")
+		}
+		after, err = encryptAVDataLocked(box, id, after)
+		if err != nil {
+			return err
+		}
+		if !util.IsCiphertext(after) {
+			return errors.New("missing encryption context")
+		}
+	}
+	if err = filelock.WriteFile(path, after); err != nil {
+		return err
+	}
+	cache.RemoveAVDataInBox(id, box)
+	return nil
 }
 
 func decryptAVData(boxID, avID string, data []byte) ([]byte, error) {

@@ -35,9 +35,11 @@ Verification: frontend typecheck and lint (16 warnings, no errors), 137 frontend
 
 ## Remaining phases
 
+Start document branching now, then interleave the [shared knowledge, notebooks and writing tracks](KNOWLEDGE-ROADMAP.md) with databases. UI, HTTP API and MCP parity applies throughout.
+
 | Phase | Direction |
 | --- | --- |
-| D | Keep databases useful as organizers and extend them for dashboards, reporting and project management. Review chart views, independent calendar start/end fields and rich primary keys. |
+| D | [Full database platform](DATABASE-ROADMAP.md): documents as records, explorer and embedded views, personal application building, historical reporting and full HTTP API/MCP coverage at every checkpoint. |
 | E | MCP results, pagination, write previews and provenance. Only new external connector approved: [ChatGPT and Codex](https://github.com/siyuan-note/siyuan/issues/21695). The parent maintains a [separate plugin](https://github.com/siyuan-note/siyuan-openai-plugin) for local HTTPS/MCP with per-workspace consent and revocation. Adapt to Scribli's local service, not a SiYuan account or hosted relay. No other new hosted connectors. |
 | F | Canvas relationships, shapes and connector styling. |
 | G | Compare encrypted-notebook recovery and lifecycle behavior without replacing Scribli's storage design. |

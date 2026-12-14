@@ -17,6 +17,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -32,7 +33,79 @@ var DatabaseTool = &Tool{
 	InputSchema: ToolSchema{
 		Type: "object",
 		Properties: map[string]Property{
-			"action":             {Type: "string", Description: "Operation", Enum: []string{"create", "search", "get", "render", "keys", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_list", "view_add", "view_remove", "view_update", "view_layout", "view_group", "unused", "clean"}},
+			"includeLinks":    {Type: "boolean", Description: "In describe, return notebook-visible database links with relationship IDs for knowledge get/set/history."},
+			"includeItems":    {Type: "boolean", Description: "Include native item IDs, titles and hierarchies keyed by parent field ID in describe, independent of view filters."},
+			"includeIncoming": {Type: "boolean", Description: "In describe, scan this notebook for fields and views referencing this database. Check incoming.unavailable before interpreting missing references."},
+			"action":          {Type: "string", Description: "describe(notebook, id?) returns supported schema, native revision, fields, views and anchors. memberships(notebook, blockID) lists native records for a document or block. render/history/snapshot return typed cells. render(id, blockID) uses that placement's view. view_select(id, blockID, viewID) changes only that placement. Record forms, project, save_project, report, preview_cells and apply_cells require notebook and id.", Enum: []string{"save_checkpoint", "spatial", "save_spatial_canvas", "save_database_action", "record", "save_record_layout", "preview_record", "apply_record", "save_project", "project", "report", "preview_cells", "apply_cells", "describe", "memberships", "create", "search", "get", "render", "history", "snapshot", "keys", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_list", "view_select", "view_add", "view_remove", "view_update", "view_layout", "view_group", "unused", "clean"}},
+			"checkpointName":  {Type: "string", Description: "save_checkpoint requires notebook, id, checkpointName and live databaseRevision. Retain exact native bytes for report.capture or project.baseline; manage access required."},
+			"spatial": {Type: "object", Description: "Live notebook record graph or offline coordinates. Graph focus accepts a full record ID. Latitude and longitude require numeric field IDs.", Required: []string{"mode"}, Properties: map[string]Property{
+				"mode": {Type: "string", Enum: []string{"graph", "map"}}, "search": {Type: "string"}, "relation": {Type: "string"}, "focus": {Type: "string"}, "depth": {Type: "integer", Description: "1 to 4 hops"}, "latitude": {Type: "string"}, "longitude": {Type: "string"},
+			}},
+			"plan": {Type: "string", Description: "save_spatial_canvas requires the spatial.plan from this channel and identical graph selection"},
+			"databaseAction": {Type: "object", Description: "Save with notebook revision and databaseRevision. Field IDs reference native text, number or checkbox fields.", Required: []string{"name", "trigger", "field", "value"}, Properties: map[string]Property{
+				"id": {Type: "string"}, "name": {Type: "string"}, "trigger": {Type: "string", Enum: []string{"manual", "button"}}, "disabled": {Type: "boolean"}, "field": {Type: "string"}, "matchAny": {Type: "boolean"},
+				"value": {AnyOf: []Property{{Type: "string"}, {Type: "number"}, {Type: "boolean"}}},
+				"filters": {Type: "array", Items: &Property{Type: "object", Required: []string{"field", "op"}, Properties: map[string]Property{
+					"field": {Type: "string"}, "op": {Type: "string", Enum: []string{"eq", "ne", "gt", "gte", "lt", "lte", "contains", "present", "missing", "error"}}, "value": {AnyOf: []Property{{Type: "string"}, {Type: "number"}, {Type: "boolean"}}},
+				}}},
+			}},
+			"databaseRevision": {Type: "string", Description: "For save_record_layout, database.revision from describe, plus top-level notebook revision. Use record with itemID then preview_record and apply_record with itemID, notebook revision and batch."},
+			"recordLayout": {Type: "object", Required: []string{"mode", "sections"}, Properties: map[string]Property{
+				"mode": {Type: "string", Enum: []string{"inline", "dialog", "wide"}},
+				"sections": {Type: "array", Items: &Property{Type: "object", Required: []string{"fields"}, Properties: map[string]Property{
+					"name": {Type: "string"}, "tab": {Type: "string"}, "fields": {Type: "array", Items: &Property{Type: "object", Required: []string{"id"}, Properties: map[string]Property{
+						"id": {Type: "string"}, "required": {Type: "boolean"}, "readOnly": {Type: "boolean"}, "when": {Type: "string", Description: "Unconditional checkbox field ID; missing never matches"}, "unchecked": {Type: "boolean"},
+					}}},
+				}}},
+			}},
+			"revision": {Type: "string", Description: "For save_project: top-level notebook revision from project, plus database revision inside project. Omit project on reads to reuse saved fields."},
+			"project": {Type: "object", Required: []string{"schedule"}, Description: "Schedule field IDs: date schedule, self-relation predecessors, checkbox milestone/completed, text/select owner and numeric hours. Optional baseline capture. Move previews return revision and changes for preview_cells then apply_cells.", Properties: map[string]Property{
+				"schedule": {Type: "string"}, "predecessors": {Type: "string"}, "milestone": {Type: "string"}, "completed": {Type: "string"}, "owner": {Type: "string"}, "hours": {Type: "string"}, "baseline": {Type: "string"},
+				"repeat": {Type: "string", Description: "Text/select field with daily, weekdays, weekly, biweekly, monthly, quarterly or yearly"}, "advance": {Type: "boolean", Description: "With move and revision instead of days: advance one occurrence and reopen completed task"},
+				"move": {Type: "string", Description: "Item ID to shift by calendar days, with revision"}, "revision": {Type: "string"}, "days": {Type: "integer"}, "cascade": {Type: "boolean", Description: "Push overlapping unfinished successors after their latest predecessor"},
+			}},
+			"report": {Type: "object", Description: "All-record pivot; {} discovers captures and count. Row and column are scalar field IDs. Measure is number or checkbox. Only use numeric stats when values > 0. Drill with returned cell ID or total and report revision.", Properties: map[string]Property{
+				"row": {Type: "string"}, "column": {Type: "string"}, "measure": {Type: "string"}, "period": {Type: "string", Enum: []string{"day", "week", "month", "quarter", "year"}},
+				"dateField": {Type: "string", Description: "Date field ID. Inclusive local dates apply to range starts. Compare reports using the same revision and different bounds."}, "from": {Type: "string", Description: "YYYY-MM-DD"}, "through": {Type: "string", Description: "YYYY-MM-DD"},
+				"capture": {Type: "string"}, "revision": {Type: "string"}, "drill": {Type: "string"}, "page": {Type: "integer"},
+			}},
+			"batch": {Type: "object", Required: []string{"revision"}, Properties: map[string]Property{
+				"transfer": {Type: "object", Description: "Use preview_cells to export or inspect CSV/TSV. For update or append, map each column by field ID, itemID, title or empty string to ignore. Repeat with plan through apply_cells.", Required: []string{"mode", "format"}, Properties: map[string]Property{
+					"mode": {Type: "string", Enum: []string{"export", "inspect", "update", "append"}}, "format": {Type: "string", Enum: []string{"csv", "tsv"}}, "data": {Type: "string"},
+					"fields": {Type: "array", Items: &Property{Type: "string"}}, "match": {Type: "string", Description: "Update only: itemID or distinct text, email or number field ID"}, "clearBlank": {Type: "boolean"}, "encoded": {Type: "boolean", Description: "Decode Scribli exported text escapes"},
+				}},
+				"actionID": {Type: "string", Description: "Execute saved action instead of explicit changes. Use preview_cells then apply_cells with plan."}, "itemID": {Type: "string", Description: "Required only for button actions"},
+				"revision": {Type: "string", Description: "Native database revision from describe"},
+				"schema": {Type: "object", Description: "Review a single field change instead of cell edits. Apply and undo require manage. Convert copies to a new field, retaining the original. Validate takes keyID and validation instead of name.", Required: []string{"action"}, Properties: map[string]Property{
+					"action": {Type: "string", Enum: []string{"create", "rename", "convert", "validate", "formula", "colors", "format"}},
+					"viewID": {Type: "string", Description: "Native view ID for colors"},
+					"colors": {Type: "array", Description: "Ordered, first matching rule wins. Use [] to clear this view. Native filter has column, operator and typed value, or combination and filters.", Items: &Property{Type: "object", Required: []string{"id", "enabled", "color", "filter"}, Properties: map[string]Property{
+						"id": {Type: "string"}, "enabled": {Type: "boolean"}, "color": {Type: "string", Description: "#RRGGBB"}, "filter": {Type: "object"},
+					}}},
+					"numberFormat": {Type: "string", Description: "For format with keyID: empty string, commas, percent or supported currency code (USD, EUR etc.)"},
+					"formula":      {Type: "string", Description: "Create with name and type number/text/checkbox, or update with action formula and keyID. Use field(\"ID\"), count(\"relationID\"), choose, coalesce and arithmetic. Preview returns samples."},
+					"validation": {Type: "object", Description: "Replace field rules. Use {} to remove them.", Properties: map[string]Property{
+						"maxLinks":  {Type: "integer", Description: "Maximum links per item on this side of a relation; omit for unlimited."},
+						"hierarchy": {Type: "boolean", Description: "Self-relations only: one optional parent per item, no cycles."},
+						"unique":    {Type: "boolean"}, "minimum": {Type: "number"}, "maximum": {Type: "number"}, "integer": {Type: "boolean"}, "maxLength": {Type: "integer"},
+					}},
+					"name": {Type: "string"}, "keyID": {Type: "string", Description: "Source field for rename or convert"},
+					"newID": {Type: "string", Description: "For create and convert, omit on preview then supply the returned batch.fieldID on apply."},
+					"type":  {Type: "string", Enum: []string{"text", "number", "checkbox", "date", "url", "email", "phone", "select", "mSelect", "rollup"}},
+					"lookup": {Type: "object", Description: "For create with type rollup. Describe the related database for its revision and operators by field ID. Empty operator returns the linked values.", Required: []string{"relationID", "databaseID", "revision", "fieldID", "operator"}, Properties: map[string]Property{
+						"relationID": {Type: "string"}, "databaseID": {Type: "string"}, "revision": {Type: "string"}, "fieldID": {Type: "string"}, "operator": {Type: "string"},
+					}},
+					"options": {Type: "array", Description: "Required only for select or mSelect", Items: &Property{Type: "string"}},
+				}},
+				"plan": {Type: "string", Description: "Required for apply_cells; repeat preview input with its plan"},
+				"undo": {Type: "boolean", Description: "Restore the latest batch at this revision instead of supplying changes"},
+				"changes": {Type: "array", Items: &Property{Type: "object", Required: []string{"itemID", "keyID"}, Properties: map[string]Property{
+					"itemID": {Type: "string"}, "keyID": {Type: "string"}, "clear": {Type: "boolean"}, "value": {Description: "Text, contact string, number, checkbox, existing option names (one for select), or a date range in Unix milliseconds.", OneOf: []Property{{Type: "number"}, {Type: "string"}, {Type: "boolean"}, {Type: "array", Items: &Property{Type: "string"}}, {Type: "object", Required: []string{"start"}, Properties: map[string]Property{"start": {Type: "number"}, "end": {Type: "number"}, "dateOnly": {Type: "boolean"}}}}},
+				}}},
+			}},
+			"notebook":           {Type: "string", Description: "Required for describe and memberships. Use knowledge query with kind database to discover this notebook's references."},
+			"created":            {Type: "string", Description: "History version time in Unix seconds for history. Uncaptured data is unavailable, not live."},
+			"snapshot":           {Type: "string", Description: "Repository index ID for snapshot; returns the saved default view."},
 			"layout":             {Type: "string", Description: "View layout: table/kanban/gallery/calendar (for view_add, view_layout)", Enum: []string{"table", "kanban", "gallery", "calendar"}},
 			"viewID":             {Type: "string", Description: "View ID (for render, item_add, view_remove, view_update)"},
 			"desc":               {Type: "string", Description: "View description (for view_update)"},
@@ -69,26 +142,322 @@ var DatabaseTool = &Tool{
 	OutputSchema: structuredOutputSchema(),
 	EffectScope:  EffectScopeLocal,
 	ActionEffects: mergeEffectMaps(
-		effectMap(ToolEffects{LocalRead: true}, "search", "get", "render", "keys", "view_list", "unused"),
-		effectMap(ToolEffects{LocalWrite: true}, "create", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_add", "view_remove", "view_update", "view_layout", "view_group", "clean"),
+		effectMap(ToolEffects{LocalRead: true}, "spatial", "preview_cells", "project", "record", "preview_record"),
+		effectMap(ToolEffects{LocalWrite: true}, "save_spatial_canvas", "apply_cells", "save_project", "save_record_layout", "apply_record", "save_database_action"),
+		effectMap(ToolEffects{LocalRead: true}, "report", "describe", "memberships", "search", "get", "render", "history", "snapshot", "keys", "view_list", "unused"),
+		effectMap(ToolEffects{LocalWrite: true}, "save_checkpoint", "create", "key_add", "key_remove", "item_add", "item_remove", "item_update", "view_select", "view_add", "view_remove", "view_update", "view_layout", "view_group", "clean"),
 	),
-	Handler: databaseHandler,
+	ContextHandler: databaseHandler,
 }
 
 func init() {
 	register(DatabaseTool)
 }
 
-func databaseHandler(args map[string]any) (CallToolResult, error) {
+func redactDatabaseDelta(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			v[key] = redactDatabaseDelta(item)
+		}
+	case string:
+		return redactSensitiveText(v)
+	case []any:
+		for i, item := range v {
+			v[i] = redactDatabaseDelta(item)
+		}
+	}
+	return value
+}
+
+func redactReport(report *model.DatabaseReport) {
+	if report == nil {
+		return
+	}
+	for i := range report.Checkpoints {
+		report.Checkpoints[i].Name = redactSensitiveText(report.Checkpoints[i].Name)
+	}
+	for i := range report.Cells {
+		c := &report.Cells[i]
+		c.Row.Value = redactDatabaseDelta(c.Row.Value)
+		c.Column.Value = redactDatabaseDelta(c.Column.Value)
+	}
+	for i := range report.Records {
+		rec := &report.Records[i]
+		rec.Title = redactSensitiveText(rec.Title)
+		rec.Error = redactSensitiveText(rec.Error)
+	}
+}
+
+func redactLayout(layout *model.RecordLayout) {
+	if layout == nil {
+		return
+	}
+	for i := range layout.Sections {
+		section := &layout.Sections[i]
+		section.Name = redactSensitiveText(section.Name)
+		section.Tab = redactSensitiveText(section.Tab)
+	}
+}
+
+func redactDatabaseLinks(links []model.DatabaseLink) {
+	for i := range links {
+		link := &links[i]
+		link.FromTitle = redactSensitiveText(link.FromTitle)
+		link.ToTitle = redactSensitiveText(link.ToTitle)
+		link.FieldName = redactSensitiveText(link.FieldName)
+		link.BackName = redactSensitiveText(link.BackName)
+	}
+}
+
+func redactDatabaseAction(a *model.DatabaseAction) {
+	if a == nil {
+		return
+	}
+	a.Name = redactSensitiveText(a.Name)
+	a.Value = redactDatabaseDelta(a.Value)
+	for i := range a.Filters {
+		a.Filters[i].Value = redactDatabaseDelta(a.Filters[i].Value)
+	}
+}
+
+func databaseHandler(ctx context.Context, args map[string]any) (CallToolResult, error) {
+	source := invocationSource(ctx)
 	action, _ := args["action"].(string)
 	switch action {
+	case "record", "preview_record", "apply_record", "save_record_layout", "save_database_action":
+		notebook, _ := args["notebook"].(string)
+		id, _ := args["id"].(string)
+		req := model.KnowledgeRequest{Notebook: notebook, Object: "database:" + id, Action: action}
+		req.ItemID, _ = args["itemID"].(string)
+		req.Revision, _ = args["revision"].(string)
+		req.DatabaseRevision, _ = args["databaseRevision"].(string)
+		for key, dest := range map[string]any{"recordLayout": &req.RecordLayout, "batch": &req.Batch, "databaseAction": &req.DatabaseAction} {
+			data, err := json.Marshal(args[key])
+			if err != nil || json.Unmarshal(data, dest) != nil {
+				return errorResult("invalid " + key), nil
+			}
+		}
+		res, err := model.Knowledge(req, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		out := map[string]any{"action": action, "id": id, "revision": res.Revision}
+		if res.Database != nil {
+			if len(res.Database.Actions) > 0 {
+				redactDatabaseAction(&res.Database.Actions[0])
+				out["databaseAction"] = res.Database.Actions[0]
+			}
+			redactLayout(res.Database.RecordLayout)
+			out["recordLayout"] = res.Database.RecordLayout
+		}
+		if p := res.Record; p != nil {
+			p.Title = redactSensitiveText(p.Title)
+			for i := range p.Buttons {
+				p.Buttons[i].Name = redactSensitiveText(p.Buttons[i].Name)
+			}
+			redactLayout(&p.Layout)
+			redactDatabaseLinks(p.Links)
+			for key, cell := range p.Cells {
+				cell.Value = redactDatabaseDelta(cell.Value)
+				cell.Error = redactSensitiveText(cell.Error)
+				p.Cells[key] = cell
+			}
+			out["record"] = p
+		}
+		if res.Batch != nil {
+			for i := range res.Batch.Changes {
+				d := &res.Batch.Changes[i]
+				d.Before, d.After = redactDatabaseDelta(d.Before), redactDatabaseDelta(d.After)
+			}
+			out["batch"] = res.Batch
+		}
+		return structuredTextResult("database "+action, out), nil
+	case "spatial", "save_spatial_canvas":
+		box, _ := args["notebook"].(string)
+		id, _ := args["id"].(string)
+		plan, _ := args["plan"].(string)
+		var q model.SpatialRequest
+		raw, err := json.Marshal(args["spatial"])
+		if err != nil || json.Unmarshal(raw, &q) != nil {
+			return errorResult("invalid spatial request"), nil
+		}
+		op := action
+		if op == "spatial" {
+			op = "database_spatial"
+		}
+		res, err := model.Knowledge(model.KnowledgeRequest{Action: op, Notebook: box, Object: "database:" + id, Spatial: &q, Plan: plan}, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		view := res.Spatial
+		view.Name = redactSensitiveText(view.Name)
+		for i := range view.Nodes {
+			view.Nodes[i].Title = redactSensitiveText(view.Nodes[i].Title)
+		}
+		redactDatabaseLinks(view.Links)
+		return structuredTextResult("database "+action, map[string]any{"id": id, "action": action, "spatial": view}), nil
+	case "project", "save_project":
+		notebook, _ := args["notebook"].(string)
+		id, _ := args["id"].(string)
+		var project *model.ProjectRequest
+		data, err := json.Marshal(args["project"])
+		if err != nil || json.Unmarshal(data, &project) != nil {
+			return errorResult("invalid project"), nil
+		}
+		revision, _ := args["revision"].(string)
+		op := "database_project"
+		if action == "save_project" {
+			op = action
+		}
+		res, err := model.Knowledge(model.KnowledgeRequest{Action: op, Notebook: notebook, Object: "database:" + id, Project: project, Revision: revision}, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		if action == "save_project" {
+			return structuredTextResult("project saved", map[string]any{"id": id, "action": action, "revision": res.Revision, "project": res.Database.Project}), nil
+		}
+		for i := range res.Project.Checkpoints {
+			res.Project.Checkpoints[i].Name = redactSensitiveText(res.Project.Checkpoints[i].Name)
+		}
+		for _, task := range res.Project.Tasks {
+			task.Title = redactSensitiveText(task.Title)
+			task.Owner = redactSensitiveText(task.Owner)
+		}
+		for _, load := range res.Project.Workload {
+			load.Owner = redactSensitiveText(load.Owner)
+		}
+		return structuredTextResult("database project", map[string]any{"action": action, "id": id, "project": res.Project, "revision": res.Revision}), nil
+	case "save_checkpoint":
+		notebook, _ := args["notebook"].(string)
+		id, _ := args["id"].(string)
+		name, _ := args["checkpointName"].(string)
+		revision, _ := args["databaseRevision"].(string)
+		res, err := model.Knowledge(model.KnowledgeRequest{Action: "save_database_checkpoint", Notebook: notebook, Object: "database:" + id, CheckpointName: name, DatabaseRevision: revision}, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		res.Checkpoint.Name = redactSensitiveText(res.Checkpoint.Name)
+		return structuredTextResult("database checkpoint", map[string]any{"action": action, "id": id, "checkpoint": res.Checkpoint}), nil
+	case "report":
+		notebook, _ := args["notebook"].(string)
+		id, _ := args["id"].(string)
+		var report model.ReportRequest
+		data, err := json.Marshal(args["report"])
+		if err != nil || json.Unmarshal(data, &report) != nil {
+			return errorResult("invalid report"), nil
+		}
+		res, err := model.Knowledge(model.KnowledgeRequest{Action: "database_report", Notebook: notebook, Object: "database:" + id, Report: &report}, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		redactReport(res.Report)
+		return structuredTextResult("database report", map[string]any{"action": action, "id": id, "report": res.Report}), nil
+	case "preview_cells", "apply_cells":
+		notebook, _ := args["notebook"].(string)
+		id, _ := args["id"].(string)
+		data, err := json.Marshal(args["batch"])
+		var batch model.DatabaseBatch
+		if err != nil || json.Unmarshal(data, &batch) != nil {
+			return errorResult("invalid database batch"), nil
+		}
+		res, err := model.Knowledge(model.KnowledgeRequest{Action: action, Notebook: notebook, Object: "database:" + strings.TrimPrefix(id, "database:"), Batch: &batch}, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		if t := res.Batch.Transfer; t != nil {
+			if redactSensitiveText(t.Data) != t.Data {
+				return errorResult("export contains sensitive text; review locally"), nil
+			}
+			for i, h := range t.Headers {
+				t.Headers[i] = redactSensitiveText(h)
+			}
+		}
+		for i := range res.Batch.Samples {
+			sample := &res.Batch.Samples[i]
+			sample.Value = redactDatabaseDelta(sample.Value)
+		}
+		for i := range res.Batch.Changes {
+			d := &res.Batch.Changes[i]
+			d.Before = redactDatabaseDelta(d.Before)
+			d.After = redactDatabaseDelta(d.After)
+		}
+		return structuredTextResult(fmt.Sprintf("%s: %d cells", action, len(res.Batch.Changes)), map[string]any{"action": action, "id": id, "batch": res.Batch}), nil
+	case "describe", "memberships":
+		notebook, _ := args["notebook"].(string)
+		req := model.KnowledgeRequest{Action: "describe_database", Notebook: notebook}
+		req.IncludeItems, _ = args["includeItems"].(bool)
+		req.IncludeLinks, _ = args["includeLinks"].(bool)
+		req.IncludeIncoming, _ = args["includeIncoming"].(bool)
+		if action == "memberships" {
+			req.Action = action
+			req.Object, _ = args["blockID"].(string)
+			if req.Object == "" {
+				return errorResult("blockID required"), nil
+			}
+		} else if id, _ := args["id"].(string); id != "" {
+			req.Object = "database:" + strings.TrimPrefix(id, "database:")
+		}
+		res, err := model.Knowledge(req, source)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		for i := range res.Objects {
+			res.Objects[i].Title = redactSensitiveText(res.Objects[i].Title)
+		}
+		if db := res.Database; db != nil {
+			db.Name = redactSensitiveText(db.Name)
+			redactDatabaseLinks(db.Links)
+			redactLayout(db.RecordLayout)
+			for i := range db.Actions {
+				redactDatabaseAction(&db.Actions[i])
+			}
+			if db.Incoming != nil {
+				for i := range db.Incoming.References {
+					ref := &db.Incoming.References[i]
+					ref.SourceName = redactSensitiveText(ref.SourceName)
+					ref.OwnerName = redactSensitiveText(ref.OwnerName)
+				}
+			}
+			for i := range db.Items {
+				db.Items[i].Title = redactSensitiveText(db.Items[i].Title)
+			}
+			for i := range db.Views {
+				db.Views[i].Name = redactSensitiveText(db.Views[i].Name)
+				if rules := db.Views[i].ConditionalColors; len(rules) > 0 {
+					data, err := json.Marshal(rules)
+					var values []any
+					if err != nil || json.Unmarshal(data, &values) != nil {
+						return errorResult("invalid color rules"), nil
+					}
+					data, err = json.Marshal(redactDatabaseDelta(values))
+					if err != nil || json.Unmarshal(data, &db.Views[i].ConditionalColors) != nil {
+						return errorResult("invalid color rules"), nil
+					}
+				}
+			}
+			for _, field := range db.Fields {
+				field.Name = redactSensitiveText(field.Name)
+				field.Desc = redactSensitiveText(field.Desc)
+				field.Template = redactSensitiveText(field.Template)
+				field.Formula = redactSensitiveText(field.Formula)
+				field.Icon = redactSensitiveText(field.Icon)
+				for _, option := range field.Options {
+					if option != nil {
+						option.Name = redactSensitiveText(option.Name)
+						option.Desc = redactSensitiveText(option.Desc)
+					}
+				}
+			}
+		}
+		return structuredTextResult("database "+action, map[string]any{"action": action, "notebook": notebook, "database": res.Database, "objects": res.Objects, "total": res.Total, "revision": res.Revision}), nil
 	case "create":
 		return databaseCreate(args)
 	case "search":
 		return databaseSearch(args)
 	case "get":
 		return databaseGet(args)
-	case "render":
+	case "render", "history", "snapshot":
 		return databaseRender(args)
 	case "keys":
 		return databaseKeys(args)
@@ -104,6 +473,14 @@ func databaseHandler(args map[string]any) (CallToolResult, error) {
 		return databaseItemUpdate(args)
 	case "view_list":
 		return databaseViewList(args)
+	case "view_select":
+		id, _ := args["id"].(string)
+		blockID, _ := args["blockID"].(string)
+		viewID, _ := args["viewID"].(string)
+		if err := model.SetDatabaseBlockView(blockID, id, viewID); err != nil {
+			return errorResult(err.Error()), nil
+		}
+		return structuredTextResult("placement view selected", map[string]any{"action": action, "id": id, "blockID": blockID, "viewID": viewID}), nil
 	case "view_add":
 		return databaseViewAdd(args)
 	case "view_remove":
@@ -120,7 +497,7 @@ func databaseHandler(args map[string]any) (CallToolResult, error) {
 		return databaseClean(args)
 	}
 	return CallToolResult{
-		Content: []ContentItem{{Type: "text", Text: "unknown action '" + action + "', expected one of: [create, search, get, render, keys, key_add, key_remove, item_add, item_remove, item_update, view_list, view_add, view_remove, view_update, view_layout, view_group, unused, clean]"}},
+		Content: []ContentItem{{Type: "text", Text: "unknown database action; see the database tool action list"}},
 		IsError: true,
 	}, nil
 }
@@ -179,26 +556,14 @@ func databaseViewAdd(args map[string]any) (CallToolResult, error) {
 	}
 
 	layout, _ := args["layout"].(string)
-	var view *av.View
-	switch av.LayoutType(layout) {
-	case av.LayoutTypeKanban:
-		view = av.NewKanbanView()
-	case av.LayoutTypeGallery:
-		view = av.NewGalleryView()
-	case av.LayoutTypeCalendar:
-		view = av.NewTableView()
-		view.LayoutType = av.LayoutTypeCalendar
-		view.Table = nil
-		view.Calendar = &av.CalendarConfig{}
-		view.Name = av.GetAttributeViewI18n("calendar")
-	default:
-		view = av.NewTableView()
+	view, err := model.AppendDatabaseView(attrView, ast.NewNodeID(), av.LayoutType(layout))
+	if err != nil {
+		return errorResult(err.Error()), nil
 	}
 	if name, _ := args["name"].(string); strings.TrimSpace(name) != "" {
 		view.Name = strings.TrimSpace(name)
 	}
 
-	attrView.Views = append(attrView.Views, view)
 	if attrView.ViewID == "" {
 		attrView.ViewID = view.ID
 	}
@@ -518,32 +883,63 @@ func databaseRender(args map[string]any) (CallToolResult, error) {
 		pageSize = int(v)
 	}
 
-	viewable, _, err := model.RenderAttributeView("", id, viewID, query, page, pageSize, nil, false, false)
+	if page < 1 || pageSize < 1 || pageSize > 10000 {
+		return errorResult("invalid page or page size"), nil
+	}
+	action, _ := args["action"].(string)
+	var viewable av.Viewable
+	var db *av.AttributeView
+	var err error
+	switch action {
+	case "history":
+		created, _ := args["created"].(string)
+		if created == "" {
+			return errorResult("created is required"), nil
+		}
+		viewable, db, err = model.RenderHistoryAttributeView("", id, viewID, query, page, pageSize, nil, created)
+	case "snapshot":
+		snapshot, _ := args["snapshot"].(string)
+		if snapshot == "" {
+			return errorResult("snapshot is required"), nil
+		}
+		if viewID != "" || query != "" || args["page"] != nil || args["pageSize"] != nil {
+			return errorResult("snapshot returns the saved default view without paging options"), nil
+		}
+		pageSize = -1
+		viewable, db, err = model.RenderRepoSnapshotAttributeView(snapshot, id)
+	default:
+		if blockID, _ := args["blockID"].(string); blockID != "" {
+			viewable, db, err = model.PreviewDatabasePlacement(blockID, id, viewID, query, page, pageSize)
+		} else {
+			viewable, db, err = model.PreviewDatabase(id, viewID, query, page, pageSize)
+		}
+	}
 	if err != nil {
 		return CallToolResult{Content: []ContentItem{{Type: "text", Text: "render failed: " + err.Error()}}, IsError: true}, nil
 	}
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Attribute View Render (page %d):\n\n", page))
-	if viewable != nil {
-		if table, ok := viewable.(*av.Table); ok {
-			for _, row := range table.Rows {
-				vals := make([]string, 0, len(row.Cells))
-				for _, cell := range row.Cells {
-					vals = append(vals, maybeRedactSensitiveText(args, databaseCellDisplay(cell.Value)))
-				}
-				sb.WriteString(strings.Join(vals, " | ") + "\n")
-			}
+	rows := databaseRenderedRows(args, viewable)
+	for _, row := range rows {
+		var values []string
+		for _, cell := range row["cells"].([]map[string]any) {
+			values = append(values, cell["value"].(string))
 		}
+		sb.WriteString(strings.Join(values, " | ") + "\n")
+	}
+	if viewable != nil {
+		viewID = viewable.GetID()
 	}
 	return structuredTextResult(sb.String(), map[string]any{
-		"action":   "render",
+		"action": action,
+		"spec":   db.Spec, "layout": viewable.GetType(),
 		"id":       id,
 		"viewID":   viewID,
-		"query":    query,
+		"query":    maybeRedactSensitiveText(args, query),
 		"page":     page,
 		"pageSize": pageSize,
-		"rows":     databaseRenderedRows(args, viewable),
+		"rows":     rows,
 	}), nil
 }
 
@@ -634,7 +1030,10 @@ func databaseItemAdd(args map[string]any) (CallToolResult, error) {
 	if v, ok := args["ignoreDefaultFill"].(bool); ok {
 		ignoreFill = v
 	}
-	src := map[string]any{"isDetached": isDetached}
+	if !isDetached && !ast.IsNodeIDPattern(blockID) {
+		return errorResult("invalid bound block ID"), nil
+	}
+	src := map[string]any{"isDetached": isDetached, "itemID": ast.NewNodeID()}
 	if blockID != "" {
 		src["id"] = blockID
 	}
@@ -647,6 +1046,7 @@ func databaseItemAdd(args map[string]any) (CallToolResult, error) {
 	}
 	model.ReloadAttrView(id)
 	return structuredTextResult("item added", map[string]any{
+		"itemID":   src["itemID"],
 		"action":   "item_add",
 		"id":       id,
 		"blockID":  blockID,
@@ -786,29 +1186,124 @@ func databaseViewSummaries(attrView *av.AttributeView) []map[string]any {
 }
 
 func databaseRenderedRows(args map[string]any, viewable av.Viewable) []map[string]any {
-	table, ok := viewable.(*av.Table)
-	if !ok || table == nil {
-		return []map[string]any{}
-	}
-	rows := make([]map[string]any, 0, len(table.Rows))
-	for _, row := range table.Rows {
-		if row == nil {
-			continue
+	rows := []map[string]any{}
+	var visit func(av.Viewable, string)
+	visit = func(v av.Viewable, group string) {
+		var base *av.BaseInstance
+		switch view := v.(type) {
+		case *av.Table:
+			base = view.BaseInstance
+		case *av.Gallery:
+			base = view.BaseInstance
+		case *av.Kanban:
+			base = view.BaseInstance
+		default:
+			return
 		}
-		cells := make([]map[string]any, 0, len(row.Cells))
-		for _, cell := range row.Cells {
-			if cell == nil {
-				continue
+		if base != nil && len(base.Groups) > 0 {
+			for _, child := range base.Groups {
+				if child != nil {
+					visit(child, child.GetID())
+				}
 			}
-			cells = append(cells, map[string]any{
-				"keyID":     cell.ID,
-				"valueType": string(cell.ValueType),
-				"value":     maybeRedactSensitiveText(args, databaseCellDisplay(cell.Value)),
-			})
+			return
 		}
-		rows = append(rows, map[string]any{"id": row.ID, "cells": cells})
+		collection, ok := v.(av.Collection)
+		if !ok {
+			return
+		}
+		fields := collection.GetFields()
+		for _, item := range collection.GetItems() {
+			values := map[string]*av.Value{}
+			for _, value := range item.GetValues() {
+				if value != nil {
+					values[value.KeyID] = value
+				}
+			}
+			cells := make([]map[string]any, 0, len(fields))
+			for _, field := range fields {
+				key := field.GetID()
+				value := values[key]
+				cell := map[string]any{"keyID": key, "valueType": string(field.GetType()), "value": maybeRedactSensitiveText(args, databaseCellDisplay(value)), "typed": databaseTypedValue(args, value)}
+				if value != nil && value.Computed {
+					cell["computed"] = true
+					if value.FormulaEmpty {
+						cell["typed"] = nil
+						cell["value"] = ""
+					}
+					if value.FormulaError != "" {
+						cell["error"] = value.FormulaError
+					}
+				}
+				cells = append(cells, cell)
+			}
+			row := map[string]any{"id": item.GetID(), "cells": cells}
+			if base != nil && base.ItemColors[item.GetID()] != "" {
+				row["color"] = base.ItemColors[item.GetID()]
+			}
+			if group != "" {
+				row["groupID"] = group
+			}
+			if primary := item.GetBlockValue(); primary != nil {
+				row["detached"] = primary.IsDetached
+				if !primary.IsDetached && primary.Block != nil {
+					row["blockID"] = primary.Block.ID
+				}
+			}
+			rows = append(rows, row)
+		}
 	}
+	visit(viewable, "")
 	return rows
+}
+
+func databaseTypedValue(args map[string]any, v *av.Value) any {
+	if v == nil {
+		return nil
+	}
+	switch v.Type {
+	case av.KeyTypeRollup:
+		values := []any{}
+		if v.Rollup != nil {
+			for _, item := range v.Rollup.Contents {
+				if item != nil && item.Type != av.KeyTypeRollup {
+					values = append(values, databaseTypedValue(args, item))
+				}
+			}
+		}
+		return values
+	case av.KeyTypeNumber:
+		if v.Number != nil && v.Number.IsNotEmpty {
+			return v.Number.Content
+		}
+	case av.KeyTypeCheckbox:
+		if v.Checkbox != nil {
+			return v.Checkbox.Checked
+		}
+	case av.KeyTypeDate:
+		if v.Date != nil && v.Date.IsNotEmpty {
+			ret := map[string]any{"start": v.Date.Content, "dateOnly": v.Date.IsNotTime}
+			if v.Date.HasEndDate && v.Date.IsNotEmpty2 {
+				ret["end"] = v.Date.Content2
+			}
+			return ret
+		}
+	case av.KeyTypeRelation:
+		if v.Relation != nil {
+			return v.Relation.BlockIDs
+		}
+	case av.KeyTypeSelect, av.KeyTypeMSelect:
+		options := []string{}
+		for _, o := range v.MSelect {
+			if o != nil {
+				options = append(options, maybeRedactSensitiveText(args, o.Content))
+			}
+		}
+		return options
+	default:
+		return maybeRedactSensitiveText(args, v.String(false))
+	}
+	return nil
 }
 
 func databaseUnusedSearchMatches(keyword string, seen map[string]bool) []map[string]any {

@@ -33,11 +33,14 @@ import (
 )
 
 type Value struct {
-	ID         string  `json:"id,omitempty"`
-	KeyID      string  `json:"keyID,omitempty"`
-	BlockID    string  `json:"blockID,omitempty"`
-	Type       KeyType `json:"type,omitempty"`
-	IsDetached bool    `json:"isDetached,omitempty"`
+	Computed     bool    `json:"computed,omitempty"`
+	FormulaError string  `json:"formulaError,omitempty"`
+	FormulaEmpty bool    `json:"formulaEmpty,omitempty"`
+	ID           string  `json:"id,omitempty"`
+	KeyID        string  `json:"keyID,omitempty"`
+	BlockID      string  `json:"blockID,omitempty"`
+	Type         KeyType `json:"type,omitempty"`
+	IsDetached   bool    `json:"isDetached,omitempty"`
 
 	CreatedAt int64 `json:"createdAt,omitempty"`
 	UpdatedAt int64 `json:"updatedAt,omitempty"`
@@ -304,7 +307,7 @@ func (value *Value) IsBlank() bool {
 }
 
 func (value *Value) IsEmpty() bool {
-	if nil == value {
+	if nil == value || value.FormulaEmpty {
 		return true
 	}
 
@@ -836,8 +839,9 @@ type ValueCheckbox struct {
 }
 
 type ValueRelation struct {
-	BlockIDs []string `json:"blockIDs"`
-	Contents []*Value `json:"contents"`
+	EdgeIDs  map[string]string `json:"scribliEdgeIDs,omitempty"`
+	BlockIDs []string          `json:"blockIDs"`
+	Contents []*Value          `json:"contents"`
 }
 
 type ValueRollup struct {
@@ -866,12 +870,18 @@ func (r *ValueRollup) BuildContents(keyValues []*KeyValues, destKey *Key, relati
 			continue
 		}
 
+		content := destVal.Clone()
 		if KeyTypeNumber == destKey.Type {
-			destVal.Number.Format = destKey.NumberFormat
-			destVal.Number.FormatNumber()
+			if !content.Number.IsNotEmpty && calc != nil {
+				switch calc.Operator {
+				case CalcOperatorSum, CalcOperatorAverage, CalcOperatorMedian, CalcOperatorMin, CalcOperatorMax, CalcOperatorRange:
+					continue
+				}
+			}
+			content.Number.Format = destKey.NumberFormat
+			content.Number.FormatNumber()
 		}
-
-		r.Contents = append(r.Contents, destVal.Clone())
+		r.Contents = append(r.Contents, content)
 	}
 
 	r.calcContents(calc, destKey)
@@ -1092,6 +1102,9 @@ func (r *ValueRollup) calcContents(calc *RollupCalc, destKey *Key) {
 		}
 	case CalcOperatorRange:
 		if 2 > len(r.Contents) {
+			if len(r.Contents) == 1 && destKey.Type == KeyTypeNumber && r.Contents[0].Number != nil && r.Contents[0].Number.IsNotEmpty {
+				r.Contents = []*Value{{Type: KeyTypeNumber, Number: NewFormattedValueNumber(0, destKey.NumberFormat)}}
+			}
 			return
 		}
 
@@ -1323,7 +1336,7 @@ func (r *ValueRollup) calcContents(calc *RollupCalc, destKey *Key) {
 			}
 		}
 		if 0 < len(r.Contents) {
-			r.Contents = []*Value{{Type: KeyTypeNumber, Number: NewFormattedValueNumber(float64(countChecked*100/len(r.Contents)), NumberFormatNone)}}
+			r.Contents = []*Value{{Type: KeyTypeNumber, Number: NewFormattedValueNumber(float64(countChecked)*100/float64(len(r.Contents)), NumberFormatNone)}}
 		}
 	case CalcOperatorPercentUnchecked:
 		countUnchecked := 0
@@ -1335,7 +1348,7 @@ func (r *ValueRollup) calcContents(calc *RollupCalc, destKey *Key) {
 			}
 		}
 		if 0 < len(r.Contents) {
-			r.Contents = []*Value{{Type: KeyTypeNumber, Number: NewFormattedValueNumber(float64(countUnchecked*100/len(r.Contents)), NumberFormatNone)}}
+			r.Contents = []*Value{{Type: KeyTypeNumber, Number: NewFormattedValueNumber(float64(countUnchecked)*100/float64(len(r.Contents)), NumberFormatNone)}}
 		}
 	}
 }

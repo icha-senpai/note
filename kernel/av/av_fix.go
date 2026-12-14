@@ -24,7 +24,9 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 )
 
-const CurrentSpec = 6
+const PresentationSpec = 6
+const ValidationSpec = 7
+const CurrentSpec = 8
 
 const MaxFilterNestingDepth = 3
 
@@ -38,11 +40,26 @@ func UpgradeSpec(av *AttributeView) {
 	upgradeSpec3(av)
 	upgradeSpec4(av)
 	upgradeSpec5(av)
+	for _, column := range av.KeyValues {
+		if column.Key != nil && column.Key.Formula != "" {
+			av.Spec = CurrentSpec
+			return
+		}
+	}
+	if av.Spec >= ValidationSpec {
+		return
+	}
+	for _, column := range av.KeyValues {
+		if column.Key != nil && column.Key.Validation != nil {
+			av.Spec = ValidationSpec
+			return
+		}
+	}
 	for _, values := range av.KeyValues {
 		if values.Key != nil {
 			for _, option := range values.Key.Options {
 				if option != nil && conditionalColorPattern.MatchString(option.Color) {
-					av.Spec = 6
+					av.Spec = PresentationSpec
 					return
 				}
 			}
@@ -51,7 +68,7 @@ func UpgradeSpec(av *AttributeView) {
 	// Only databases using the new stored presentation need the compatibility barrier.
 	for _, view := range av.Views {
 		if view.LayoutType == LayoutTypeCalendar || len(view.ConditionalColors) > 0 {
-			av.Spec = 6
+			av.Spec = PresentationSpec
 			break
 		}
 	}

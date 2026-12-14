@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/icha-senpai/note/kernel/model"
 	"github.com/icha-senpai/note/kernel/util"
 )
 
@@ -170,12 +171,46 @@ func TestCanvasToolCreateAndEmbedDoesNotWriteWhenEmbedTargetMissing(t *testing.T
 		t.Fatalf("unexpected error result: %#v", result.Content)
 	}
 
-	path, err := canvasFilePath(canvasID)
+	path, err := model.CanvasStorage("").Path(canvasID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("canvas file should not be written on embed failure, stat err=%v", err)
+	}
+}
+
+func TestCanvasStyleConcurrentChanges(t *testing.T) {
+	old := util.DataDir
+	util.DataDir = t.TempDir()
+	t.Cleanup(func() { util.DataDir = old })
+	created, err := canvasHandler(map[string]any{"action": "create"})
+	if err != nil || created.IsError {
+		t.Fatal(err, created)
+	}
+	id := created.StructuredContent.(map[string]any)["id"]
+	added, err := canvasHandler(map[string]any{"action": "add_node", "id": id, "node": map[string]any{"text": "Review"}})
+	if err != nil || added.IsError {
+		t.Fatal(err, added)
+	}
+	data := added.StructuredContent.(map[string]any)
+	node := data["node"].(map[string]any)["id"]
+	if node == nil || node == "" {
+		t.Fatal("missing generated node ID")
+	}
+	run := func(style map[string]any) bool {
+		r, e := canvasHandler(map[string]any{"action": "style", "id": id, "revision": data["revision"], "style": style})
+		return e == nil && !r.IsError
+	}
+	if run(map[string]any{"node": node, "shape": "round", "stroke": "dotted"}) {
+		t.Fatal("mixed node and edge properties accepted")
+	}
+	results := make(chan bool, 2)
+	for _, shape := range []string{"diamond", "ellipse"} {
+		go func() { results <- run(map[string]any{"node": node, "shape": shape}) }()
+	}
+	if <-results == <-results {
+		t.Fatal("expected exactly one writer to succeed")
 	}
 }
 

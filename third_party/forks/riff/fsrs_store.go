@@ -112,9 +112,12 @@ func (store *FSRSStore) GetCardsByBlockIDs(blockIDs []string) (ret []Card) {
 	store.lock.Lock()
 	defer store.lock.Unlock()
 
-	blockIDs = gulu.Str.RemoveDuplicatedElem(blockIDs)
+	wanted := make(map[string]bool, len(blockIDs))
+	for _, id := range blockIDs {
+		wanted[id] = true
+	}
 	for _, card := range store.cards {
-		if gulu.Str.Contains(card.BlockID(), blockIDs) {
+		if wanted[card.BlockID()] {
 			ret = append(ret, card)
 		}
 	}

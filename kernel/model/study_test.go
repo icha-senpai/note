@@ -1,0 +1,552 @@
+// Scribli - Refactor your thinking
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package model
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/icha-senpai/note/kernel/conf"
+	"github.com/icha-senpai/note/kernel/util"
+	"github.com/icha-senpai/note/third_party/forks/dejavu"
+	"github.com/icha-senpai/note/third_party/forks/dejavu/cloud"
+	"github.com/icha-senpai/note/third_party/forks/eventbus"
+	"github.com/icha-senpai/note/third_party/forks/lute/ast"
+	"github.com/icha-senpai/note/third_party/forks/riff"
+)
+
+func TestStudyBackupRollbackAndLegacySync(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Preserved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ast.NewNodeID()
+	d.AddCard(id, f.childID)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	run := func(req StudyRequest) *StudyResult {
+		t.Helper()
+		res, e := Study(req)
+		if e != nil {
+			t.Fatal(req.Action, e)
+		}
+		return res
+	}
+	first := run(StudyRequest{Action: "inventory"})
+	b := run(StudyRequest{Action: "backup", Name: "Before review", Revision: first.Revision}).Backup
+	if b.Cards != 1 || b.Reviews != 0 {
+		t.Fatal(b)
+	}
+	// A legacy writer knows only the native deck, cards and monthly logs.
+	legacy, err := riff.LoadDeck(getRiffDir(), d.ID, Conf.Flashcard.RequestRetention, Conf.Flashcard.MaximumInterval, Conf.Flashcard.Weights)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := legacy.Review(id, riff.Good)
+	if err = legacy.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err = legacy.SaveLog(log); err != nil {
+		t.Fatal(err)
+	}
+	LoadFlashcards()
+	now := run(StudyRequest{Action: "inventory"})
+	req := StudyRequest{Action: "preview_restore", Revision: now.Revision, BackupID: b.ID}
+	plan := run(req)
+	if plan.ChangedSchedules != 1 || now.StoredReviews != 1 {
+		t.Fatal(plan)
+	}
+	req.Action, req.Plan = "restore", plan.Plan
+	after := run(req)
+	if after.Revision != first.Revision || after.Previous.Revision != now.Revision || Decks[d.ID].GetCard(id).GetReps() != 0 {
+		t.Fatal("rollback did not restore baseline")
+	}
+	if _, e := Study(req); e == nil {
+		t.Fatal("accepted stale restore")
+	}
+	req = StudyRequest{Action: "preview_restore", Revision: first.Revision, BackupID: after.Previous.ID}
+	req.Plan = run(req).Plan
+	req.Action = "restore"
+	if back := run(req); back.Revision != now.Revision || back.StoredReviews != 1 || Decks[d.ID].GetCard(id).GetReps() != 1 {
+		t.Fatal("lost review on undo")
+	}
+	remote := t.TempDir()
+	ctx := map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToNone}
+	repository := func(data, device string) *dejavu.Repo {
+		base := t.TempDir()
+		provider := cloud.NewLocal(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "main", Local: &cloud.ConfLocal{Endpoint: remote}}})
+		repo, e := dejavu.NewRepo(data, filepath.Join(base, "repo"), filepath.Join(base, "history"), filepath.Join(base, "temp"), device, "test", "windows", bytes.Repeat([]byte{3}, 32), nil, provider)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = repo.Index("Study", true, ctx); e != nil {
+			t.Fatal(e)
+		}
+		return repo
+	}
+	sender := repository(util.DataDir, "study")
+	up, e := sender.PreviewSync(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = sender.SyncUploadChecked(ctx, up); e != nil {
+		t.Fatal(e)
+	}
+	dest := t.TempDir()
+	dir := filepath.Join(dest, "storage", "riff")
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	seed, e := os.ReadFile(filepath.Join(getRiffDir(), d.ID+".deck"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, d.ID+".deck"), seed, 0600); e != nil {
+		t.Fatal(e)
+	}
+	receiver := repository(dest, "legacy")
+	down, e := receiver.PreviewSync(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e = receiver.SyncDownloadChecked(ctx, down); e != nil {
+		t.Fatal(e)
+	}
+	_, synced, e := readStudyFiles(dir, true)
+	if e != nil || synced != now.Revision {
+		t.Fatal("legacy sync lost study data", e)
+	}
+	received, e := riff.LoadDeck(dir, d.ID, Conf.Flashcard.RequestRetention, Conf.Flashcard.MaximumInterval, Conf.Flashcard.Weights)
+	if e != nil || received.GetCard(id).GetReps() != 1 {
+		t.Fatal("legacy reader lost schedule", e)
+	}
+	if e = os.WriteFile(filepath.Join(studyBackupDir(), b.ID, "riff", d.ID+".cards"), []byte("damaged"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = Study(StudyRequest{Action: "preview_restore", Revision: now.Revision, BackupID: b.ID}); e == nil {
+		t.Fatal("accepted damaged backup")
+	}
+	if run(StudyRequest{Action: "inventory"}).Revision != now.Revision {
+		t.Fatal("damaged backup affected live files")
+	}
+}
+
+func TestStudyMembershipRollbackAndReset(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ast.NewNodeID()
+	d.AddCard(id, f.childID)
+	log := d.Review(id, riff.Good)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.SaveLog(log); err != nil {
+		t.Fatal(err)
+	}
+	_, baseline, err := studyFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(util.DataDir, f.box.ID, f.sourcePath)
+	before, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if _, rev, e := studyFiles(); e != nil || rev != baseline {
+			t.Fatal("study files changed", e)
+		}
+		if data, e := os.ReadFile(source); e != nil || !bytes.Equal(before, data) {
+			t.Fatal("source changed", e)
+		}
+		if card := Decks[d.ID].GetCard(id); card == nil || card.GetReps() != 1 {
+			t.Fatal("reviewed card lost in memory")
+		}
+		if _, e := os.Stat(studyJournalPath()); !os.IsNotExist(e) {
+			t.Fatal("pending recovery", e)
+		}
+	}
+	remove := &Operation{Action: "removeFlashcards", BlockIDs: []string{f.childID}, DeckID: d.ID}
+	add := &Operation{Action: "addFlashcards", BlockIDs: []string{f.sourceID}, DeckID: d.ID}
+	bad := &Operation{Action: "addFlashcards", BlockIDs: []string{ast.NewNodeID()}, DeckID: d.ID}
+	if err = PerformTxSync(&Transaction{DoOperations: []*Operation{remove, add, bad}}); err == nil {
+		t.Fatal("missing source accepted")
+	}
+	check()
+	if runtime.GOOS == "windows" {
+		// Windows denies replacement of this open file after the document
+		// and .cards writes have succeeded.
+		held, e := os.Open(filepath.Join(getRiffDir(), d.ID+".deck"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		time.Sleep(3 * time.Millisecond)
+		err = PerformTxSync(&Transaction{DoOperations: []*Operation{remove, add}})
+		held.Close()
+		if err == nil {
+			t.Fatal("expected a sharing violation")
+		}
+		check()
+	}
+	tx := &Transaction{m: &sync.Mutex{}}
+	if err = tx.begin(); err != nil {
+		t.Fatal(err)
+	}
+	if e := tx.doAddFlashcards(add); e != nil {
+		tx.rollback()
+		t.Fatal(e)
+	}
+	if err = tx.study.install(); err != nil {
+		tx.rollback()
+		t.Fatal(err)
+	}
+	// Restart after all replacements but before the commit marker.
+	tx.study.journaled = false
+	tx.rollback()
+	LoadFlashcards()
+	check()
+	if err = ResetFlashcards("deck", d.ID, d.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Study(StudyRequest{Action: "history", CardID: id})
+	if err != nil || len(got.Reviews) != 1 || got.Reviews[0].ID != log.ID || Decks[d.ID].GetCard(id).GetReps() != 0 {
+		t.Fatal("reset detached history", err)
+	}
+	if data, e := os.ReadFile(source); e != nil || !bytes.Equal(before, data) {
+		t.Fatal("reset rewrote document", e)
+	}
+	tx = &Transaction{m: &sync.Mutex{}}
+	if err = tx.begin(); err != nil {
+		t.Fatal(err)
+	}
+	if e := tx.doAddFlashcards(add); e != nil {
+		tx.rollback()
+		t.Fatal(e)
+	}
+	if err = tx.study.install(); err != nil {
+		tx.rollback()
+		t.Fatal(err)
+	}
+	competing := append(bytes.Clone(before), '\n')
+	if err = os.WriteFile(source, competing, 0600); err != nil {
+		tx.rollback()
+		t.Fatal(err)
+	}
+	if err = tx.study.finalize(); err == nil {
+		t.Fatal("committed over competing edit")
+	}
+	tx.rollback()
+	if err = recoverStudyMutation(); err == nil {
+		t.Fatal("ignored recovery conflict")
+	}
+	if data, e := os.ReadFile(source); e != nil || !bytes.Equal(competing, data) {
+		t.Fatal("overwrote competing edit", e)
+	}
+	if _, e := Study(StudyRequest{Action: "inventory"}); e == nil {
+		t.Fatal("reported consistent inventory during conflict")
+	}
+}
+
+func TestReviewFailurePreservesScheduleAndRetry(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	deck, err := CreateDeck("Retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ast.NewNodeID()
+	deck.AddCard(id, f.childID)
+	if err = deck.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err = ReviewFlashcard(deck.ID, id, riff.Good, nil); err != nil {
+		t.Fatal(err)
+	}
+	first, err := Study(StudyRequest{Action: "history", CardID: id})
+	if err != nil || len(first.Reviews) != 1 {
+		t.Fatal(first, err)
+	}
+	logPath := filepath.Join(getRiffDir(), "logs", time.Unix(first.Reviews[0].Reviewed, 0).Format("200601")+".msgpack")
+	if runtime.GOOS == "windows" {
+		held, e := os.Open(logPath)
+		if e != nil {
+			t.Fatal(e)
+		}
+		err = ReviewFlashcard(deck.ID, id, riff.Easy, nil)
+		held.Close()
+		if err == nil {
+			t.Fatal("expected locked log to reject review")
+		}
+		_, rev, e := readStudyFiles(getRiffDir(), true)
+		if e != nil || rev != first.Revision || Decks[deck.ID].GetCard(id).GetReps() != 1 {
+			t.Fatal("history failure advanced schedule", e)
+		}
+	}
+	if err = ReviewFlashcard(deck.ID, id, riff.Hard, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Study(StudyRequest{Action: "history", CardID: id})
+	if err != nil || len(got.Reviews) != 2 || Decks[deck.ID].GetCard(id).GetReps() != 2 {
+		t.Fatal("retry did not apply exactly once", got, err)
+	}
+	if err = os.WriteFile(logPath, []byte{0xc1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, before, _ := studyFiles()
+	if err = ReviewFlashcard(deck.ID, id, riff.Easy, nil); err == nil {
+		t.Fatal("overwrote malformed review history")
+	}
+	if _, after, e := studyFiles(); e != nil || before != after {
+		t.Fatal("rejected review changed study files", e)
+	}
+}
+
+func TestStudyInterruptedSwitch(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard = conf.NewFlashcard()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Recovery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := ast.NewNodeID()
+	d.AddCard(card, f.childID)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	files, rev, err := studyFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(studyBackupDir(), ".pending")
+	if err = os.MkdirAll(pending, 0700); err != nil {
+		t.Fatal(err)
+	}
+	before := &StudyBackup{Version: 1, ID: ast.NewNodeID(), Revision: rev, Cards: 1}
+	if err = writeStudyManifest(pending, before); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(getRiffDir(), filepath.Join(pending, "riff")); err != nil {
+		t.Fatal(err)
+	}
+	LoadFlashcards()
+	if _, got, e := studyFiles(); e != nil || got != rev || Decks[d.ID].GetCard(card) == nil {
+		t.Fatal("restart did not reopen original generation", e)
+	}
+	d = Decks[d.ID]
+	d.AddCard(ast.NewNodeID(), f.sourceID)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	modified, _, err := studyFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = studyScheduleDiff(modified, files); err == nil {
+		t.Fatal("restore would orphan a new card")
+	}
+}
+
+func TestStudyIndexMigrationPreservesLaterReviews(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Activity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ast.NewNodeID()
+	d.AddCard(id, f.childID)
+	d.AddCard(ast.NewNodeID(), f.sourceID)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err = ReviewFlashcard(d.ID, id, riff.Good, nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(req StudyRequest) *StudyResult {
+		t.Helper()
+		res, e := Study(req)
+		if e != nil {
+			t.Fatal(req.Action, e)
+		}
+		return res
+	}
+	initial := run(StudyRequest{Action: "activity"})
+	if initial.Activity.New != 1 || initial.Activity.Reviews != 1 || initial.Index.Version != 1 {
+		t.Fatal(initial)
+	}
+	req := StudyRequest{Action: "preview_migration", Revision: initial.Revision}
+	req.Plan = run(req).Plan
+	req.Action = "migrate"
+	if err = os.WriteFile(studyBackupDir()+".test", []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// A blocked backup directory must not activate the index.
+		if err = os.Rename(studyBackupDir(), studyBackupDir()+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Rename(studyBackupDir()+".test", studyBackupDir()); err != nil {
+			t.Fatal(err)
+		}
+		if _, e := Study(req); e == nil {
+			t.Fatal("activated without backup")
+		}
+		if err = os.Rename(studyBackupDir(), studyBackupDir()+".test"); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Rename(studyBackupDir()+".saved", studyBackupDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migrated := run(req)
+	if migrated.Backup.Revision != initial.Revision || migrated.Index.BackupID != migrated.Backup.ID {
+		t.Fatal(migrated)
+	}
+	indexed := run(StudyRequest{Action: "activity", Days: 7})
+	if !indexed.Index.Current || len(indexed.Activity.History) != 7 || indexed.Activity.History[0].Good != 1 || indexed.Revision != initial.Revision {
+		t.Fatal(indexed)
+	}
+	req = StudyRequest{Action: "preview_rollback", Revision: initial.Revision}
+	req.Plan = run(req).Plan
+	req.Action = "rollback_migration"
+	if err = ReviewFlashcard(d.ID, id, riff.Again, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := Study(req); e == nil {
+		t.Fatal("accepted stale downgrade")
+	}
+	live := run(StudyRequest{Action: "activity", CardID: id})
+	if live.Index.Current || live.Activity.New != 0 || live.Activity.Reviews != 2 {
+		t.Fatal(live)
+	}
+	run(StudyRequest{Action: "refresh_index", Revision: live.Revision})
+	if !run(StudyRequest{Action: "activity"}).Index.Current {
+		t.Fatal("index not refreshed")
+	}
+	if err = os.WriteFile(studyIndexPath(), []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fallback := run(StudyRequest{Action: "activity"})
+	if !fallback.Index.Damaged || fallback.Index.Current || fallback.Activity.Reviews != 2 {
+		t.Fatal("damaged index hid native history")
+	}
+	if _, e := Study(StudyRequest{Action: "refresh_index", Revision: live.Revision}); e == nil {
+		t.Fatal("overwrote damaged index")
+	}
+	req.Revision = live.Revision
+	req.Action = "preview_rollback"
+	req.Plan = run(req).Plan
+	req.Action = "rollback_migration"
+	run(req)
+	final := run(StudyRequest{Action: "activity"})
+	if final.Index.Version != 1 || final.Activity.Reviews != 2 || final.Revision != live.Revision {
+		t.Fatal(final)
+	}
+}
+
+func TestStudyCalendarBoundaries(t *testing.T) {
+	today := time.Date(2026, time.December, 31, 23, 59, 59, 0, time.Local)
+	a := newStudyActivity(7, today)
+	for _, delta := range []int{-1, 0, 1, 6, 7} {
+		a.recordCard(&StudyCard{State: riff.Review, Due: today.AddDate(0, 0, delta).UTC()})
+	}
+	a.recordCard(&StudyCard{State: riff.New})
+	a.recordReview(&riff.Log{Rating: riff.Good, Reviewed: today.AddDate(0, 0, -7).Unix()})
+	a.recordReview(&riff.Log{Rating: riff.Easy, Reviewed: today.AddDate(0, 0, -6).Unix()})
+	a.recordReview(&riff.Log{Rating: riff.Again, Reviewed: today.Unix()})
+	if a.New != 1 || a.Overdue != 1 || a.Forecast[0].Due != 1 || a.Forecast[1].Date != "2027-01-01" || a.Forecast[1].Due != 1 || a.Forecast[6].Due != 1 {
+		t.Fatal(a)
+	}
+	if a.Reviews != 2 || a.ActiveDays != 2 || a.History[0].Again != 1 || a.History[6].Easy != 1 {
+		t.Fatal(a)
+	}
+}
+
+func TestStudyReloadAndHistory(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Flashcard = conf.NewFlashcard()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Study")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ast.NewNodeID()
+	d.AddCard(id, f.childID)
+	card := d.GetCard(id)
+	reviewCardCache[id], skipCardCache[id] = card.Clone(), card.Clone()
+	due := time.Now().Add(72 * time.Hour).Truncate(time.Second)
+	card.SetDue(due)
+	if err = d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 51 {
+		if err = d.SaveLog(&riff.Log{ID: ast.NewNodeID(), CardID: id, Rating: riff.Good, Reviewed: 1700000000 + int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	LoadFlashcards()
+	if len(reviewCardCache)+len(skipCardCache) != 0 {
+		t.Fatal("stale session survived reload")
+	}
+	cards, err := Study(StudyRequest{Action: "cards"})
+	if err != nil || len(cards.Cards) != 1 || !cards.Cards[0].Due.Equal(due) || cards.Cards[0].Reviews != 51 {
+		t.Fatal(cards, err)
+	}
+	req := StudyRequest{Action: "history", CardID: id, Revision: cards.Revision}
+	page, err := Study(req)
+	if err != nil || page.NextPage != 2 || len(page.Reviews) != 50 || page.Reviews[0].Reviewed != 1700000050 {
+		t.Fatal(page, err)
+	}
+	req.Page = 2
+	last, err := Study(req)
+	if err != nil || len(last.Reviews) != 1 || last.Reviews[0].Reviewed != 1700000000 {
+		t.Fatal(last, err)
+	}
+	if err = d.SaveLog(&riff.Log{ID: ast.NewNodeID(), CardID: ast.NewNodeID(), Rating: riff.Easy, Reviewed: 1700000060}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Study(req); err == nil {
+		t.Fatal("accepted a stale history page")
+	}
+	summary, err := Study(StudyRequest{Action: "inventory"})
+	if err != nil || summary.UnlinkedReviews != 1 || summary.StoredReviews != 52 {
+		t.Fatal(summary, err)
+	}
+	if err = os.WriteFile(filepath.Join(getRiffDir(), "logs", "200001.msgpack"), []byte{0xc1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Study(StudyRequest{Action: "inventory"}); err == nil {
+		t.Fatal("reported partial history as complete")
+	}
+}

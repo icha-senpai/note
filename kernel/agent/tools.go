@@ -67,7 +67,7 @@ func executeTool(ctx context.Context, tc openai.ToolCall, sessionID string) (res
 	}
 	executionCh := make(chan executionResult, 1)
 	go func() {
-		result, err := tools.InvokeTool(ctx, t, args)
+		result, err := tools.InvokeAgentTool(ctx, t, args)
 		executionCh <- executionResult{result: result, err: err}
 	}()
 

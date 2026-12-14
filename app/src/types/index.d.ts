@@ -997,6 +997,9 @@ interface IAVCell {
 }
 
 interface IAVCellValue {
+    computed?: boolean;
+    formulaError?: string;
+    formulaEmpty?: boolean;
     keyID?: string,
     id?: string,
     blockID?: string

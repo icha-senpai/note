@@ -56,7 +56,7 @@ func TestCalendarAndColorSpecCompatibility(t *testing.T) {
 	}
 	database.Views[0].LayoutType = LayoutTypeCalendar
 	UpgradeSpec(database)
-	if database.Spec != CurrentSpec {
+	if database.Spec != PresentationSpec {
 		t.Fatal("calendar lacks compatibility barrier")
 	}
 	table := &Table{BaseInstance: NewViewBaseInstance(&View{LayoutType: LayoutTypeCalendar, Table: NewLayoutTable(), Calendar: &CalendarConfig{DateKeyID: "date"}})}
@@ -67,7 +67,7 @@ func TestCalendarAndColorSpecCompatibility(t *testing.T) {
 	database.Views[0].LayoutType = LayoutTypeTable
 	database.Views[0].ConditionalColors = []*ConditionalColorRule{{ID: "rule"}}
 	UpgradeSpec(database)
-	if database.Spec != CurrentSpec {
+	if database.Spec != PresentationSpec {
 		t.Fatal("stored colors lack compatibility barrier")
 	}
 }
@@ -109,6 +109,27 @@ func TestConditionalColorValidation(t *testing.T) {
 	}
 }
 
+func TestColorDoesNotTreatMissingAsZero(t *testing.T) {
+	db := &AttributeView{KeyValues: []*KeyValues{{Key: NewKey("n", "Number", "", KeyTypeNumber)}}}
+	table := &Table{BaseInstance: &BaseInstance{}, Columns: []*TableColumn{{BaseInstanceField: &BaseInstanceField{ID: "n", Type: KeyTypeNumber}}}}
+	for _, id := range []string{"zero", "missing"} {
+		v := &Value{KeyID: "n", Type: KeyTypeNumber, Number: &ValueNumber{IsNotEmpty: id == "zero"}}
+		table.Rows = append(table.Rows, &TableRow{ID: id, Cells: []*TableCell{{BaseValue: &BaseValue{ValueType: KeyTypeNumber, Value: v}}}})
+	}
+	rules := []*ConditionalColorRule{{ID: "below", Enabled: true, Color: "#abcdef", Filter: &ViewFilter{Column: "n", Operator: FilterOperatorIsLess, Value: &Value{Type: KeyTypeNumber, Number: &ValueNumber{Content: 1, IsNotEmpty: true}}}}}
+	if colors := ConditionalItemColors(table, db, rules, nil, nil); len(colors) != 1 || colors["zero"] != "#abcdef" {
+		t.Fatal(colors)
+	}
+	rules[0].Filter.Value.Number.IsNotEmpty = false
+	if ValidateConditionalColors(db, rules) == nil {
+		t.Fatal("accepted missing comparison operand")
+	}
+	rules[0].Filter.Operator = FilterOperatorIsEmpty
+	if colors := ConditionalItemColors(table, db, rules, nil, nil); len(colors) != 1 || colors["missing"] != "#abcdef" {
+		t.Fatal(colors)
+	}
+}
+
 func TestCustomCategoryColorSpecCompatibility(t *testing.T) {
 	database := &AttributeView{Spec: 5, KeyValues: []*KeyValues{{Key: &Key{Type: KeyTypeSelect, Options: []*SelectOption{{Name: "Old", Color: "14"}}}}}}
 	UpgradeSpec(database)
@@ -117,7 +138,7 @@ func TestCustomCategoryColorSpecCompatibility(t *testing.T) {
 	}
 	database.KeyValues[0].Key.Options[0].Color = "#aabbcc"
 	UpgradeSpec(database)
-	if database.Spec != CurrentSpec {
+	if database.Spec != PresentationSpec {
 		t.Fatal("custom colors lack compatibility barrier")
 	}
 }

@@ -343,6 +343,9 @@ func validateAPIPath(method, apiPath string) error {
 	if idx := strings.IndexByte(pathOnly, '?'); idx >= 0 {
 		pathOnly = pathOnly[:idx]
 	}
+	if strings.HasPrefix(pathOnly, "/api/knowledge/") {
+		return errors.New("use the knowledge tool for notebook-scoped permissions and redaction")
+	}
 	if len(apiroutes.List()) > 0 && !apiroutes.Match(method, pathOnly) {
 		return fmt.Errorf("route %s %s is not in api_catalog", method, pathOnly)
 	}

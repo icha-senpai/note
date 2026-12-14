@@ -1,4 +1,5 @@
 import {transaction} from "../../wysiwyg/transaction";
+import {openDatabaseCatalog} from "../../../databaseCatalog";
 import {fetchPost} from "../../../util/fetch";
 import {
     addCol,
@@ -697,6 +698,12 @@ export const openMenuPanel = (options: {
                     window.scribli.menus.menu.remove();
                     event.preventDefault();
                     event.stopPropagation();
+                    break;
+                } else if (type === "database-catalog") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    avPanelElement.remove();
+                    openDatabaseCatalog(options.protyle.notebookId, options.protyle.block.rootID, avID);
                     break;
                 } else if (type === "go-properties") {
                     tabRect = options.blockElement.querySelector(".av__views").getBoundingClientRect();

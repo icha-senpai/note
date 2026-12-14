@@ -1,10 +1,32 @@
 const fs = require("fs");
+const {randomBytes} = require("node:crypto");
 const path = require("path");
-const {test, expect} = require("./helpers/playwright");
+const {test, expect, chromium} = require("./helpers/playwright");
 const {checkBlockExists, createAttributeView, createDoc, getBlockKramdown, getCanvas, insertBlock, launchScribli, newNodeID, openDoc, removeDocByID, updateBlock} = require("./helpers/scribli");
 
 const visibleCanvas = (page) => page.locator(".layout__wnd--active .protyle-wysiwyg .scribli-canvas:visible:has(.scribli-canvas__toolbar)").last();
 const visibleEditor = (page) => page.locator(".layout__wnd--active .protyle-wysiwyg:visible").last();
+const branchClient = async (page, context, name = "document_branch") => {
+    const headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"};
+    let seq = 0;
+    const rpc = async (method, params) => {
+        const body = JSON.stringify({jsonrpc: "2.0", id: method.startsWith("notifications/") ? undefined : ++seq, method, params});
+        const response = await page.evaluate(async ({headers, body}) => {
+            const result = await fetch("/mcp", {method: "POST", headers, body});
+            return {session: result.headers.get("mcp-session-id"), text: await result.text(), status: result.status};
+        }, {headers, body});
+        expect(response.status).toBeLessThan(300);
+        if (response.session) headers["mcp-session-id"] = response.session;
+        if (!response.text) return;
+        const message = JSON.parse(response.text);
+        expect(message.error).toBeUndefined();
+        expect(message.result.isError, message.result.isError ? message.result.content[0].text : undefined).not.toBe(true);
+        return message.result.structuredContent;
+    };
+    await rpc("initialize", {protocolVersion: "2025-11-25", capabilities: {}, clientInfo: {name: "Branch QA", version: "1"}});
+    await rpc("notifications/initialized", {});
+    return (action, extra = {}) => rpc("tools/call", {name, arguments: {...context, action, ...extra}});
+};
 const htmlAttr = (value) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const treeDocRow = (page, id) => page.locator(`.sy__file li[data-node-id="${id}"][data-type="navigation-file"], .sy__file li[data-node-id="${id}"][data-type="navigation-root"]`).first();
 
@@ -36,6 +58,3242 @@ const typeIntoActiveDoc = async (page, text) => {
     await page.keyboard.type(text);
     await expect(editor).toContainText(text);
 };
+
+test("Document branches isolate visual drafts until selected approval", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page} = scribli;
+    try {
+        const title = `Branch ${Date.now()}`;
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const id = await createDoc(scribli, title, "**Original** paragraph\n\nUntouched paragraph");
+        await page.evaluate((root) => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Untouched paragraph");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Document branches", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        await review.getByPlaceholder("New branch name").fill("Review");
+        await review.getByText("Create from current").click();
+        await review.locator("[data-action=wysiwyg]").first().click();
+        const editor = page.locator(".history__branch-editor");
+        const editable = editor.locator('[contenteditable="true"]').first();
+        await expect(editable).toContainText("Original");
+        await editable.click();
+        await page.keyboard.press("End");
+        await page.keyboard.type(" revised");
+        await editor.getByRole("button", {name: "Apply"}).click();
+        await review.getByRole("button", {name: "Save proposals"}).click();
+        await expect(review.locator("section[data-state=pending]")).toHaveCount(1);
+        expect((await getBlockKramdown(scribli, id)).kramdown).not.toContain("revised");
+        await review.locator("section[data-state=pending] input").check();
+        await review.getByText("Accept selected (1)").click();
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(review.locator("section[data-state=applied]")).toHaveCount(1);
+        const saved = (await getBlockKramdown(scribli, id)).kramdown;
+        expect(saved).toContain("**Original** paragraph revised");
+        expect(saved).toContain("Untouched paragraph");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Document branches edit a manuscript and preserve consecutive insertions", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const id = await createDoc(scribli, `Manuscript ${Date.now()}`, "## Chapter\n\n**Original** opening\n\nClosing words");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const context = {document: id, notebook};
+        const {branch, blocks} = await api("/api/history/createBranch", {...context, name: "Long form"});
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Closing words");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Document branches", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        await review.getByText("Edit document", {exact: true}).click();
+        const visual = page.locator(".history__branch-editor");
+        const body = visual.locator(".protyle-wysiwyg");
+        await expect(body).toContainText("Chapter");
+        await body.getByText("Chapter", {exact: true}).first().click();
+        await page.keyboard.press("End");
+        await page.keyboard.type(" one");
+        await body.getByText("Closing words", {exact: true}).first().click();
+        await page.keyboard.press("End");
+        for (const line of ["First addition", "Second addition"]) {
+            await page.keyboard.press("Enter");
+            await page.keyboard.type(line);
+        }
+        await visual.getByRole("button", {name: "Save proposals"}).click();
+        await expect(visual).toHaveCount(0);
+        const draft = await api("/api/history/getBranch", {...context, branch});
+        expect(draft.blocks.filter(row => row.state === "pending")).toHaveLength(3);
+        expect(draft.blocks[3].after).toBe(blocks[2].id);
+        expect(draft.blocks[4].after).toBe(draft.blocks[3].id);
+        expect((await getBlockKramdown(scribli, id)).kramdown).not.toContain("addition");
+        for (const box of await review.locator("section[data-state=pending] input").all()) await box.check();
+        await review.getByText("Accept selected (3)").click();
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(review.locator("section[data-state=applied]")).toHaveCount(3);
+        const saved = (await getBlockKramdown(scribli, id)).kramdown;
+        expect(saved).toMatch(/## Chapter one[\s\S]*\*\*Original\*\* opening[\s\S]*Closing words[\s\S]*First addition[\s\S]*Second addition/);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Document branches move a paragraph into a quote without replacing either ID", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const id = await createDoc(scribli, `Nested ${Date.now()}`, "Move this\n\n> Inside quote\n\nLeave alone");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const context = {document: id, notebook};
+        const {branch, blocks} = await api("/api/history/createBranch", {...context, name: "Nested"});
+        const quote = blocks.find(row => row.kind === "NodeBlockquote:0");
+        const child = blocks.find(row => row.parent === quote.id);
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Leave alone");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Document branches", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        const row = review.locator("section").first();
+        await row.getByLabel("Edit", {exact: true}).selectOption("move");
+        await row.getByLabel("Inside", {exact: true}).selectOption(quote.id);
+        await row.getByLabel("Place after", {exact: true}).selectOption(child.id);
+        await review.getByRole("button", {name: "Save proposals"}).click();
+        await review.locator("section[data-state=pending] input").check();
+        await review.getByText("Accept selected (1)").click();
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(review.locator("section[data-state=applied]")).toHaveCount(1);
+        const updated = await api("/api/history/getBranch", {...context, branch});
+        expect(updated.blocks.find(item => item.id === blocks[0].id)).toMatchObject({
+            currentParent: quote.id, currentPrevious: child.id, current: "Move this", state: "applied",
+        });
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Workspace kits remap linked schemas, formulas, actions and dashboards without copying rows", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const host = await createDoc(scribli, "Kit register", "Private source");
+        const make = async name => {
+            const blockID = await newNodeID(scribli);
+            const {id} = await database("create", {name, blockID});
+            await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+            return id;
+        };
+        const a = await make("Roadmap");
+        const b = await make("Delivery queue");
+        const c = await make("New roadmap");
+        const d = await make("New queue");
+        const {itemID} = await database("item_add", {id: b, content: "Confidential design draft", detached: true});
+        await openDoc(scribli, host, "Kit register");
+        await visibleEditor(page).locator(`.av[data-av-id="${a}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        const read = async id => (await database("describe", {id, includeItems: true})).database;
+        const before = await read(b);
+        const old = await read(a);
+        const kit = {starter: "projects", databases: [a, b]};
+        const preview = await client("preview_kit", {kit});
+        expect(preview.kit.impact[1]).toMatchObject({records: 1, fields: 6, views: 3, actions: 1, widgets: 1});
+        await database("item_add", {id: a, content: "Parallel edit", detached: true});
+        await expect(client("apply_kit", {kit, revision: preview.revision, plan: preview.kit.plan})).rejects.toThrow(/preview changed/);
+        expect((await read(b)).revision).toBe(before.revision);
+        await explorer.getByText("Workspace kits", {exact: true}).click();
+        await explorer.getByText("Projects and tasks", {exact: true}).click();
+        await explorer.getByLabel("Destination: Projects").selectOption(a);
+        await explorer.getByLabel("Destination: Tasks").selectOption(b);
+        await explorer.getByText("Preview installation").click();
+        await expect(explorer.getByText("Install kit", {exact: true})).toBeVisible();
+        expect((await read(b)).revision).toBe(before.revision);
+        await explorer.getByText("Install kit", {exact: true}).click();
+        await expect(explorer.getByText("Install kit", {exact: true})).toHaveCount(0);
+        const projects = await read(a);
+        const tasks = await read(b);
+        const field = (db, name) => db.fields.find(f => f.name === name);
+        expect(projects.currentView).toBe(old.currentView);
+        expect(tasks.items.map(row => row.id)).toEqual([itemID]);
+        expect(tasks.currentView).toBe(before.currentView);
+        expect(field(tasks, "Project").relation).toMatchObject({avID: a, backKeyID: field(projects, "Work items").id});
+        const hours = field(tasks, "Hours").id;
+        expect(field(tasks, "Work days").scribliFormula).toContain(hours);
+        await database("item_update", {id: b, itemID, keyID: hours, value: JSON.stringify({type: "number", number: {content: 16, isNotEmpty: true}})});
+        const dashboard = await api("/api/knowledge/call", {notebook, action: "dashboard"});
+        expect(dashboard.widgets[0].report.total.sum).toBe(2);
+        expect((await database("project", {id: b})).project.workload[0].hours).toBe(16);
+        expect((await database("record", {id: b, itemID})).record.buttons[0].name).toBe("Complete task");
+        const exported = await client("export_kit", {kit: {databases: [a, b]}});
+        expect(exported.kit.definition).not.toContain("Confidential design draft");
+        expect(exported.kit.definition).not.toContain(itemID);
+        const portable = {databases: [c, d], definition: exported.kit.definition};
+        const call = (action, args = {}) => api("/api/knowledge/call", {action, notebook, kit: portable, ...args});
+        const reviewed = await call("preview_kit");
+        await call("apply_kit", {revision: reviewed.revision, plan: reviewed.kit.plan});
+        const clone = await read(d);
+        expect(clone.records).toBe(0);
+        expect(field(clone, "Project").relation.avID).toBe(c);
+        const cloneProjects = await read(c);
+        expect(field(cloneProjects, "Planned hours").rollup).toMatchObject({relationKeyID: field(cloneProjects, "Work items").id, keyID: field(clone, "Hours").id});
+        const copied = JSON.parse((await client("export_kit", {kit: {databases: [c, d]}})).kit.definition);
+        expect(copied.databases[1].views.find(view => view.name === "Delivery").colors[0].filter.column).toBe(field(clone, "Completed").id);
+        expect(field(clone, "Hours").id).not.toBe(hours);
+        expect(field(clone, "Work days").scribliFormula).toContain(field(clone, "Hours").id);
+        expect(clone.actions[0].field).toBe(field(clone, "Completed").id);
+        expect((await client("dashboard")).workspace.widgets[1].object).toBe(`database:${d}`);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Record forms preserve hidden values and reject stale layouts across clients", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Review register", "Source paragraph");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Review form", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const field = async (name, type) => (await database("key_add", {id, name, type})).keyID;
+        const toggle = await field("Estimate enabled", "checkbox");
+        const points = await field("Estimate points", "number");
+        const notes = await field("Review notes", "text");
+        const related = await field("Related", "relation");
+        const back = await newNodeID(scribli);
+        await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+            action: "updateAttrViewColRelation", avID: id, keyID: related, id, backRelationKeyID: back, isTwoWay: true, format: "Related", name: "Origin"
+        }]}]});
+        const describe = () => database("describe", {id});
+        await expect.poll(async () => (await describe()).database.fields.some(f => f.id === back)).toBe(true);
+        const {itemID} = await database("item_add", {id, content: "Research", detached: true});
+        const peer = await database("item_add", {id, content: "Appendix", detached: true});
+        await database("item_update", {id, itemID, keyID: related, value: JSON.stringify({type: "relation", relation: {blockIDs: [peer.itemID]}})});
+        await openDoc(scribli, host, "Review register");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const original = fs.readFileSync(file);
+        await explorer.getByText("Customize record page", {exact: true}).click();
+        const layout = explorer.locator(".record-layout");
+        await layout.getByLabel("Open records in").selectOption("wide");
+        await layout.getByLabel("Tab name").fill("Plan");
+        await layout.getByLabel("Section name").fill("Intake");
+        await layout.locator(`[data-placement="${points}"]`).getByLabel("Show when").selectOption(toggle);
+        await layout.locator(`[data-placement="${points}"]`).getByLabel("Required").check();
+        await layout.locator(`[data-placement="${notes}"]`).getByText("Remove", {exact: true}).click();
+        await layout.getByText("Add section", {exact: true}).click();
+        await layout.getByLabel("Tab name").last().fill("Editorial");
+        await layout.getByLabel("Add field to section").last().selectOption(notes);
+        await layout.getByText("Save record layout").click();
+        await expect(layout).toHaveCount(0);
+        const read = () => database("record", {id, itemID});
+        const first = await read();
+        expect(first.record.layout.mode).toBe("wide");
+        expect(first.record.cells[points].visible).toBe(false);
+        expect(first.record.links).toHaveLength(1);
+        expect(fs.readFileSync(file)).toEqual(original);
+        const call = (action, args = {}) => api("/api/knowledge/call", {action, notebook, object: `database:${id}`, itemID, ...args});
+        const change = (keyID, value) => ({itemID, keyID, value});
+        const preview = changes => database("preview_record", {id, itemID, revision: first.revision, batch: {revision: first.record.revision, changes}});
+        await expect(preview([change(points, 1)])).rejects.toThrow(/visible/);
+        await expect(preview([change(toggle, true)])).rejects.toThrow(/required/);
+        await expect(preview([{...change(notes, "wrong record"), itemID: peer.itemID}])).rejects.toThrow(/this record/);
+        await explorer.getByText("Records and sources", {exact: true}).click();
+        await explorer.locator("tr").filter({hasText: "Research"}).getByText("Record page", {exact: true}).click();
+        const form = page.locator(`[data-record="record:${id}:${itemID}"]`);
+        await expect(form.getByLabel("Estimate points")).toBeHidden();
+        await form.getByLabel("Estimate enabled").selectOption("true");
+        await form.getByLabel("Estimate points").fill("0");
+        await form.getByText("Editorial", {exact: true}).click();
+        await form.getByLabel("Review notes").fill("Approved");
+        await form.getByText("Preview changes").click();
+        await expect(form.getByText("Apply (3)")).toBeVisible();
+        expect(fs.readFileSync(file)).toEqual(original);
+        await form.getByText("Apply (3)").click();
+        await expect.poll(async () => (await read()).record.cells[points].value).toBe(0);
+        const saved = await call("record");
+        expect(saved.record.cells[notes].value).toBe("Approved");
+        const batch = {revision: saved.record.revision, changes: [change(toggle, false)]};
+        const draft = await call("preview_record", {revision: saved.revision, batch});
+        const updated = await database("save_record_layout", {id, revision: saved.revision, databaseRevision: saved.record.revision,
+            recordLayout: {...saved.record.layout, mode: "inline"}});
+        await expect(database("apply_record", {id, itemID, revision: saved.revision, batch: {...batch, plan: draft.batch.plan}})).rejects.toThrow(/changed/);
+        await expect(database("apply_cells", {id, batch: {...batch, plan: draft.batch.plan}})).rejects.toThrow(/preview/);
+        const fresh = await database("preview_record", {id, itemID, revision: updated.revision, batch});
+        await call("apply_record", {revision: updated.revision, batch: {...batch, plan: fresh.batch.plan}});
+        expect((await read()).record.cells[points]).toMatchObject({visible: false, value: 0});
+        const knowledge = await branchClient(page, {notebook}, "knowledge");
+        const defined = await knowledge("define", {revision: updated.revision, field: {name: "Review status", type: "text"}});
+        const fieldID = defined.fields.find(f => f.name === "Review status").id;
+        const collection = await knowledge("collection", {revision: defined.revision, collection: {name: "Review queue",
+            query: {kind: "record", databaseID: id, search: "Research"}}});
+        const configured = await knowledge("rule", {revision: collection.revision, rule: {name: "Approve research", collectionID: collection.collections[0].id,
+            trigger: "button", field: fieldID, value: "Approved"}});
+        const ruleID = configured.rules[0].id;
+        const object = `record:${id}:${itemID}`;
+        const other = `record:${id}:${peer.itemID}`;
+        await expect(knowledge("preview_run", {object: other, ruleID})).rejects.toThrow(/conditions/);
+        expect((await read()).record.buttons[0].id).toBe(ruleID);
+        await form.getByText(/: Appendix$/).click();
+        await expect(page.locator(`[data-record="record:${id}:${peer.itemID}"] h2`)).toHaveText("Appendix");
+        await page.keyboard.press("Escape");
+        await expect(page.locator(`[data-record="record:${id}:${peer.itemID}"]`)).toHaveCount(0);
+        await form.getByText("Refresh", {exact: true}).click();
+        await expect(explorer.locator(".record-page h2")).toHaveText("Research");
+        await expect(explorer.getByLabel("Estimate points")).toBeHidden();
+        const beforeButton = fs.readFileSync(file);
+        await form.getByText("Approve research", {exact: true}).click();
+        await expect(form.locator("[role=status]")).toContainText("Review status");
+        expect((await knowledge("get", {object})).objects[0].properties[fieldID]).toBeUndefined();
+        await form.getByText("Run (1)", {exact: true}).click();
+        await expect.poll(async () => (await knowledge("get", {object})).objects[0].properties[fieldID]).toBe("Approved");
+        expect((await knowledge("get", {object: other})).objects[0].properties[fieldID]).toBeUndefined();
+        expect((await api("/api/knowledge/call", {notebook, action: "runs", ruleID})).runs[0].trigger).toBe("button");
+        expect(fs.readFileSync(file)).toEqual(beforeButton);
+        const state = await describe();
+        const databaseAction = {name: "Enable costing", trigger: "button", field: toggle, value: true,
+            filters: [{field: points, op: "eq", value: 0}]};
+        const native = await database("save_database_action", {id, revision: state.revision, databaseRevision: state.database.revision, databaseAction});
+        const actionID = native.databaseAction.id;
+        await expect(database("preview_cells", {id, batch: {revision: state.database.revision, actionID, itemID: peer.itemID}})).rejects.toThrow(/conditions/);
+        await form.getByText("Refresh", {exact: true}).click();
+        await form.getByText("Enable costing", {exact: true}).click();
+        await expect(form.locator("[role=status]")).toContainText("Estimate enabled");
+        expect(fs.readFileSync(file)).toEqual(beforeButton);
+        await form.getByText("Run (1)", {exact: true}).click();
+        await expect(form.getByLabel("Estimate points")).toHaveValue("0");
+        const applied = (await describe()).database;
+        expect(applied.executions[0]).toMatchObject({actionID, trigger: "button", source: "local-ui", count: 1});
+        const undo = {revision: applied.revision, undo: true};
+        const undoPreview = await database("preview_cells", {id, batch: undo});
+        await database("apply_cells", {id, batch: {...undo, plan: undoPreview.batch.plan}});
+        expect((await read()).record.cells[toggle].value).toBe(false);
+        expect((await describe()).database.executions[1].undoOf).toBe(applied.executions[0].id);
+        await explorer.getByText("Cancel", {exact: true}).click();
+        await explorer.getByText("Database actions", {exact: true}).click();
+        await explorer.getByPlaceholder("Rule name").fill("Mark unestimated");
+        await explorer.getByLabel("Set field", {exact: true}).selectOption(notes);
+        await explorer.getByLabel("New explicit value").fill("Needs estimate");
+        await explorer.getByText("Add condition", {exact: true}).click();
+        await explorer.getByLabel("Condition field").selectOption(points);
+        await explorer.getByLabel("Comparison", {exact: true}).selectOption("missing");
+        await explorer.getByText("Save rule", {exact: true}).click();
+        await explorer.getByText("Preview changes", {exact: true}).click();
+        await expect(explorer.locator("main")).toContainText(peer.itemID);
+        await explorer.getByText("Run (1)", {exact: true}).click();
+        await expect.poll(async () => (await database("record", {id, itemID: peer.itemID})).record.cells[notes].value).toBe("Needs estimate");
+        expect((await read()).record.cells[notes].value).toBe("Approved");
+        await explorer.getByText("Run history", {exact: true}).click();
+        await expect(explorer.locator("details")).toContainText("manual (1)");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Project timeline reviews cascades, preserves task IDs and compares captured schedules", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Project register", "Release plan");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Schedule", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const field = async (name, type) => (await database("key_add", {id, name, type})).keyID;
+        const schedule = await field("Dates", "date");
+        const repeat = await field("Cadence", "text");
+        const hours = await field("Estimate", "number");
+        const owner = await field("Team", "text");
+        const milestone = await field("Gate", "checkbox");
+        const completed = await field("Done", "checkbox");
+        const predecessors = await field("Waits for", "relation");
+        const back = await newNodeID(scribli);
+        await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+            action: "updateAttrViewColRelation", avID: id, keyID: predecessors, id, backRelationKeyID: back, isTwoWay: true, format: "Waits for", name: "Next"
+        }]}]});
+        const describe = async () => (await database("describe", {id})).database;
+        await expect.poll(async () => (await describe()).fields.some(f => f.id === back)).toBe(true);
+        const ids = [];
+        const changes = [];
+        const day = n => new Date(2027, 2, n).getTime();
+        for (const [i, content] of ["Draft", "Review", "Publish"].entries()) {
+            const {itemID} = await database("item_add", {id, content, detached: true});
+            ids.push(itemID);
+            const date = {start: day(12 + i * 2), dateOnly: true};
+            if (i === 2) changes.push({itemID, keyID: repeat, value: "weekly"});
+            if (i !== 2) date.end = day(13 + i * 2);
+            for (const [keyID, value] of [[schedule, date], [hours, 4 - i * 2], [owner, "Editorial"], [milestone, i === 2], [completed, false]]) {
+                changes.push({itemID, keyID, value});
+            }
+        }
+        const batch = {revision: (await describe()).revision, changes};
+        const preview = await database("preview_cells", {id, batch});
+        await database("apply_cells", {id, batch: {...batch, plan: preview.batch.plan}});
+        const link = (i, j) => database("item_update", {id, itemID: ids[i], keyID: predecessors,
+            value: JSON.stringify({type: "relation", relation: {blockIDs: [ids[j]]}})});
+        await link(1, 0);
+        await link(2, 1);
+        await openDoc(scribli, host, "Project register");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        const baseline = "2025-03-12-101112-update";
+        const dir = path.join(scribli.workspace, "history", baseline, "storage", "av");
+        fs.mkdirSync(dir, {recursive: true});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const before = fs.readFileSync(file);
+        fs.writeFileSync(path.join(dir, `${id}.json`), before);
+        const project = {schedule, hours, owner, milestone, completed, predecessors, baseline, repeat};
+        const read = async extra => (await database("project", {id, project: {...project, ...extra}})).project;
+        const initial = await read();
+        const retained = (await database("save_checkpoint", {id, databaseRevision: initial.revision, checkpointName: "Editorial baseline"})).checkpoint;
+        expect((await read({baseline: retained.id})).tasks.map(t => t.slip)).toEqual([0, 0, 0]);
+        expect(initial.workload).toEqual([{owner: "Editorial", open: 3, hours: 6, unestimated: 0}]);
+        expect(initial.tasks[2]).toMatchObject({milestone: true, blocked: true, slip: 0});
+        const move = {revision: initial.revision, move: ids[0], days: 3, cascade: true};
+        const proposed = await read(move);
+        expect(proposed.tasks.map(t => t.slip)).toEqual([3, 3, 3]);
+        expect(proposed.tasks[2].schedule.start).toBe("2027-03-19");
+        await explorer.getByText("Project timeline", {exact: true}).click();
+        await explorer.getByLabel("Predecessors").selectOption(predecessors);
+        await explorer.getByLabel("Milestone").selectOption(milestone);
+        await explorer.getByLabel("Baseline").selectOption(baseline);
+        await expect(explorer.locator(".project-baseline")).toHaveCount(3);
+        await explorer.getByText("Save project fields").click();
+        await expect(explorer.getByText("Project fields saved")).toBeVisible();
+        const saved = await database("project", {id});
+        expect(saved.project.tasks[2].milestone).toBe(true);
+        expect((await describe()).project).toMatchObject({schedule, predecessors, milestone, baseline});
+        await database("save_project", {id, revision: saved.revision, project: {...project, revision: saved.project.revision}});
+        await expect(database("save_project", {id, revision: saved.revision, project: {...project, revision: saved.project.revision}})).rejects.toThrow(/changed/);
+        await explorer.getByText("Cancel", {exact: true}).click();
+        await explorer.getByText("Project timeline", {exact: true}).click();
+        await expect(explorer.getByLabel("Estimated hours")).toHaveValue(hours);
+        await expect(explorer.getByLabel("Repeat field")).toHaveValue(repeat);
+        await expect(explorer.locator(".project-baseline")).toHaveCount(3);
+        await explorer.getByLabel("Reschedule task").selectOption(ids[0]);
+        await explorer.getByLabel("Shift by days").fill("3");
+        await explorer.getByLabel("Push overlapping successors").check();
+        await explorer.getByText("Preview changes").click();
+        await expect(explorer.locator(`[data-project-item="${ids[2]}"]`)).toContainText("2027-03-19");
+        expect(fs.readFileSync(file)).toEqual(before);
+        await explorer.getByText("Apply (3)").click();
+        await expect.poll(async () => (await read()).tasks.map(t => t.slip)).toEqual([3, 3, 3]);
+        expect((await read({baseline: retained.id})).tasks.map(t => t.slip)).toEqual([3, 3, 3]);
+        await expect(read(move)).rejects.toThrow(/changed/);
+        const current = (await api("/api/knowledge/call", {notebook, action: "database_project", object: `database:${id}`, project})).project;
+        expect(current.tasks).toEqual(proposed.tasks);
+        expect(current.tasks.map(t => t.itemID)).toEqual(ids);
+        await database("item_update", {id, itemID: ids[2], keyID: completed, value: JSON.stringify({type: "checkbox", checkbox: {checked: true}})});
+        await explorer.getByLabel("Repeat field").selectOption(repeat);
+        await explorer.getByLabel("Completed", {exact: true}).selectOption(completed);
+        await expect(explorer.locator(`[data-project-item="${ids[2]}"]`)).toContainText("2027-03-26");
+        await explorer.getByLabel("Reschedule task").selectOption(ids[2]);
+        await explorer.getByText("Preview next occurrence").click();
+        await expect(explorer.locator("main")).toContainText("Reopen task");
+        await explorer.getByText("Apply (1)").click();
+        await expect.poll(async () => (await read()).tasks[2].schedule.start).toBe("2027-03-26");
+        expect((await read()).tasks[2]).toMatchObject({itemID: ids[2], completed: false, next: "2027-04-02"});
+        const afterSchedule = fs.readFileSync(file);
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const record = `record:${id}:${ids[2]}`;
+        await explorer.getByText("Time tracking", {exact: true}).click();
+        await explorer.getByLabel("Track time for").selectOption(record);
+        await explorer.getByLabel("Minutes", {exact: true}).fill("45");
+        await explorer.getByText("Log time", {exact: true}).click();
+        await expect(explorer.locator("details")).toContainText("0:45:00");
+        const logged = await client("time_log");
+        expect(logged.timeLog.totals[record]).toBe(2700000);
+        await explorer.getByText("Start timer", {exact: true}).click();
+        await expect(explorer.getByText("Stop timer", {exact: true})).toBeVisible();
+        const running = await api("/api/knowledge/call", {action: "time_log", notebook});
+        expect(running.timeLog.active.record).toBe(record);
+        const timeChange = {operation: "stop", id: running.timeLog.active.id};
+        await expect(client("time_change", {revision: logged.revision, timeChange})).rejects.toThrow(/changed/);
+        await expect(client("time_change", {revision: running.revision, timeChange: {operation: "start", record}})).rejects.toThrow(/active timer/);
+        const stopped = await client("time_change", {revision: running.revision, timeChange});
+        expect(stopped.timeLog.entries).toHaveLength(2);
+        expect(stopped.timeLog.totals[record]).toBeGreaterThan(2700000);
+        const corrected = await api("/api/knowledge/call", {action: "time_change", notebook, revision: stopped.revision,
+            timeChange: {operation: "void", id: logged.timeLog.entries[0].id}});
+        expect(corrected.timeLog.totals[record]).toBe(stopped.timeLog.totals[record] - 2700000);
+        expect((await client("time_log", {at: logged.revision})).timeLog.totals[record]).toBe(2700000);
+        expect(fs.readFileSync(file)).toEqual(afterSchedule);
+        await link(0, 2);
+        const cyclic = await read();
+        expect(cyclic.tasks.every(t => t.cycle)).toBe(true);
+        await expect(read({...move, revision: cyclic.revision})).rejects.toThrow(/cycle/);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database placements keep independent tabs without changing shared records or defaults", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Independent placements", "Two placements");
+        const first = await newNodeID(scribli);
+        const second = await newNodeID(scribli);
+        const {id, viewID} = await database("create", {name: "Shared tasks", blockID: first});
+        for (const blockID of [first, second]) {
+            await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        }
+        const {itemID} = await database("item_add", {id, content: "Review", detached: true});
+        const gallery = (await database("view_add", {id, name: "Cards", layout: "gallery"})).viewID;
+        await openDoc(scribli, host, "Independent placements");
+        const block = blockID => visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const tab = (blockID, selected) => block(blockID).locator(`.av__views .item[data-id="${selected}"]`);
+        await expect(tab(second, viewID)).toHaveClass(/item--focus/);
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const before = fs.readFileSync(file);
+        const read = async blockID => (await database("render", {id, blockID})).viewID;
+        const http = async blockID => (await api("/api/av/renderAttributeView", {id, blockID})).viewID;
+        await tab(first, gallery).click();
+        await expect(tab(first, gallery)).toHaveClass(/item--focus/);
+        await expect.poll(() => read(first)).toBe(gallery);
+        expect(await http(first)).toBe(gallery);
+        expect(await http(second)).toBe(viewID);
+        expect(await read(second)).toBe(viewID);
+        await database("view_select", {id, blockID: second, viewID: gallery});
+        await api("/api/av/setDatabaseBlockView", {id: first, avID: id, viewID});
+        await expect.poll(() => read(first)).toBe(viewID);
+        expect(await http(second)).toBe(gallery);
+        expect((await database("render", {id, blockID: second})).rows[0].id).toBe(itemID);
+        await expect(database("view_select", {id, blockID: host, viewID: gallery})).rejects.toThrow(/does not embed/);
+        await expect(database("view_select", {id, blockID: first, viewID: await newNodeID(scribli)})).rejects.toThrow();
+        expect((await database("render", {id})).viewID).toBe(viewID);
+        expect(fs.readFileSync(file)).toEqual(before);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database formulas preview live, follow IDs and reject cycles and direct writes", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Formula register", "Formula fixture");
+        const blockID = await newNodeID(scribli);
+        const {id, viewID} = await database("create", {name: "Costs", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {itemID} = await database("item_add", {id, content: "Design", detached: true});
+        const {keyID} = await database("key_add", {id, name: "Hours", type: "number"});
+        const set = (keyID, content) => database("item_update", {id, itemID, keyID, value: JSON.stringify({type: "number", number: {content, isNotEmpty: true}})});
+        await set(keyID, 7);
+        const views = [viewID];
+        for (const layout of ["gallery", "kanban", "calendar"]) views.push((await database("view_add", {id, layout})).viewID);
+        await openDoc(scribli, host, "Formula register");
+        const embedded = visibleEditor(page).locator(`.av[data-av-id="${id}"]`);
+        await embedded.locator("[data-type=av-more]").click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Manage fields", {exact: true}).click();
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const before = fs.readFileSync(file);
+        await explorer.getByLabel("Field operation").selectOption("newFormula");
+        await explorer.getByPlaceholder("New field name").fill("Cost");
+        const search = explorer.getByPlaceholder("Find a field or function");
+        await search.fill("Hours");
+        await search.press("Enter");
+        const expression = explorer.getByLabel("Formula expression");
+        await expect(expression).toHaveValue(`field("${keyID}")`);
+        await expression.press("End");
+        await expression.pressSequentially(" * 3");
+        await expect(explorer.locator("[role=status]")).toContainText("21");
+        expect(fs.readFileSync(file)).toEqual(before);
+        await explorer.getByText("Apply field change", {exact: true}).click();
+        await expect(explorer.getByText("Manage fields", {exact: true})).toBeVisible();
+        const read = async () => (await database("describe", {id})).database;
+        const db = await read();
+        const cost = db.fields.find(f => f.name === "Cost").id;
+        expect(db.dependencies).toContainEqual({kind: "formula", fieldID: cost, databaseID: id, targetID: keyID});
+        const cell = async (field, viewID) => (await database("render", {id, viewID})).rows[0].cells.find(c => c.keyID === field);
+        for (const view of views) expect(await cell(cost, view)).toMatchObject({typed: 21, computed: true});
+        const historical = path.join(scribli.workspace, "history", "2025-03-12-101112-update", "storage", "av");
+        const created = String(new Date(2025, 2, 12, 10, 11, 12).getTime() / 1000);
+        fs.mkdirSync(historical, {recursive: true});
+        fs.writeFileSync(path.join(historical, `${id}.json`), fs.readFileSync(file));
+        const review = async schema => {
+            const batch = {revision: (await read()).revision, schema};
+            const {plan, fieldID} = (await database("preview_cells", {id, batch})).batch;
+            if (schema.action === "create") schema.newID = fieldID;
+            return (await api("/api/knowledge/call", {action: "apply_cells", notebook, object: `database:${id}`, batch: {...batch, plan}})).batch;
+        };
+        await review({action: "rename", keyID, name: "Billable time"});
+        const next = await review({action: "create", name: "Cost plus tax", type: "number", formula: `field("${cost}") + 5`});
+        expect((await cell(next.fieldID, viewID)).typed).toBe(26);
+        const protectedBytes = fs.readFileSync(file);
+        await expect(review({action: "formula", keyID: cost, formula: `field("${next.fieldID}") + 1`})).rejects.toThrow(/circular/);
+        await expect(review({action: "formula", keyID: cost, formula: "true"})).rejects.toThrow(/expected number/);
+        await expect(set(cost, 20)).rejects.toThrow(/read-only/);
+        expect(fs.readFileSync(file)).toEqual(protectedBytes);
+        await set(keyID, 0);
+        expect((await cell(next.fieldID, viewID)).typed).toBe(5);
+        await review({action: "formula", keyID: cost, formula: `100 / field("${keyID}")`});
+        expect(await cell(cost, viewID)).toMatchObject({typed: null, error: "division by zero"});
+        await set(keyID, 4);
+        expect((await cell(next.fieldID, viewID)).typed).toBe(30);
+        const live = fs.readFileSync(file);
+        const history = await database("history", {id, viewID, created});
+        expect(history.rows[0].cells.find(c => c.keyID === cost).typed).toBe(21);
+        const http = await api("/api/av/renderHistoryAttributeView", {id, viewID, created});
+        expect(http.view.rows[0].cells.find(c => c.value.keyID === cost).value.number.content).toBe(21);
+        const report = async params => (await database("report", {id, report: params})).report;
+        const current = await report({measure: cost});
+        expect(current.total.sum).toBe(25);
+        const capture = "2025-03-12-101112-update";
+        expect(current.captures).toContain(capture);
+        const past = await report({measure: cost, capture});
+        expect(past.total.sum).toBe(21);
+        const oldReport = await api("/api/knowledge/call", {notebook, object: `database:${id}`, action: "database_report",
+            report: {measure: cost, capture, drill: past.cells[0].id, revision: past.revision}});
+        expect(oldReport.report.records[0]).toMatchObject({itemID, value: 21});
+        await expect(report({measure: cost, revision: past.revision, drill: past.cells[0].id})).rejects.toThrow(/changed/);
+        await expect(report({measure: next.fieldID, capture})).rejects.toThrow(/unavailable/);
+        await expect(report({capture: "../storage"})).rejects.toThrow(/not captured/);
+        await explorer.getByText("Charts and pivots", {exact: true}).click();
+        await explorer.getByLabel("Measure", {exact: true}).selectOption(cost);
+        const chart = explorer.locator(".database-report__chart");
+        await expect(chart.getByRole("button", {name: "25"})).toBeVisible();
+        await explorer.getByLabel("Compare with").selectOption(capture);
+        await expect(chart).toContainText("Change: 4");
+        await explorer.getByLabel("Presentation").selectOption("pivot");
+        await chart.getByRole("button", {name: "21"}).click();
+        await expect(explorer.locator(`[data-item="${itemID}"]`)).toContainText("Design");
+        await expect(explorer.locator(`[data-item="${itemID}"]`)).toContainText("21");
+        await chart.getByRole("button", {name: "25"}).click();
+        await expect(explorer.locator(`[data-item="${itemID}"]`)).toContainText("25");
+        expect(fs.readFileSync(file)).toEqual(live);
+        await page.keyboard.press("Escape");
+        await expect(embedded.locator(`.av__row[data-id="${itemID}"] [data-col-id="${cost}"]`)).toContainText("25");
+        const stored = JSON.parse(fs.readFileSync(file, "utf8")).keyValues.find(c => c.key.id === cost);
+        expect(stored.values || []).toHaveLength(0);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database linked values and totals track related edits after an empty rollup", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Reporting", "Linked values");
+        const create = async name => {
+            const blockID = await newNodeID(scribli);
+            const {id} = await database("create", {name, blockID});
+            await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+            return id;
+        };
+        const id = await create("Projects");
+        const tasks = await create("Tasks");
+        const add = async (owner, content) => (await database("item_add", {id: owner, content, detached: true})).itemID;
+        const project = await add(id, "Launch");
+        const a = await add(tasks, "Draft");
+        const b = await add(tasks, "Review");
+        const {keyID: hours} = await database("key_add", {id: tasks, name: "Hours", type: "number"});
+        const set = (itemID, content) => database("item_update", {id: tasks, keyID: hours, itemID, value: JSON.stringify({type: "number", number: {content, isNotEmpty: true}})});
+        await set(a, 0);
+        await set(b, 8);
+        await database("key_add", {id, name: "Unconfigured", type: "rollup"});
+        const {keyID} = await database("key_add", {id, name: "Tasks", type: "relation"});
+        await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+            action: "updateAttrViewColRelation", avID: id, keyID, id: tasks, isTwoWay: false, format: "Tasks"
+        }]}]});
+        const read = async owner => (await database("describe", {id: owner})).database;
+        await expect.poll(async () => (await read(id)).fields.find(f => f.id === keyID).relation?.avID).toBe(tasks);
+        await database("item_update", {id, keyID, itemID: project, value: JSON.stringify({type: "relation", relation: {blockIDs: [a, b]}})});
+        await openDoc(scribli, host, "Reporting");
+        const embedded = visibleEditor(page).locator(`.av[data-av-id="${id}"]`);
+        await embedded.locator("[data-type=av-more]").click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Manage fields", {exact: true}).click();
+        await explorer.getByPlaceholder("New field name").fill("Total hours");
+        await explorer.getByLabel("Type", {exact: true}).selectOption("rollup");
+        await explorer.getByLabel("Linked field").selectOption(hours);
+        await explorer.getByLabel("Calculation").selectOption("Sum");
+        await explorer.getByText("Preview changes", {exact: true}).click();
+        await explorer.getByText("Apply field change", {exact: true}).click();
+        await explorer.locator("summary").click();
+        await expect(explorer.locator("details")).toContainText("Reads field");
+        const db = await read(id);
+        const total = db.fields.find(f => f.name === "Total hours").id;
+        expect(db.dependencies).toContainEqual({kind: "lookup", fieldID: total, databaseID: tasks, targetID: hours});
+        const typed = async key => (await database("render", {id})).rows[0].cells.find(c => c.keyID === key).typed;
+        expect(await typed(total)).toEqual([8]);
+        const make = async () => {
+            const batch = {revision: (await read(id)).revision, schema: {action: "create", name: "Values", type: "rollup", lookup: {
+                relationID: keyID, databaseID: tasks, revision: (await read(tasks)).revision, fieldID: hours, operator: ""
+            }}};
+            const {fieldID, plan} = (await database("preview_cells", {id, batch})).batch;
+            return {...batch, plan, schema: {...batch.schema, newID: fieldID}};
+        };
+        const stale = await make();
+        await set(b, 12);
+        await expect(database("apply_cells", {id, batch: stale})).rejects.toThrow(/database changed/);
+        const batch = await make();
+        await api("/api/knowledge/call", {notebook, action: "apply_cells", object: `database:${id}`, batch});
+        expect(await typed(batch.schema.newID)).toEqual([0, 12]);
+        expect(await typed(total)).toEqual([12]);
+        const reverse = (await database("describe", {id: tasks, includeIncoming: true})).database.incoming;
+        const http = await api("/api/knowledge/call", {action: "describe_database", notebook, object: `database:${tasks}`, includeIncoming: true});
+        expect(http.database.incoming).toEqual(reverse);
+        expect(reverse.unavailable).toEqual([]);
+        expect(reverse.references.filter(ref => ref.targetID === hours).map(ref => ref.ownerName).sort()).toEqual(["Total hours", "Values"]);
+        await explorer.locator(`[data-database="database:${tasks}"]`).click();
+        await explorer.getByText("Where used", {exact: true}).click();
+        await explorer.locator("main select").selectOption(hours);
+        await expect(explorer.locator("main tr")).toHaveCount(2);
+        await explorer.locator("main tr").filter({hasText: "Total hours"}).getByText("Projects", {exact: true}).click();
+        await expect(explorer.locator("main h2")).toHaveText("Projects");
+        await page.keyboard.press("Escape");
+        await expect(embedded.locator(`.av__row[data-id="${project}"] [data-col-id="${total}"]`)).toContainText("12");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database presentation reviews per-view colors, numeric formats, stale changes and undo", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Presentation register", "Formatting fixture");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Presentation", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await database("key_add", {id, name: "Cost", type: "number"});
+        const {itemID} = await database("item_add", {id, content: "Free sample", detached: true});
+        await database("item_update", {id, keyID, itemID, value: JSON.stringify({type: "number", number: {content: 0, isNotEmpty: true}})});
+        const read = async () => (await database("describe", {id})).database;
+        const table = (await read()).currentView;
+        const gallery = (await database("view_add", {id, name: "Cards", layout: "gallery"})).viewID;
+        await openDoc(scribli, host, "Presentation register");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        const open = () => explorer.getByText("Field and view formatting", {exact: true}).click();
+        await open();
+        const before = await read();
+        const schema = {action: "colors", viewID: gallery, colors: [{id: await newNodeID(scribli), enabled: true, color: "#ff8800",
+            filter: {column: keyID, operator: "=", value: {type: "number", number: {content: 0, isNotEmpty: true}}}}]};
+        const batch = {revision: before.revision, schema};
+        const preview = async batch => (await database("preview_cells", {id, batch})).batch;
+        const apply = async batch => api("/api/knowledge/call", {notebook, action: "apply_cells", object: `database:${id}`, batch: {...batch, plan: (await preview(batch)).plan}});
+        await explorer.getByLabel("Number format").selectOption("USD");
+        await explorer.getByText("Preview changes", {exact: true}).click();
+        await expect(explorer.locator("[role=status]")).toContainText("USD");
+        await apply(batch);
+        const render = async viewID => (await database("render", {id, viewID})).rows.find(row => row.id === itemID);
+        expect((await render(gallery)).color).toBe("#ff8800");
+        expect((await render(table)).color).toBeUndefined();
+        await explorer.getByText("Save", {exact: true}).click();
+        await expect(explorer.locator("[role=status]")).toContainText(/changed|stale/);
+        await apply({revision: (await read()).revision, undo: true});
+        expect((await read()).revision).toBe(before.revision);
+        await explorer.getByText("Cancel", {exact: true}).click();
+        await open();
+        await explorer.getByLabel("Views", {exact: true}).selectOption(table);
+        await explorer.getByText("Conditional colors", {exact: true}).click();
+        await page.locator("[data-color-action=add]").click();
+        await page.locator("[data-color-control=field]").selectOption(keyID);
+        await page.locator("[data-color-control=operator]").selectOption("=");
+        await page.locator("[data-color-control=value]").fill("0");
+        await page.locator("[data-color-action=save]").click();
+        await explorer.getByText("Save", {exact: true}).click();
+        await open();
+        expect((await render(table)).color).toBe("#ea6565");
+        expect((await render(gallery)).color).toBeUndefined();
+        await explorer.getByLabel("Number format").selectOption("USD");
+        await explorer.getByText("Preview changes", {exact: true}).click();
+        await explorer.getByText("Save", {exact: true}).click();
+        await expect(explorer.getByText("Field and view formatting", {exact: true})).toBeVisible();
+        expect((await read()).fields.find(f => f.id === keyID).numberFormat).toBe("USD");
+        expect((await render(table)).cells.find(cell => cell.keyID === keyID)).toMatchObject({typed: 0, value: "$0.00"});
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Spatial views preserve zero coordinates and open original graph records from Canvas", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Places register", "Location fixture");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Places", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const add = async content => (await database("item_add", {id, content, detached: true})).itemID;
+        const a = await add("Equator");
+        const b = await add("Unknown");
+        const c = await add("Beyond range");
+        const field = async (name, type) => (await database("key_add", {id, name, type})).keyID;
+        const latitude = await field("Latitude", "number");
+        const longitude = await field("Longitude", "number");
+        const keyID = await field("Route", "relation");
+        const back = await newNodeID(scribli);
+        await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+            action: "updateAttrViewColRelation", avID: id, keyID, id, backRelationKeyID: back, isTwoWay: true, format: "Route", name: "Return"
+        }]}]});
+        const read = async () => (await database("describe", {id})).database;
+        await expect.poll(async () => (await read()).fields.some(f => f.id === back)).toBe(true);
+        const link = (itemID, to) => database("item_update", {id, keyID, itemID, value: JSON.stringify({type: "relation", relation: {blockIDs: [to]}})});
+        const number = (itemID, keyID, content) => database("item_update", {id, keyID, itemID, value: JSON.stringify({type: "number", number: {content, isNotEmpty: true}})});
+        await number(a, latitude, 0);
+        await number(a, longitude, 0);
+        await number(c, latitude, 95);
+        await link(a, b);
+        const record = item => `record:${id}:${item}`;
+        const spatial = {mode: "graph", focus: record(a), depth: 2};
+        const graph = async () => (await database("spatial", {id, spatial})).spatial;
+        const old = await graph();
+        expect(old.links).toHaveLength(1);
+        await link(b, c);
+        await expect(database("save_spatial_canvas", {id, spatial, plan: old.plan})).rejects.toThrow(/changed/);
+        const current = await graph();
+        expect(current.links).toHaveLength(2);
+        expect(current.nodes.find(n => n.id === record(c)).distance).toBe(2);
+        const map = {mode: "map", latitude, longitude};
+        const view = (await database("spatial", {id, spatial: map})).spatial;
+        expect(view.nodes.find(n => n.id === record(a))).toMatchObject({latitude: 0, longitude: 0});
+        expect(view.nodes.find(n => n.id === record(b)).issue).toBe("missing");
+        expect(view.nodes.find(n => n.id === record(c)).issue).toBe("invalid");
+        const http = await api("/api/knowledge/call", {action: "database_spatial", notebook, object: `database:${id}`, spatial: map});
+        expect(http.spatial.nodes).toEqual(view.nodes);
+        await openDoc(scribli, host, "Places register");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Graph and locations", {exact: true}).click();
+        await expect(explorer.locator("[role=status]")).toContainText("Database links: 2");
+        await explorer.getByLabel("Graph and locations").selectOption("map");
+        await expect(explorer.locator("[role=status]")).toContainText("Not plotted: 2");
+        await expect(explorer.locator(".database-spatial__list")).toContainText("0, 0");
+        await expect(explorer.locator("canvas")).toBeVisible();
+        await explorer.getByLabel("Graph and locations").selectOption("graph");
+        const before = await read();
+        await explorer.getByText("Save graph to Canvas").click();
+        const status = explorer.locator("[role=status]");
+        await expect(status).toContainText("Saved to Canvas library");
+        const board = (await status.innerText()).split(": ").pop();
+        const canvas = await branchClient(page, {}, "canvas");
+        const saved = (await canvas("get", {id: board})).canvas;
+        expect(saved.edges).toHaveLength(2);
+        expect(saved.nodes.map(n => n.scribli.refID).sort()).toEqual([a, b, c].map(record).sort());
+        expect((await read()).revision).toBe(before.revision);
+        await page.keyboard.press("Escape");
+        const doc = await createDoc(scribli, "Locations board", `\`\`\`scribli-canvas\n${board}\n\`\`\``);
+        await openDoc(scribli, doc, "Locations board");
+        await visibleCanvas(page).locator(`[data-ref-id="${record(a)}"] [data-type=canvas-open-node]`).click();
+        await expect(page.locator(".record-page h2")).toHaveText("Equator");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database reciprocal replacements update both directions for self and external records", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Relations register", "Relations fixture");
+        const create = async name => {
+            const blockID = await newNodeID(scribli);
+            const {id} = await database("create", {name, blockID});
+            await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+            return id;
+        };
+        const id = await create("Projects");
+        const add = async (owner, content) => (await database("item_add", {id: owner, content, detached: true})).itemID;
+        const project = await add(id, "Main project");
+        const sibling = await add(id, "Other project");
+        for (const dest of [id, await create("Tasks")]) {
+            const a = await add(dest, "Alpha");
+            const b = await add(dest, "Beta");
+            const c = await add(dest, "Gamma");
+            const {keyID} = await database("key_add", {id, name: "Links", type: "relation"});
+            const back = await newNodeID(scribli);
+            await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+                action: "updateAttrViewColRelation", avID: id, keyID, id: dest, backRelationKeyID: back, isTwoWay: true, format: "Links", name: "Projects"
+            }]}]});
+            const read = async () => (await api("/api/av/getAttributeView", {id: dest})).av.keyValues.find(k => k.key.id === back);
+            await expect.poll(async () => !!await read()).toBe(true);
+            const set = (itemID, blockIDs) => database("item_update", {id, keyID, itemID, value: JSON.stringify({type: "relation", relation: {blockIDs}})});
+            const refs = async item => ((await read()).values.find(v => v.blockID === item)?.relation.blockIDs || []).sort();
+            await set(project, [a, b]);
+            await set(sibling, [a]);
+            await set(project, [b, c]);
+            expect(await refs(a)).toEqual([sibling]);
+            expect(await refs(b)).toEqual([project]);
+            expect(await refs(c)).toEqual([project]);
+            await set(project, [a]);
+            expect(await refs(a)).toEqual([sibling, project].sort());
+            expect(await refs(b)).toEqual([]);
+            expect(await refs(c)).toEqual([]);
+            await expect(set(project, [await newNodeID(scribli)])).rejects.toThrow(/not found/);
+            expect(await refs(a)).toEqual([sibling, project].sort());
+            await set(project, []);
+            expect(await refs(a)).toEqual([sibling]);
+            const constrain = async (owner, field, validation) => {
+                const {revision} = (await database("describe", {id: owner})).database;
+                const batch = {revision, schema: {action: "validate", keyID: field, validation}};
+                const {plan} = (await database("preview_cells", {id: owner, batch})).batch;
+                return api("/api/knowledge/call", {notebook, object: `database:${owner}`, action: "apply_cells", batch: {...batch, plan}});
+            };
+            if (dest === id) {
+                await set(project, [sibling]);
+                await openDoc(scribli, host, "Relations register");
+                const embedded = visibleEditor(page).locator(`.av[data-av-id="${id}"]`);
+                await embedded.locator("[data-type=av-more]").click({force: true});
+                await page.locator(".av__panel [data-type=database-catalog]").click();
+                const explorer = page.locator(".database-catalog");
+                await explorer.getByText("Manage fields", {exact: true}).click();
+                await explorer.getByLabel("Field operation").selectOption("validate");
+                await explorer.getByLabel("Field", {exact: true}).selectOption(keyID);
+                await explorer.getByLabel("Use as parent field", {exact: false}).check();
+                await explorer.getByText("Preview changes", {exact: true}).click();
+                await explorer.getByText("Apply field change", {exact: true}).click();
+                await explorer.getByText("Show hierarchy", {exact: true}).click();
+                await expect(explorer.locator("[data-depth='2'] button")).toHaveText("Main project");
+                const describe = async () => (await database("describe", {id, includeItems: true})).database;
+                const tree = await describe();
+                expect(tree.hierarchies[keyID].find(item => item.itemID === project)).toEqual({itemID: project, parentID: sibling, depth: 2});
+                await expect(set(a, [project])).rejects.toThrow(/hierarchy cycle/);
+                await expect(set(project, [b, c])).rejects.toThrow(/too many links/);
+                expect((await describe()).revision).toBe(tree.revision);
+                await page.keyboard.press("Escape");
+                await expect(explorer).toHaveCount(0);
+            } else {
+                await constrain(id, keyID, {maxLinks: 1});
+                await constrain(dest, back, {maxLinks: 1});
+                const files = () => [id, dest].map(owner => fs.readFileSync(path.join(scribli.workspace, "data", "storage", "av", `${owner}.json`)));
+                const before = files();
+                await expect(set(project, [b, c])).rejects.toThrow(/too many links/);
+                await expect(set(project, [a])).rejects.toThrow(/too many links/);
+                expect(files()).toEqual(before);
+                await set(project, [b]);
+                expect(await refs(b)).toEqual([project]);
+                const knowledge = await branchClient(page, {notebook}, "knowledge");
+                const linkAt = async owner => (await database("describe", {id: owner, includeLinks: true})).database.links.find(link =>
+                    [link.from, link.to].includes(`record:${dest}:${b}`) && [link.from, link.to].includes(`record:${id}:${project}`));
+                const edge = await linkAt(id);
+                expect((await linkAt(dest)).id).toBe(edge.id);
+                const initial = await knowledge("get");
+                const defined = await knowledge("define", {revision: initial.revision, field: {name: "Allocation", type: "number"}});
+                const field = defined.fields.find(f => f.name === "Allocation");
+                const unchanged = files();
+                const embedded = visibleEditor(page).locator(`.av[data-av-id="${id}"]`);
+                await embedded.locator("[data-type=av-more]").click({force: true});
+                await page.locator(".av__panel [data-type=database-catalog]").click();
+                const explorer = page.locator(".database-catalog");
+                await explorer.getByText("Database links", {exact: true}).click();
+                await explorer.locator(`button[title="${edge.id}"]`).click();
+                const panel = page.locator(".knowledge");
+                await panel.getByLabel("Allocation").fill("25");
+                await panel.getByRole("button", {name: "Save", exact: true}).click();
+                await expect(panel.getByRole("button", {name: "Clear", exact: true})).toBeVisible();
+                const stored = await api("/api/knowledge/call", {notebook, action: "get", object: edge.id});
+                expect(stored.objects[0].properties[field.id]).toBe(25);
+                const query = await knowledge("query", {query: {kind: "relationship", relation: "native", from: edge.from, to: edge.to}});
+                expect(query.total).toBe(1);
+                expect(query.objects[0].properties[field.id]).toBe(25);
+                expect(files()).toEqual(unchanged);
+                await page.keyboard.press("Escape");
+                await expect(panel).toHaveCount(0);
+                await page.keyboard.press("Escape");
+                await expect(explorer).toHaveCount(0);
+                await set(project, []);
+                await expect(knowledge("get", {object: edge.id})).rejects.toThrow();
+                await set(project, [b]);
+                const fresh = await linkAt(dest);
+                expect(fresh.id).not.toBe(edge.id);
+                expect((await knowledge("get", {object: fresh.id})).objects[0].properties[field.id]).toBeUndefined();
+            }
+        }
+        await openDoc(scribli, host, "Relations register");
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("Other project");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database validation checks existing records and protects native and reviewed edits", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Validation register", "Validation fixture");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Review scores", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await database("key_add", {id, name: "Score", type: "number"});
+        const first = await database("item_add", {id, content: "First", detached: true});
+        const second = await database("item_add", {id, content: "Second", detached: true});
+        const number = content => ({type: "number", number: {content, isNotEmpty: true}});
+        const set = (itemID, n) => database("item_update", {id, itemID, keyID, value: JSON.stringify(number(n))});
+        await set(first.itemID, 0);
+        await set(second.itemID, 5);
+        await openDoc(scribli, host, "Validation register");
+        const embedded = visibleEditor(page).locator(`.av[data-av-id="${id}"]`);
+        await expect(embedded).toContainText("Second");
+        await embedded.locator("[data-type=av-more]").click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await expect(explorer.locator("h2")).toHaveText("Review scores");
+        await explorer.getByText("Manage fields", {exact: true}).click();
+        await explorer.getByLabel("Field operation").selectOption("validate");
+        await explorer.getByLabel("Field", {exact: true}).selectOption(keyID);
+        await explorer.getByLabel("Unique nonblank values").check();
+        await explorer.getByLabel("Whole numbers only").check();
+        await explorer.getByLabel("Minimum").fill("1");
+        await explorer.getByLabel("Maximum", {exact: true}).fill("10");
+        const preview = () => explorer.getByText("Preview changes", {exact: true}).click();
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const before = fs.readFileSync(file);
+        await preview();
+        await expect(explorer.locator("[role=status]")).toContainText("minimum is 1");
+        expect(fs.readFileSync(file)).toEqual(before);
+        await explorer.getByLabel("Minimum").fill("0");
+        await preview();
+        await explorer.getByText("Apply field change", {exact: true}).click();
+        await expect(explorer.getByText("Manage fields", {exact: true})).toBeVisible();
+        const db = (await database("describe", {id})).database;
+        expect(db.fields.find(f => f.id === keyID).scribliValidation).toEqual({unique: true, integer: true, minimum: 0, maximum: 10});
+        const protectedBytes = fs.readFileSync(file);
+        await expect(set(second.itemID, 0)).rejects.toThrow(/duplicate values/);
+        await expect(api("/api/av/setAttributeViewBlockAttr", {avID: id, itemID: first.itemID, keyID, value: number(11)})).rejects.toThrow(/maximum is 10/);
+        await expect(database("preview_cells", {id, batch: {revision: db.revision, changes: [{itemID: first.itemID, keyID, value: 2.5}]}})).rejects.toThrow(/whole number/);
+        const legacy = (a, b) => api("/api/av/batchSetAttributeViewBlockAttrs", {avID: id, values: [
+            {keyID, itemID: first.itemID, value: number(a)}, {keyID, itemID: second.itemID, value: number(b)}
+        ]});
+        await expect(legacy(3, 12)).rejects.toThrow(/maximum is 10/);
+        expect(fs.readFileSync(file)).toEqual(protectedBytes);
+        const batch = {revision: db.revision, changes: [{itemID: first.itemID, keyID, value: 5}, {itemID: second.itemID, keyID, value: 0}]};
+        const {plan} = (await database("preview_cells", {id, batch})).batch;
+        await database("apply_cells", {id, batch: {...batch, plan}});
+        const native = (await api("/api/av/getAttributeView", {id})).av;
+        expect(native.keyValues.find(c => c.key.id === keyID).values.find(v => v.blockID === first.itemID).number.content).toBe(5);
+        await legacy(0, 5);
+        const swapped = (await database("render", {id})).rows;
+        expect(swapped.find(r => r.id === first.itemID).cells.find(c => c.keyID === keyID).typed).toBe(0);
+        expect(swapped.find(r => r.id === second.itemID).cells.find(c => c.keyID === keyID).typed).toBe(5);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database schema previews preserve field identities, source values and native layouts", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Schema register", "Schema fixture");
+        const blockID = await newNodeID(scribli);
+        const {id, viewID} = await database("create", {name: "Field tests", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {itemID} = await database("item_add", {id, content: "First", detached: true});
+        const views = [viewID];
+        for (const layout of ["calendar", "gallery", "kanban"]) views.push((await database("view_add", {id, layout})).viewID);
+        await openDoc(scribli, host, "Schema register");
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("First");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.locator("input").fill("Field tests");
+        const manage = () => explorer.getByText("Manage fields", {exact: true}).click();
+        const preview = () => explorer.getByText("Preview changes", {exact: true}).click();
+        const confirm = () => explorer.getByText("Apply field change", {exact: true}).click();
+        const read = async () => (await database("describe", {id})).database;
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        await manage();
+        const original = fs.readFileSync(file);
+        await explorer.getByPlaceholder("New field name").fill("Estimate");
+        await preview();
+        await expect(explorer.locator("[role=status]")).toContainText("Estimate");
+        expect(fs.readFileSync(file)).toEqual(original);
+        await confirm();
+        await expect(explorer.locator("main table")).not.toHaveCount(0);
+        const keyID = (await read()).fields.find(f => f.name === "Estimate").id;
+        const set = value => database("item_update", {id, itemID, keyID, value: JSON.stringify({type: "text", text: {content: value}})});
+        await set("001");
+        const schema = {action: "convert", keyID, name: "Hours", type: "number"};
+        const invalid = {revision: (await read()).revision, schema};
+        await expect(database("preview_cells", {id, batch: invalid})).rejects.toThrow(/round-trips/);
+        expect((await read()).revision).toBe(invalid.revision);
+        await set("12.5");
+        const before = fs.readFileSync(file);
+        await explorer.getByText("Refresh", {exact: true}).click();
+        await manage();
+        await explorer.getByLabel("Field operation").selectOption("convert");
+        await explorer.getByLabel("Field", {exact: true}).selectOption(keyID);
+        await explorer.getByLabel("Type", {exact: true}).selectOption("number");
+        await explorer.getByPlaceholder("New field name").fill("Hours");
+        await preview();
+        await expect(explorer.locator("[role=status]")).toContainText("12.5");
+        await confirm();
+        await expect(explorer.locator("main h2")).toHaveText("Field tests");
+        const converted = await read();
+        const newID = converted.fields.find(f => f.name === "Hours").id;
+        expect(newID).not.toBe(keyID);
+        for (const selected of views) {
+            const cells = (await database("render", {id, viewID: selected})).rows[0].cells;
+            expect(cells.find(c => c.keyID === newID).typed).toBe(12.5);
+            expect(cells.find(c => c.keyID === keyID).typed).toBe("12.5");
+        }
+        const apply = async batch => {
+            const {plan} = (await database("preview_cells", {id, batch})).batch;
+            return (await api("/api/knowledge/call", {notebook, action: "apply_cells", object: `database:${id}`, batch: {...batch, plan}})).batch;
+        };
+        const renamed = await apply({revision: converted.revision, schema: {action: "rename", keyID: newID, name: "Time"}});
+        expect((await read()).fields.find(f => f.name === "Time").id).toBe(newID);
+        const restored = await apply({revision: renamed.revision, undo: true});
+        expect(restored.revision).toBe(converted.revision);
+        await apply({revision: restored.revision, undo: true});
+        expect(fs.readFileSync(file)).toEqual(before);
+        const template = await database("key_add", {id, name: "Summary", type: "template"});
+        await api("/api/transactions", {reqId: Date.now(), transactions: [{doOperations: [{
+            action: "updateAttrViewColTemplate", id: template.keyID, avID: id, data: "Time: .action{.Estimate}", type: "template"
+        }]}]});
+        const summary = async () => (await database("render", {id, viewID})).rows[0].cells.find(c => c.keyID === template.keyID).value;
+        await expect.poll(summary).toBe("Time: 12.5");
+        const migrated = await apply({revision: (await read()).revision, schema: {action: "rename", keyID, name: "Duration"}});
+        expect(migrated.changes).toHaveLength(2);
+        expect(await summary()).toBe("Time: 12.5");
+        await set("17");
+        await expect.poll(summary).toBe("Time: 17");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database transfers append detached CSV rows and map reordered TSV updates without altering documents", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Transfer register", "Original content");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Import review", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const field = async (name, type) => (await database("key_add", {id, name, type})).keyID;
+        const code = await field("Reference", "text");
+        const hours = await field("Hours", "number");
+        await openDoc(scribli, host, "Transfer register");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        const read = async () => (await database("describe", {id, includeItems: true})).database;
+        const before = await read();
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const doc = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(file => path.basename(file) === `${host}.sy`));
+        const original = fs.readFileSync(doc);
+        await explorer.getByText("CSV and TSV", {exact: true}).click();
+        await explorer.getByLabel("Import mode").selectOption("append");
+        const data = explorer.getByLabel("Delimited data with headers");
+        const map = async value => {
+            await data.fill(value);
+            await explorer.getByText("Map columns", {exact: true}).click();
+            await explorer.getByLabel("Destination column 1").selectOption("title");
+            await explorer.getByLabel("Destination column 3").selectOption(hours);
+            await explorer.getByText("Preview changes", {exact: true}).click();
+        };
+        await map("Name,Reference,Duration\n\"Alpha, beta\",A,0\nReview,B,bad");
+        await expect(explorer.locator("[role=status]")).toContainText("row 3");
+        expect((await read()).revision).toBe(before.revision);
+        await map("Name,Reference,Duration\n\"Alpha, beta\",A,0\nReview,B,3");
+        await explorer.getByText("Import (6)", {exact: true}).click();
+        await expect(explorer.getByText("CSV and TSV", {exact: true})).toBeVisible();
+        const appended = await read();
+        expect(appended.detached).toBe(2);
+        const ids = appended.items.map(row => row.id);
+        const batch = {revision: appended.revision, transfer: {mode: "update", format: "tsv", data: "Code\tTime\nB\t7\nA\t2", fields: [code, hours], match: code}};
+        const {plan, changes} = (await database("preview_cells", {id, batch})).batch;
+        expect(changes.find(c => c.before === 0).after).toBe(2);
+        const apply = () => api("/api/knowledge/call", {action: "apply_cells", notebook, object: `database:${id}`, batch: {...batch, plan}});
+        const updated = await apply();
+        await expect(database("apply_cells", {id, batch: {...batch, plan}})).rejects.toThrow(/changed|stale/);
+        const exported = (await database("preview_cells", {id, batch: {revision: updated.batch.revision, transfer: {mode: "export", format: "csv"}}})).batch.transfer;
+        expect(exported.data).toContain("\"Alpha, beta\"");
+        expect(exported.data).toContain(",B,7");
+        expect(exported.data).toContain(",A,2");
+        expect((await read()).items.map(row => row.id)).toEqual(ids);
+        expect(fs.readFileSync(doc)).toEqual(original);
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("Alpha, beta");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database bulk edits reject stale previews and undo only the reviewed revision", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(scribli, "Batch register", "Batch fixture");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Bulk hours", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await database("key_add", {id, name: "Hours", type: "number"});
+        for (const content of ["First", "Second"]) await database("item_add", {id, content, detached: true});
+        await openDoc(scribli, host, "Batch register");
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("Second");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.locator("input").fill("Bulk hours");
+        const edit = async () => {
+            await explorer.getByText("Bulk edit", {exact: true}).click();
+            await explorer.getByText("Select all", {exact: true}).click();
+            await explorer.locator("input[type=number]").fill("0");
+            await explorer.getByText("Preview changes", {exact: true}).click();
+            await expect(explorer.locator("[role=status] tr")).toHaveCount(2);
+        };
+        await edit();
+        const read = async () => (await database("describe", {id, includeItems: true})).database;
+        const start = await read();
+        const changes = start.items.map(({id: itemID}) => ({itemID, keyID, value: 8}));
+        const batch = {revision: start.revision, changes};
+        const preview = (await database("preview_cells", {id, batch})).batch;
+        expect(preview.changes.every(d => d.before === null)).toBe(true);
+        const apply = b => api("/api/knowledge/call", {action: "apply_cells", notebook, object: `database:${id}`, batch: b});
+        await expect(database("apply_cells", {id, batch: {...batch, changes: changes.slice(1), plan: preview.plan}})).rejects.toThrow(/preview/);
+        expect((await read()).revision).toBe(start.revision);
+        const committed = await apply({...batch, plan: preview.plan});
+        expect(committed.batch.applied).toBe(true);
+        await explorer.getByText("Apply (2)", {exact: true}).click();
+        await expect(explorer.locator("[role=status]")).toContainText("database changed");
+        await explorer.getByText("Cancel", {exact: true}).click();
+        await edit();
+        await explorer.getByText("Apply (2)", {exact: true}).click();
+        await expect(explorer.getByText("Bulk edit", {exact: true})).toBeVisible();
+        const numbers = async () => (await database("render", {id})).rows.map(row => row.cells.find(c => c.keyID === keyID).typed);
+        expect(await numbers()).toEqual([0, 0]);
+        await expect(database("preview_cells", {id, batch: {revision: committed.batch.revision, undo: true}})).rejects.toThrow(/database changed/);
+        await explorer.getByText("Bulk edit", {exact: true}).click();
+        await explorer.getByText("Preview last batch undo", {exact: true}).click();
+        await explorer.getByText("Undo (2)", {exact: true}).click();
+        await expect.poll(numbers).toEqual([8, 8]);
+        expect((await read()).revision).toBe(committed.batch.revision);
+        const date = await database("key_add", {id, name: "Window", type: "date"});
+        await explorer.getByText("Refresh", {exact: true}).click();
+        await explorer.getByText("Bulk edit", {exact: true}).click();
+        await explorer.locator("form select").first().selectOption(date.keyID);
+        await explorer.getByLabel("Start date", {exact: true}).fill("2027-02-05");
+        await explorer.getByLabel("End date", {exact: true}).fill("2027-02-02");
+        await explorer.getByText("Select all", {exact: true}).click();
+        await explorer.getByText("Preview changes", {exact: true}).click();
+        await expect(explorer.locator("[role=status]")).toContainText("expected date");
+        await explorer.getByLabel("End date", {exact: true}).fill("2027-02-08");
+        await explorer.getByText("Preview changes", {exact: true}).click();
+        await explorer.getByText("Apply (2)", {exact: true}).click();
+        await expect(explorer.getByText("Bulk edit", {exact: true})).toBeVisible();
+        const range = {start: new Date(2027, 1, 5).getTime(), end: new Date(2027, 1, 8).getTime(), dateOnly: true};
+        const rendered = await database("render", {id});
+        expect(rendered.rows.map(row => row.cells.find(c => c.keyID === date.keyID).typed)).toEqual([range, range]);
+        const native = (await api("/api/av/getAttributeView", {id})).av;
+        expect(native.keyValues.find(col => col.key.id === date.keyID).values.map(v => v.date.content2)).toEqual([range.end, range.end]);
+        await explorer.getByText("Bulk edit", {exact: true}).click();
+        await explorer.getByRole("checkbox", {name: "Paste spreadsheet rows"}).check();
+        await explorer.getByText("Select all", {exact: true}).click();
+        const sheet = explorer.locator("textarea");
+        await sheet.fill("Hours\n4");
+        await sheet.press("Control+Enter");
+        await expect(explorer.locator("[role=status]")).toContainText("number of selected records");
+        const itemOrder = await explorer.locator("form > select option").evaluateAll(options => options.map(o => o.value));
+        await sheet.fill(`Hours\t${date.keyID}\n4\t${range.end}\n6\t`);
+        await sheet.press("Control+Enter");
+        await explorer.getByText("Apply (3)", {exact: true}).click();
+        await expect(explorer.getByText("Bulk edit", {exact: true})).toBeVisible();
+        const pasted = (await database("render", {id})).rows;
+        for (const [index, item] of itemOrder.entries()) {
+            const cells = pasted.find(row => row.id === item).cells;
+            expect(cells.find(c => c.keyID === keyID).typed).toBe(index === 0 ? 4 : 6);
+            expect(cells.find(c => c.keyID === date.keyID).typed.start).toBe(index === 0 ? range.end : range.start);
+        }
+        const report = {measure: keyID, dateField: date.keyID, from: "2027-02-08"};
+        const recent = (await database("report", {id, report})).report;
+        expect(recent.total.sum).toBe(4);
+        const prior = await api("/api/knowledge/call", {notebook, action: "database_report", object: `database:${id}`,
+            report: {measure: keyID, dateField: date.keyID, through: "2027-02-05", revision: recent.revision}});
+        expect(prior.report.total.sum).toBe(6);
+        await explorer.getByText("Charts and pivots", {exact: true}).click();
+        await explorer.getByLabel("Measure", {exact: true}).selectOption(keyID);
+        await explorer.getByLabel("Filter by start date").selectOption(date.keyID);
+        await explorer.getByLabel("From date").fill("2027-02-08");
+        await explorer.getByLabel("Compare through").fill("2027-02-05");
+        const chart = explorer.locator(".database-report__chart");
+        await expect(chart).toContainText("Change: -2");
+        await chart.getByRole("button", {name: "6", exact: true}).click();
+        await expect(explorer.locator(".database-report__detail [data-item]")).toHaveAttribute("data-item", itemOrder[1]);
+        await chart.getByRole("button", {name: "4", exact: true}).click();
+        await expect(explorer.locator(".database-report__detail [data-item]")).toHaveAttribute("data-item", itemOrder[0]);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Database memberships preserve one source in two databases and agree across native layouts", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {}, "database");
+        const knowledge = await branchClient(page, {notebook}, "knowledge");
+        const host = await createDoc(scribli, "Project register", "Current projects");
+        const reference = await createDoc(scribli, "Evidence", "Baseline evidence");
+        const project = await createDoc(scribli, "Alpha project", `Preserved passage ((${reference} 'Evidence'))`);
+        const rows = [];
+        for (const name of ["Projects", "Review queue"]) {
+            const blockID = await newNodeID(scribli);
+            const {id, viewID} = await database("create", {name, blockID});
+            await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+            const {itemID} = await database("item_add", {id, viewID, blockID: project});
+            expect(itemID).toBeTruthy();
+            expect((await database("item_add", {id, viewID, blockID: project})).itemID).toBe(itemID);
+            const mapping = await api("/api/av/getAttributeViewItemIDsByBoundIDs", {avID: id, blockIDs: [project]});
+            expect(mapping[project]).toBe(itemID);
+            rows.push({id, blockID, viewID, itemID});
+        }
+        expect(rows[0].itemID).not.toBe(rows[1].itemID);
+        const {id, itemID, viewID} = rows[0];
+        const {keyID} = await database("key_add", {id, name: "Hours", type: "number"});
+        await database("item_update", {id, itemID, keyID, value: JSON.stringify({type: "number", number: {content: 0, isNotEmpty: true}})});
+        const databaseFile = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        const captured = fs.readFileSync(databaseFile);
+        const moment = new Date(2025, 2, 12, 10, 11, 12);
+        const created = String(moment.getTime() / 1000);
+        const historical = path.join(scribli.workspace, "history", "2025-03-12-101112-update", "storage", "av");
+        fs.mkdirSync(historical, {recursive: true});
+        await expect(database("history", {id, created})).rejects.toThrow(/not captured/);
+        const old = JSON.parse(captured);
+        old.keyValues.find(k => k.key.id === keyID).values[0].number.content = 7;
+        old.views[0].sorts = [{column: "unavailable-field", order: "ASC"}];
+        fs.writeFileSync(path.join(historical, `${id}.json`), JSON.stringify(old));
+        const httpHistory = await api("/api/av/renderHistoryAttributeView", {id, created});
+        expect(httpHistory.view.rows[0].cells.find(c => c.value.keyID === keyID).value.number.content).toBe(7);
+        const history = await database("history", {id, created});
+        expect(history.rows[0].cells.find(c => c.keyID === keyID).typed).toBe(7);
+        expect(fs.readFileSync(databaseFile)).toEqual(captured);
+        for (const layout of ["table", "gallery", "calendar", "kanban"]) {
+            const selected = layout === "table" ? viewID : (await database("view_add", {id, layout})).viewID;
+            const before = fs.readFileSync(databaseFile);
+            const data = await database("render", {id, viewID: selected});
+            expect(fs.readFileSync(databaseFile), layout).toEqual(before);
+            expect(data.rows, layout).toHaveLength(1);
+            expect(data.rows[0].id, layout).toBe(itemID);
+            expect(data.rows[0].blockID, layout).toBe(project);
+            expect(data.rows[0].cells.find(c => c.keyID === keyID)?.typed, layout).toBe(0);
+        }
+        await openDoc(scribli, host, "Project register");
+        for (const row of rows) {
+            await expect(visibleEditor(page).locator(`.av[data-av-id="${row.id}"]`)).toContainText("Alpha project");
+        }
+        const bound = async () => (await knowledge("query", {kind: "record", document: host})).objects.filter(o => o.boundBlock === project);
+        await expect.poll(async () => (await bound()).length).toBe(2);
+        const catalog = await database("describe", {notebook, id});
+        const metadata = await api("/api/knowledge/call", {notebook, action: "describe_database", object: `database:${id}`});
+        expect(catalog.database).toEqual(metadata.database);
+        expect(catalog.database.revision).toHaveLength(64);
+        expect(catalog.database.views.map(v => v.layout)).toEqual(["table", "gallery", "calendar", "kanban"]);
+        expect((await database("memberships", {notebook, blockID: project})).total).toBe(2);
+        await openDoc(scribli, project, "Alpha project");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.locator("select").selectOption("member");
+        await expect(explorer.locator("[data-database]")).toHaveCount(2);
+        await explorer.locator("input").fill("Projects");
+        // Opening the bound document can refresh cached native title metadata.
+        const current = await database("describe", {notebook, id});
+        expect(current.database.revision).toBe(require("node:crypto").createHash("sha256").update(fs.readFileSync(databaseFile)).digest("hex"));
+        await expect(explorer.locator("main")).toContainText(current.database.revision);
+        await expect(explorer.locator("main")).toContainText(keyID);
+        await expect(explorer.locator("main")).toContainText("Record properties");
+        const original = fs.readFileSync(databaseFile);
+        const defined = await knowledge("define", {revision: (await knowledge("get")).revision, field: {name: "Estimate", type: "number"}});
+        const field = defined.fields.find(f => f.name === "Estimate");
+        const source = await knowledge("set", {revision: defined.revision, object: project, field, value: 12});
+        const recordID = `record:${id}:${itemID}`;
+        await knowledge("set", {revision: source.revision, object: recordID, field, value: 0});
+        const request = {includeSources: true, query: {kind: "record", databaseID: id}};
+        const records = await knowledge("query", request);
+        expect(records.total).toBe(1);
+        expect(records.objects[0].properties[field.id]).toBe(0);
+        expect(records.objects[0].boundSource.properties[field.id]).toBe(12);
+        await explorer.getByText("Records and sources", {exact: true}).click();
+        await expect(explorer.locator("main td").first()).toContainText("Estimate: 0");
+        await expect(explorer.locator("main td").last()).toContainText("Estimate: 12");
+        await explorer.locator(`[data-object="${project}"]`).click();
+        const properties = page.locator(".knowledge");
+        await properties.getByLabel("Estimate", {exact: true}).fill("18");
+        await properties.getByRole("button", {name: "Save", exact: true}).click();
+        const query = () => api("/api/knowledge/call", {notebook, action: "query", ...request});
+        await expect.poll(async () => (await query()).objects[0].boundSource.properties[field.id]).toBe(18);
+        await properties.getByLabel("Object scope").selectOption("record");
+        await properties.getByLabel("Limit records to database").selectOption(id);
+        await expect(properties.locator(".knowledge__list [data-object]")).toHaveCount(1);
+        await expect(properties.locator(".knowledge__list [data-object]")).toHaveAttribute("data-object", recordID);
+        await properties.getByText("Filters and totals", {exact: true}).click();
+        await properties.getByPlaceholder("Collection name").fill("Scoped estimates");
+        await properties.getByText("Save collection", {exact: true}).click();
+        await expect.poll(async () => (await knowledge("get")).collections.find(c => c.name === "Scoped estimates")?.query.databaseID).toBe(id);
+        const collectionID = (await knowledge("get")).collections.find(c => c.name === "Scoped estimates").id;
+        expect((await knowledge("query", {collectionID})).objects.map(o => o.id)).toEqual([recordID]);
+        await page.keyboard.press("Escape");
+        await explorer.locator("main").getByText("Refresh", {exact: true}).click();
+        await expect(explorer.locator("main td").last()).toContainText("Estimate: 18");
+        expect((await query()).objects[0].properties[field.id]).toBe(0);
+        const second = await knowledge("query", {includeSources: true, query: {kind: "record", databaseID: rows[1].id}});
+        expect(second.objects[0].properties[field.id]).toBeUndefined();
+        expect(second.objects[0].boundSource.properties[field.id]).toBe(18);
+        expect(fs.readFileSync(databaseFile)).toEqual(original);
+        await explorer.locator("main").getByText("Cancel", {exact: true}).click();
+        await database("item_remove", {id, itemIDs: itemID});
+        await expect.poll(async () => (await bound()).map(o => o.nativeID)).toEqual([rows[1].itemID]);
+        await explorer.locator("input").fill("");
+        await explorer.getByText("Refresh", {exact: true}).click();
+        await expect(explorer.locator("[data-database]")).toHaveCount(1);
+        await expect(explorer.locator("main h2")).toHaveText("Review queue");
+        await explorer.locator("main button").last().click();
+        await expect(explorer).toHaveCount(0);
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${rows[1].id}"]`)).toContainText("Alpha project");
+        await openDoc(scribli, project, "Alpha project");
+        await expect(visibleEditor(page)).toContainText("Preserved passage");
+        await expect(visibleEditor(page).locator(`[data-type~="block-ref"][data-id="${reference}"]`)).toHaveText("Evidence");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Writing desk embeds only reviewed source images in an offline proof", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const asset = `assets/figure-${await newNodeID(scribli)}.png`;
+        const file = path.join(workspace, "data", asset);
+        const original = Buffer.concat([fs.readFileSync(path.join(__dirname, "../../src/assets/icon256.png")), Buffer.from("private metadata")]);
+        fs.writeFileSync(file, original);
+        const title = "Illustrated chapter";
+        const doc = await createDoc(scribli, title, `Research figure\n\n![Chapter diagram](${asset})\n\n![Missing figure](assets/not-present.png)`);
+        await openDoc(scribli, doc, title);
+        const first = await client("manuscripts");
+        const saved = await client("save_manuscript", {revision: first.revision, manuscript: {title: "Illustrated report",
+            sections: [{object: doc, heading: "Evidence", pinned: true, notes: "Editorial only"}]}});
+        expect(saved.draft.html).not.toContain("<img");
+        const query = {manuscriptID: saved.draft.id, includeImages: true};
+        const {draft} = await client("manuscripts", query);
+        expect(draft.imagesIncluded).toBe(1);
+        expect(draft.imagesOmitted).toBe(1);
+        expect(draft.html).not.toContain("Editorial only");
+        expect(draft.html).not.toContain(asset);
+        expect(draft.html).toContain("Missing figure");
+        expect(draft.html).toBe((await api("/api/knowledge/call", {notebook, action: "manuscripts", ...query})).draft.html);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Writing desk", {exact: true}).last().click();
+        const desk = page.locator(".writing-desk");
+        await desk.getByText("Split preview").click();
+        await desk.getByLabel("Include local images").check();
+        await expect(desk.locator("[data-image-summary]")).toHaveText("Images included: 1 / Images omitted: 1");
+        const image = desk.frameLocator("iframe").getByAltText("Chapter diagram");
+        await expect(image).toBeVisible();
+        await expect.poll(() => image.evaluate(el => el.naturalWidth)).toBeGreaterThan(0);
+        const src = await image.getAttribute("src");
+        expect(src).toMatch(/^data:image\/png;base64,/);
+        expect(Buffer.from(src.split(",")[1], "base64").includes("private metadata")).toBe(false);
+        const preview = await desk.locator("iframe").evaluate(el => el.srcdoc);
+        expect(preview).toBe(draft.html);
+        const browser = await chromium.launch({channel: "msedge", headless: true});
+        try {
+            const proof = await browser.newPage({offline: true});
+            await proof.setContent(preview);
+            await proof.getByAltText("Chapter diagram").evaluate(img => img.decode());
+            const pdf = await proof.pdf({preferCSSPageSize: true, printBackground: true});
+            expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
+            expect(pdf.toString("latin1")).toMatch(/\/Subtype\s*\/Image/);
+        } finally {
+            await browser.close();
+        }
+        await desk.getByLabel("Include local images").uncheck();
+        await expect(image).toHaveCount(0);
+        expect(fs.readFileSync(file)).toEqual(original);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Writing desk shares research sources and restores one earlier edition without rewriting other citations", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const title = `Field study ${Date.now()}`;
+        const doc = await createDoc(scribli, title, "One finding\n\nAnother finding");
+        await openDoc(scribli, doc, title);
+        const blocks = await visibleEditor(page).locator("[data-type=NodeParagraph]").evaluateAll(nodes => nodes.slice(0, 2).map(node => node.dataset.nodeId));
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const file = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(name => path.basename(name) === `${doc}.sy`));
+        const original = fs.readFileSync(file);
+        const initial = await client("manuscripts");
+        const saved = await client("save_manuscript", {revision: initial.revision, manuscript: {title: "Methods",
+            layout: {references: true}, sections: blocks.map(object => ({object, pinned: true}))}});
+        const manuscriptID = saved.draft.id;
+        const read = () => api("/api/knowledge/call", {notebook, action: "manuscripts", manuscriptID});
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Writing desk", {exact: true}).last().click();
+        const desk = page.locator(".writing-desk");
+        await desk.getByText("Research sources", {exact: true}).click();
+        await desk.getByText("Add research source", {exact: true}).click();
+        await desk.getByLabel("Source title", {exact: true}).fill("First edition");
+        await desk.getByLabel("Author or speaker").fill("A. Writer");
+        for (const [index, locator] of ["p. 12", "00:31:05"].entries()) {
+            const section = desk.locator("main section").nth(index);
+            await section.locator("[data-citations] summary").click();
+            await section.getByText("Cite source", {exact: true}).click();
+            await section.getByLabel("Page, chapter or timestamp").fill(locator);
+        }
+        await expect(desk.getByText("Remove unused source")).toBeDisabled();
+        await desk.locator("[data-w=save]").click();
+        await expect(desk.getByText("Sections citing this source: 2")).toBeVisible();
+        await expect.poll(async () => (await read()).draft.sources?.length).toBe(1);
+        const first = await read();
+        expect(first.draft.html.match(/First edition/g)).toHaveLength(1);
+        expect(first.draft.html.match(/href="#ref-1"/g)).toHaveLength(2);
+        expect(first.draft.markdown).toContain("[1], 00:31:05");
+        const manuscript = {id: manuscriptID, title: "Methods", layout: {references: true},
+            sources: [{...first.draft.sources[0], title: "Second edition"}],
+            sections: first.draft.sections.map(({id, object, hash, pinned, citations}) => ({id, object, hash, pinned, citations}))};
+        const changed = await client("save_manuscript", {revision: first.revision, manuscript});
+        expect(changed.draft.markdown).not.toContain("First edition");
+        await desk.getByLabel("Source title", {exact: true}).fill("Stale edit");
+        await desk.locator("[data-w=save]").click();
+        await expect(desk.getByRole("status").first()).toContainText(/changed|revision/i);
+        const past = await client("manuscripts", {manuscriptID, at: first.revision});
+        expect(past.draft.html).toBe(first.draft.html);
+        const restored = await api("/api/knowledge/call", {notebook, action: "save_manuscript", manuscriptID,
+            revision: changed.revision, restoreRevision: first.revision, restoreSection: manuscript.sections[0].id});
+        expect(restored.draft.markdown).toContain("1. A. Writer. First edition");
+        expect(restored.draft.markdown).toContain("2. A. Writer. Second edition");
+        expect(fs.readFileSync(file)).toEqual(original);
+    } finally {
+        await scribli.close();
+    }
+});
+
+test("Writing desk assembles native sections, compares pins and restores reviewed text", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const title = `Chapter ${Date.now()}`;
+        const doc = await createDoc(scribli, title, "A **reviewed** paragraph");
+        await openDoc(scribli, doc, title);
+        const paragraph = await visibleEditor(page).locator("[data-type=NodeParagraph]").first().getAttribute("data-node-id");
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const nativePath = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(file => path.basename(file) === `${doc}.sy`));
+        const before = fs.readFileSync(nativePath);
+        const first = await client("manuscripts");
+        const saved = await client("save_manuscript", {revision: first.revision, manuscript: {title: "Field notes", goal: 500,
+            sections: [{object: paragraph, heading: "Evidence", pinned: true, notes: "Not for publication", citation: "Interview 7"}]}});
+        const manuscriptID = saved.draft.id;
+        expect(saved.draft.markdown).toContain("**reviewed**");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Writing desk", {exact: true}).last().click();
+        const desk = page.locator(".writing-desk");
+        await expect(desk.locator("main pre")).toContainText("reviewed");
+        await desk.getByLabel("Section source", {exact: true}).selectOption(doc);
+        await desk.getByText("Add section", {exact: true}).click();
+        const second = desk.locator("main section").nth(1);
+        await second.getByPlaceholder("Optional heading").fill("Introduction");
+        await second.getByLabel("Editorial stage").selectOption("review");
+        await second.getByText("Move up", {exact: true}).click();
+        await desk.getByText("Save manuscript", {exact: true}).click();
+        await expect(desk.locator("main pre").first()).toContainText("reviewed");
+        const read = () => api("/api/knowledge/call", {action: "manuscripts", notebook, manuscriptID});
+        const edited = await read();
+        expect(edited.draft.sections.map(p => p.object)).toEqual([doc, paragraph]);
+        expect(edited.draft.sections[0].stage).toBe("review");
+        expect(edited.draft.markdown).not.toContain("Not for publication");
+        expect(edited.draft.markdown).toContain("Interview 7");
+        expect(fs.readFileSync(nativePath)).toEqual(before);
+        await updateBlock(scribli, paragraph, "Changed after review");
+        await expect.poll(async () => (await read()).draft.sections[1].changed).toBe(true);
+        await desk.locator("[data-w=reload]").click();
+        await expect(desk.locator("main section").first().locator("pre")).toHaveText("Changed after review");
+        await expect(second.locator("pre").first()).toContainText("reviewed");
+        await second.getByText("Compare current source").click();
+        await second.getByText("Use current source").click();
+        await desk.locator("[data-w=save]").click();
+        await expect.poll(async () => (await client("manuscripts", {manuscriptID})).draft.sections[1].markdown).toBe("Changed after review");
+        await desk.getByLabel("Manuscript versions").selectOption(edited.revision);
+        await desk.getByText("Preview version").click();
+        await expect(second.locator("pre").first()).toContainText("reviewed");
+        await desk.getByText("Restore version").click();
+        await expect(desk.locator("[data-w=restore]")).toBeHidden();
+        const restored = await read();
+        expect(restored.draft.sections[1].markdown).toContain("reviewed");
+        expect(restored.draft.sections[0].markdown).toBe("Changed after review");
+        const current = restored.draft.sections[0];
+        const suggestion = await client("editorial", {revision: restored.revision, manuscriptID, editorial: {
+            section: current.id, operation: "suggest", hash: current.hash, start: 8, quote: "after", text: "during",
+        }});
+        const thread = suggestion.draft.sections[0].threads[0];
+        expect(thread.state).toBe("open");
+        await desk.locator("[data-w=reload]").click();
+        const panel = desk.locator(".writing-review").first();
+        await panel.locator("summary").first().click();
+        await expect(panel.locator("[data-threads] del")).toHaveText("after");
+        await expect(panel.locator("[data-threads] ins")).toHaveText("during");
+        await panel.getByText("Show passage").click();
+        expect(await panel.getByLabel("Select a passage").evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd))).toBe("after");
+        await panel.getByPlaceholder("Reply").fill("Confirmed against the transcript");
+        await panel.getByRole("button", {name: "Reply", exact: true}).click();
+        await expect(panel).toContainText("Confirmed against the transcript");
+        await panel.getByText("Accept and pin").click();
+        await expect(panel.locator("[data-threads] article")).toHaveAttribute("data-state", "accepted");
+        const accepted = await read();
+        expect(accepted.draft.sections[0].pinned).toBe(true);
+        expect(accepted.draft.markdown).toContain("Changed during review");
+        expect(accepted.draft.markdown).not.toContain("Confirmed against");
+        expect((await getBlockKramdown(scribli, paragraph)).kramdown).toContain("Changed after review");
+        await panel.getByLabel("Select a passage").evaluate(el => el.setSelectionRange(0, 7));
+        await panel.locator("[data-proposal]").fill("Verify first word");
+        await panel.getByText("Add comment", {exact: true}).click();
+        await expect(panel.locator("[data-threads] article")).toHaveCount(2);
+        const reviewed = await client("manuscripts", {manuscriptID});
+        const comment = reviewed.draft.sections[0].threads[1];
+        expect(comment.quote).toBe("Changed");
+        const resolved = await api("/api/knowledge/call", {notebook, manuscriptID, revision: reviewed.revision, action: "editorial",
+            editorial: {operation: "resolve", id: comment.id, section: current.id}});
+        expect(resolved.draft.sections[0].threads[1].state).toBe("resolved");
+        await desk.locator("[data-w=reload]").click();
+        await expect(panel.locator("article").last()).toHaveAttribute("data-state", "resolved");
+        await desk.getByText("Print layout", {exact: true}).click();
+        await desk.getByPlaceholder("Author or byline").fill("Research team");
+        await desk.getByLabel("Paper size").selectOption("A5");
+        await desk.getByLabel("Numbered references").check();
+        await desk.getByLabel("Table of contents").check();
+        await desk.getByLabel("Start sections on new pages").check();
+        await desk.locator("[data-w=save]").click();
+        await expect(desk.getByText("Download HTML")).toBeEnabled();
+        await desk.getByText("Split preview").click();
+        const proof = desk.frameLocator("iframe");
+        await expect(proof.locator("nav li")).toHaveCount(2);
+        await expect(proof.locator("body")).toContainText("Research team");
+        await expect(proof.locator("body")).not.toContainText("Not for publication");
+        await expect(proof.locator("body")).not.toContainText("Verify first word");
+        await expect(proof.locator("footer li")).toHaveText("Interview 7");
+        await expect(proof.locator("section").first()).toHaveCSS("break-before", "page");
+        const publication = await client("manuscripts", {manuscriptID});
+        expect(publication.draft.layout.paper).toBe("A5");
+        expect(publication.draft.html).toBe((await read()).draft.html);
+        expect(publication.draft.html).toContain("size:A5");
+        const geometry = await desk.evaluate(el => {
+            const a = el.querySelector("main").getBoundingClientRect();
+            const b = el.querySelector("iframe").getBoundingClientRect();
+            return a.right <= b.left && a.top === b.top && b.width > 200;
+        });
+        expect(geometry).toBe(true);
+        await desk.getByText("Split preview").click();
+        await panel.locator("summary").first().click();
+        await panel.getByText("Track changes in Markdown").click();
+        await panel.getByLabel("Edit proposed text").fill("Changed before review");
+        await panel.getByText("Submit as one suggestion").click();
+        const last = panel.locator("[data-threads] article").last();
+        await expect(last.locator("del")).toHaveText("during");
+        await expect(last.locator("ins")).toHaveText("before");
+        await last.getByText("Accept and pin").click();
+        await expect(desk.locator("main section").first().locator("pre").first()).toHaveText("Changed before review");
+        await desk.getByLabel("Manuscript versions").selectOption(edited.revision);
+        await desk.getByText("Preview version").click();
+        await desk.getByText("Restore only this section").first().click();
+        await expect(desk.locator("[data-w=restore]")).toBeHidden();
+        const partial = await read();
+        expect(partial.draft.layout.byline).toBe("Research team");
+        expect(partial.draft.sections[0].pinned).toBe(false);
+        expect(partial.draft.sections[0].markdown).toBe("Changed after review");
+        expect(partial.draft.sections[1].markdown).toBe(publication.draft.sections[1].markdown);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Notebook capture inbox preserves drafts, provenance and encrypted filing history", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Inbox QA", password})).notebook.id;
+        const doc = await api("/api/filetree/createDocWithMd", {notebook, path: "/Interview", markdown: "Interview transcript"});
+        await page.evaluate(id => window.openFileByURL(`scribli://blocks/${id}?focus=1`), doc);
+        await expect(visibleEditor(page)).toContainText("Interview transcript");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Capture inbox", {exact: true}).last().click();
+        const inbox = page.locator(".notebook-inbox");
+        const body = inbox.locator("textarea");
+        await body.fill("Private interview question\nCheck supporting evidence");
+        await body.press("Control+Enter");
+        await expect(inbox.locator("[data-list] button")).toHaveText("Private interview question");
+        const initial = await client("query", {query: {kind: "capture", captureState: "inbox", search: "evidence"}});
+        expect(initial.total).toBe(1);
+        const item = initial.objects[0];
+        expect(item.capture.origin).toBe(doc);
+        expect(item.capture.source).toBe("local-ui");
+        await body.fill("Working draft");
+        const competing = await client("capture", {revision: initial.revision, object: item.id, capture: {text: "New evidence"}});
+        await inbox.getByText("Save capture").click();
+        await expect(inbox.getByRole("status")).toContainText("refresh");
+        await expect(body).toHaveValue("Working draft");
+        await inbox.getByText("Compare with latest").click();
+        await expect(inbox.locator("pre")).toContainText("New evidence");
+        await inbox.getByText("Keep my text").click();
+        await inbox.getByLabel("Filing document").selectOption(doc);
+        await inbox.getByText("File under document").click();
+        await expect(inbox.getByLabel("Capture status")).toHaveValue("filed");
+        const filed = await api("/api/knowledge/call", {notebook, action: "get", object: item.id});
+        expect(filed.objects[0].capture.text).toBe("Working draft");
+        expect(filed.objects[0].document).toBe(doc);
+        expect((await client("get", {object: item.id, at: competing.revision})).objects[0].capture.text).toBe("New evidence");
+        await inbox.locator("[data-i=archive]").click();
+        await expect(inbox.getByLabel("Capture status")).toHaveValue("archived");
+        await inbox.getByText("Return to inbox").click();
+        await expect(inbox.getByLabel("Capture status")).toHaveValue("inbox");
+        await inbox.locator("[data-i=history]").click();
+        await expect(inbox.locator("section pre").last()).toContainText("Check supporting evidence");
+        const journal = fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json"));
+        expect(journal.includes("Private interview question")).toBe(false);
+        await api("/api/notebook/closeNotebook", {notebook});
+        await expect(inbox).toHaveCount(0);
+        await expect(client("get", {object: item.id})).rejects.toThrow();
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
+        const restored = await client("query", {kind: "capture"});
+        expect(restored.total).toBe(1);
+        expect(restored.objects[0].id).toBe(item.id);
+        expect(restored.objects[0].capture.state).toBe("inbox");
+        expect(restored.objects[0].capture.origin).toBe(doc);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Dashboard pins reports, filters peer widgets and keeps historical layouts separate from live data", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const database = await branchClient(page, {notebook}, "database");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const host = await createDoc(scribli, "Widget register", "Editorial plan");
+        const blockID = await newNodeID(scribli);
+        const {id} = await database("create", {name: "Widget data", blockID});
+        await insertBlock(scribli, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await database("key_add", {id, name: "Hours", type: "number"});
+        const set = (itemID, content) => database("item_update", {id, itemID, keyID, value: JSON.stringify({type: "number", number: {content, isNotEmpty: true}})});
+        const first = await database("item_add", {id, content: "Design", detached: true});
+        const second = await database("item_add", {id, content: "Review", detached: true});
+        await set(first.itemID, 3);
+        await set(second.itemID, 7);
+        const capture = "2025-03-12-101112-update";
+        const dir = path.join(scribli.workspace, "history", capture, "storage", "av");
+        fs.mkdirSync(dir, {recursive: true});
+        const file = path.join(scribli.workspace, "data", "storage", "av", `${id}.json`);
+        fs.writeFileSync(path.join(dir, `${id}.json`), fs.readFileSync(file));
+        await set(second.itemID, 9);
+        await openDoc(scribli, host, "Widget register");
+        await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
+        await page.locator(".av__panel [data-type=database-catalog]").click();
+        const explorer = page.locator(".database-catalog");
+        await explorer.getByText("Charts and pivots", {exact: true}).click();
+        await explorer.getByLabel("Measure", {exact: true}).selectOption(keyID);
+        await explorer.getByLabel("Row field").selectOption(keyID);
+        const live = fs.readFileSync(file);
+        await explorer.locator("summary").filter({hasText: "Saved checkpoints"}).click();
+        await explorer.getByLabel("Checkpoint name").fill("Planning day");
+        await explorer.getByText("Keep current database").click();
+        await expect(explorer.getByText("Checkpoint saved", {exact: true})).toBeVisible();
+        const reportNow = (await database("report", {id, report: {measure: keyID}})).report;
+        const cp = reportNow.checkpoints[0];
+        expect(cp).toMatchObject({name: "Planning day", records: 2, revision: reportNow.revision});
+        expect(reportNow.checkpointBytes).toBeGreaterThan(cp.bytes);
+        expect(reportNow.historyBytes).toBeGreaterThan(0);
+        const retain = () => database("save_checkpoint", {id, checkpointName: cp.name, databaseRevision: cp.revision});
+        expect((await retain()).checkpoint).toEqual(cp);
+        expect(fs.readFileSync(file)).toEqual(live);
+        const alias = (await api("/api/knowledge/call", {notebook, action: "save_database_checkpoint", object: `database:${id}`, checkpointName: "Second name", databaseRevision: cp.revision})).checkpoint;
+        expect(alias.id).not.toBe(cp.id);
+        expect(fs.readdirSync(path.join(scribli.workspace, "data", notebook, "storage", "database-checkpoints", id)).filter(s => s.endsWith(".data"))).toHaveLength(1);
+        await explorer.getByLabel("Widget name").fill("Breakdown");
+        await explorer.getByText("Pin to dashboard").click();
+        await expect(explorer.getByText("Pinned to notebook dashboard")).toBeVisible();
+        const pinned = await client("workspace");
+        const breakdown = pinned.workspace.widgets[0];
+        expect(breakdown.report.row).toBe(keyID);
+        const total = {name: "Hours", object: `database:${id}`, style: "metric", metric: "sum", report: {measure: keyID}};
+        const saved = await client("save_workspace", {revision: pinned.revision, workspace: {...pinned.workspace, widgets: [breakdown, total]}});
+        const results = await client("dashboard");
+        expect(results.widgets[1].report.total.sum).toBe(12);
+        const report = results.widgets[0].report;
+        const filter = {filterWidget: breakdown.id, revision: report.revision, cell: report.cells.find(c => c.row.value === 3).id};
+        const read = dashboard => api("/api/knowledge/call", {notebook, action: "dashboard", dashboard});
+        expect((await read(filter)).widgets[1].report.total.sum).toBe(3);
+        expect((await client("dashboard", {at: saved.revision})).widgets.every(w => w.unavailable)).toBe(true);
+        expect((await client("dashboard", {at: saved.revision, dashboard: {capture}})).widgets[1].report.total.sum).toBe(10);
+        await explorer.getByText("Notebook workspace", {exact: true}).click();
+        const workspace = page.locator(".notebook-workspace");
+        const output = workspace.locator("[data-widget] output").nth(1);
+        await expect(output).toHaveText("12");
+        await workspace.locator(`[data-cell="${filter.cell}"]`).click();
+        await expect(output).toHaveText("3");
+        await workspace.getByLabel("Report version").selectOption(capture);
+        await expect(output).toHaveText("10");
+        await workspace.getByText("Customize workspace", {exact: true}).click();
+        const controls = workspace.locator(`[data-arrange="${breakdown.id}"]`);
+        await controls.getByLabel("Full width").check();
+        await controls.getByLabel("Widget height").press("ArrowRight");
+        await workspace.getByLabel("Destination", {exact: true}).selectOption(host);
+        await workspace.getByText("Add document widget").click();
+        await workspace.getByText("Save workspace", {exact: true}).click();
+        await expect(workspace.locator("[data-widget] pre")).toContainText("Editorial plan");
+        const latest = await client("workspace");
+        expect(latest.workspace.widgets[0]).toMatchObject({wide: true, height: 270, id: breakdown.id});
+        expect(latest.workspace.widgets[2].object).toBe(host);
+        await set(second.itemID, 12);
+        await expect(retain()).rejects.toThrow(/changed/);
+        expect((await read({capture: cp.id})).widgets[1].report.total.sum).toBe(12);
+        await expect(client("dashboard", {dashboard: filter})).rejects.toThrow(/changed/);
+        expect((await read({})).widgets[1].report.total.sum).toBe(15);
+        expect((await read({capture})).widgets[1].report.total.sum).toBe(10);
+        await expect(output).toHaveText("15");
+        await workspace.getByLabel("Workspace versions").selectOption(saved.revision);
+        await workspace.getByText("View saved dashboard").click();
+        await expect(workspace.locator("[data-widget] output")).toHaveCount(0);
+        await expect(workspace.getByLabel("Report version").locator(`option[value="${cp.id}"]`)).toContainText("Planning day");
+        await workspace.getByLabel("Report version").selectOption(cp.id);
+        await expect(output).toHaveText("12");
+        await workspace.getByLabel("Report version").selectOption(capture);
+        await expect(output).toHaveText("10");
+        await set(first.itemID, 5);
+        await expect.poll(async () => (await read({})).widgets[1].report.total.sum).toBe(17);
+        await expect(output).toHaveText("10");
+        await workspace.getByText("Return to current dashboard").click();
+        await expect(output).toHaveText("17");
+        const otherBlock = await newNodeID(scribli);
+        const other = (await database("create", {name: "Parallel work", blockID: otherBlock})).id;
+        await insertBlock(scribli, `<div class="av" data-node-id="${otherBlock}" data-av-id="${other}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const addOther = content => database("item_add", {id: other, detached: true, content});
+        await addOther("First parallel task");
+        const state = await client("workspace");
+        const count = {name: "Parallel count", object: `database:${other}`, style: "metric", metric: "count", report: {}};
+        await client("save_workspace", {revision: state.revision, workspace: {...state.workspace, widgets: [...state.workspace.widgets, count]}});
+        const checkpointName = "Publication review";
+        const preview = await client("preview_dashboard", {checkpointName});
+        expect(preview.dashboardCopy).toMatchObject({databases: 2, widgets: 4});
+        await addOther("Second parallel task");
+        await expect(client("save_dashboard", {checkpointName, plan: preview.plan})).rejects.toThrow(/changed/);
+        expect((await client("dashboard_copies")).dashboardCopies || []).toHaveLength(0);
+        await workspace.getByLabel("Dashboard checkpoint name").fill(checkpointName);
+        await workspace.getByText("Preview dashboard checkpoint", {exact: true}).click();
+        await expect(workspace.locator("[data-widget] output").last()).toHaveText("2");
+        await workspace.getByText("Save dashboard checkpoint", {exact: true}).click();
+        const copies = workspace.getByLabel("Dashboard checkpoints", {exact: true});
+        await expect(copies).toBeVisible();
+        const copy = await copies.inputValue();
+        expect(copy).toMatch(/^[a-f0-9]{64}$/);
+        await set(first.itemID, 9);
+        await addOther("Third parallel task");
+        await expect(output).toHaveText("17");
+        const frozen = await read({copy});
+        expect(frozen.widgets[1].report.total.sum).toBe(17);
+        expect(frozen.widgets[2].excerpt).toContain("Editorial plan");
+        expect(frozen.widgets[3].report.total.count).toBe(2);
+        expect((await client("dashboard", {dashboard: {copy}})).widgets).toEqual(frozen.widgets);
+        await expect(client("dashboard", {dashboard: {copy, from: "2025-01-01"}})).rejects.toThrow(/fixed/);
+        await copies.selectOption("");
+        await expect(output).toHaveText("21");
+        await expect(workspace.locator("[data-widget] output").last()).toHaveText("3");
+        await copies.selectOption(copy);
+        await expect(output).toHaveText("17");
+        await expect(workspace.locator("[data-widget] output").last()).toHaveText("2");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Notebook tasks complete and reopen original checklist items without replacing nested tasks", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const document = await createDoc(scribli, "Checklist desk", "- [ ] Review **chapter**\n  - [ ] Keep nested task\n- [x] Already finished\n\nUnrelated paragraph");
+        await createDoc(scribli, "Another list", "- [ ] Review appendix");
+        await openDoc(scribli, document, "Checklist desk");
+        const read = async () => (await client("tasks", {document})).tasks || [];
+        await expect.poll(async () => (await read()).length).toBe(3);
+        const tasks = await read();
+        const parent = tasks.find(t => t.title.includes("Review"));
+        const child = tasks.find(t => t.title.includes("nested"));
+        expect(parent.title).not.toContain("nested");
+        expect((await client("tasks", {taskState: "open", search: "Review"})).total).toBe(2);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Notebook workspace", {exact: true}).last().click();
+        const workspace = page.locator(".notebook-workspace");
+        await workspace.getByText("Notebook tasks", {exact: true}).click();
+        const row = workspace.locator(`[data-task-id="${parent.id}"]`);
+        await row.getByText("Complete in source").click();
+        await expect(row).toHaveCount(0);
+        const updated = (await api("/api/knowledge/call", {notebook, action: "tasks", taskState: "done", document})).tasks;
+        expect(updated).toHaveLength(2);
+        const done = updated.find(t => t.id === parent.id);
+        expect(done.state).toBe("done");
+        expect((await read()).find(t => t.id === child.id).state).toBe("open");
+        const content = (await getBlockKramdown(scribli, document)).kramdown;
+        expect(content).toMatch(/\[[xX]\] Review \*\*chapter\*\*/);
+        expect(content).toContain("Unrelated paragraph");
+        await expect(client("set_task", {object: parent.id, revision: parent.revision, taskState: "open"})).rejects.toThrow(/changed/);
+        await client("set_task", {object: parent.id, revision: done.revision, taskState: "open"});
+        await workspace.getByLabel("Task status").selectOption("done");
+        await workspace.getByLabel("Task status").selectOption("open");
+        await expect(row).toContainText("Review");
+        expect((await read()).map(t => t.id)).toEqual(tasks.map(t => t.id));
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Notebook health detects restored files between pages and searches all findings", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const title = `Health ${Date.now()}`;
+        const links = Array.from({length: 103}, (_, i) => `[Evidence ${i}](assets/field-archive-${i}.txt)`);
+        const id = await createDoc(scribli, title, [...links, links[102]].join("\n\n"));
+        await openDoc(scribli, id, title);
+        const dir = path.join(scribli.workspace, "data", notebook);
+        const file = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(name => path.basename(name) === `${id}.sy`));
+        const before = fs.readFileSync(file);
+        const first = await client("health", {kind: "resource"});
+        const {scan, nextPage, issues} = first.health;
+        expect(first.health.total).toBe(103);
+        expect(nextPage).toBe(2);
+        const second = await api("/api/knowledge/call", {notebook, action: "health", kind: "resource", page: nextPage, healthScan: scan});
+        expect(second.health.scan).toBe(scan);
+        expect(second.health.issues).toHaveLength(3);
+        expect(new Set([...issues, ...second.health.issues].map(item => item.target)).size).toBe(103);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Notebook workspace", {exact: true}).last().click();
+        const workspace = page.locator(".notebook-workspace");
+        const report = workspace.locator("[data-health]");
+        await workspace.getByText("Check notebook").click();
+        await report.getByText("Unavailable resources (103)").click();
+        await expect(report.locator("[data-issue]")).toHaveCount(100);
+        await report.getByText("Next", {exact: true}).click();
+        await expect(report.locator("[data-issue]")).toHaveCount(3);
+        const search = report.getByLabel("Find by resource name or ID");
+        await search.fill("FIELD-ARCHIVE-102");
+        await search.press("Enter");
+        await expect(report.locator("[data-issue]")).toHaveCount(1);
+        await expect(report.locator("[data-issue]")).toHaveText(/field-archive-102.txt \(2 locations\)/);
+        await report.locator("[data-issue]").click();
+        const matches = await client("health", {healthScan: scan, search: "FIELD-ARCHIVE-102"});
+        const ref = await client("get", {object: matches.health.issues[0].target});
+        const anchors = ref.objects[0].anchors;
+        expect(anchors).toHaveLength(2);
+        await expect(report.locator("[data-anchors] button")).toHaveText(anchors.map(a => `${a.document} / ${a.block}`));
+        const restored = path.join(scribli.workspace, "data", "assets", "field-archive-102.txt");
+        fs.writeFileSync(restored, "Recovered locally", {flag: "wx"});
+        await expect(client("health", {kind: "resource", page: 2, healthScan: scan})).rejects.toThrow(/findings changed/);
+        await search.press("Enter");
+        await expect(workspace.getByRole("status").first()).toContainText("findings changed");
+        await report.getByText("Refresh", {exact: true}).click();
+        await expect(report).toContainText("No matching findings");
+        const updated = await client("health", {kind: "resource"});
+        expect(updated.revision).toBe(first.revision);
+        expect(updated.health.total).toBe(102);
+        expect(updated.health.scan).not.toBe(scan);
+        expect(fs.readFileSync(file)).toEqual(before);
+        expect(fs.readFileSync(restored, "utf8")).toBe("Recovered locally");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Notebook workspace opens the selected home, collection panels and private branch shortcuts", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const title = `Manuscript ${Date.now()}`;
+        const document = await createDoc(scribli, title, `# ${title}`);
+        const other = await createDoc(scribli, `${title} second`, "Workspace destination\n\n[Source](assets/missing-workspace-file.txt)");
+        const branch = await api("/api/history/createBranch", {document, notebook, name: "Editorial changes"});
+        const initial = await client("workspace");
+        expect(initial.workspace.home).toBe("");
+        const collection = await client("collection", {revision: initial.revision, collection: {name: "Manuscripts", query: {kind: "document", search: title}}});
+        const panel = collection.collections[0].id;
+        await openDoc(scribli, document, title);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Notebook workspace", {exact: true}).last().click();
+        const workspace = page.locator(".notebook-workspace");
+        const kind = workspace.getByLabel("Destination type");
+        await kind.selectOption("branch");
+        await workspace.locator("[data-w=pin]").click();
+        await kind.selectOption("collection");
+        await workspace.getByText("Add panel", {exact: true}).click();
+        await workspace.getByLabel("Notebook home").selectOption("dashboard");
+        await workspace.getByPlaceholder("Version name (optional)").fill("Editorial desk");
+        await workspace.getByLabel("Workspace accent").selectOption("teal");
+        await workspace.getByLabel("Compact panels").check();
+        await workspace.getByText("Save workspace", {exact: true}).click();
+        await expect(workspace.locator("main")).toContainText("Objects: 2");
+        const result = await client("workspace");
+        expect(result.workspace.shortcuts).toEqual([`branch:${document}:${branch.branch}`]);
+        expect(result.workspace.panels).toEqual([panel]);
+        const http = await api("/api/knowledge/call", {notebook, action: "home"});
+        expect(http.workspace.home).toBe("dashboard");
+        await workspace.getByText("Check notebook").click();
+        await expect(workspace.locator("[data-issue=resource]")).toHaveCount(1);
+        const health = await client("health", {kind: "resource"});
+        expect(health.health.total).toBe(1);
+        expect(health.health.incomplete).toEqual([]);
+        expect(health.revision).toBe(result.revision);
+        expect((await api("/api/knowledge/call", {notebook, action: "health", kind: "resource"})).health.issues).toEqual(health.health.issues);
+        await workspace.locator("nav").getByText("Editorial changes").click();
+        await expect(page.locator(".history__branches select").first()).toHaveValue(branch.branch);
+        await page.keyboard.press("Escape");
+        const row = page.locator(`.sy__file ul[data-url="${notebook}"] > li[data-type=navigation-root]:visible .b3-list-item__text`).first();
+        await row.click();
+        await expect(workspace.locator("main")).toContainText("Objects: 2");
+        await workspace.locator("main").getByText("Manuscripts", {exact: true}).click();
+        await expect(page.locator(".knowledge__list button")).toHaveCount(2);
+        await page.keyboard.press("Escape");
+        await client("save_workspace", {revision: result.revision, workspace: {...result.workspace, home: other}});
+        await row.click();
+        await expect(visibleEditor(page)).toContainText("Workspace destination");
+        await expect(client("save_workspace", {revision: result.revision, workspace: result.workspace})).rejects.toThrow(/refresh/);
+        expect((await client("workspace", {at: result.revision})).workspace.home).toBe("dashboard");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Notebook workspace", {exact: true}).last().click();
+        await workspace.getByText("Customize workspace").click();
+        await workspace.getByLabel("Workspace versions").selectOption(result.revision);
+        await workspace.getByText("Preview version", {exact: true}).click();
+        await expect(workspace.locator("[data-preview]")).toContainText("Editorial desk");
+        await workspace.getByText("Load into editor").click();
+        await expect(workspace.getByLabel("Notebook home")).toHaveValue("dashboard");
+        expect((await client("home")).workspace.home).toBe(other);
+        await workspace.getByText("Save workspace", {exact: true}).click();
+        await expect(workspace.getByRole("status")).toHaveText("Workspace saved");
+        const restored = await client("workspace");
+        expect(restored.history).toHaveLength(3);
+        expect(restored.workspace.home).toBe("dashboard");
+        expect(restored.workspace.accent).toBe("teal");
+        expect(restored.workspace.compact).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Knowledge resources share identity across documents and navigate to cards and assets", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const board = (await api("/api/canvas/call", {action: "create", title: "Shared board"})).structuredContent;
+        const asset = `assets/brief-${await newNodeID(scribli)}.txt`;
+        fs.writeFileSync(path.join(workspace, "data", asset), "Project notes");
+        const title = `Project ${Date.now()}`;
+        const body = `Project prompt\n\n[Notes](${asset})\n\n\`\`\`scribli-canvas\n${board.id}\n\`\`\``;
+        const first = await createDoc(scribli, title, body);
+        await createDoc(scribli, `${title} shared`, body);
+        await openDoc(scribli, first, title);
+        const block = await visibleEditor(page).locator("[data-type=NodeParagraph]").filter({hasText: "Project prompt"}).first().getAttribute("data-node-id");
+        await api("/api/riff/addRiffCards", {deckID: "20230218211946-2kw8jgx", blockIDs: [block]});
+        const cards = await client("query", {kind: "card", document: first});
+        expect(cards.total).toBe(1);
+        expect(cards.objects[0].parent).toBe(block);
+        const boards = await client("query", {kind: "canvas"});
+        expect(boards.total).toBe(1);
+        const object = boards.objects[0].id;
+        expect(boards.objects[0].anchors).toHaveLength(2);
+        expect(boards.objects[0].nativeID).toBe(board.id);
+        const assets = await client("query", {kind: "asset"});
+        const target = assets.objects.find(item => item.nativeID === asset);
+        expect(target.anchors).toHaveLength(2);
+        const defined = await client("define", {revision: boards.revision, field: {name: "Brief", type: "relation"}});
+        const linked = await client("link", {revision: defined.revision, object, field: defined.fields[0], target: target.id});
+        expect(linked.objects[0].links[0].to).toBe(target.id);
+        const result = await api("/api/knowledge/call", {notebook, action: "query", query: {kind: "asset", document: first,
+            filters: [{field: defined.fields[0].id, op: "incoming", value: object}]}});
+        expect(result.total).toBe(1);
+        expect(result.objects[0].anchors).toHaveLength(1);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator(".knowledge");
+        await panel.getByLabel("Object scope").selectOption("canvas");
+        await panel.getByText("Shared board", {exact: false}).first().click();
+        await expect(panel.locator(".knowledge__anchors").getByText("Source block", {exact: false})).toHaveCount(2);
+        await panel.locator(".knowledge__links button").first().click();
+        await expect(panel.locator("strong").first()).toContainText(path.basename(asset));
+        await panel.getByLabel("Object scope").selectOption("card");
+        await panel.locator(`[data-object="${cards.objects[0].id}"]`).click();
+        await expect(panel.locator(".knowledge__anchors")).toContainText(block);
+        await panel.locator(".knowledge__anchors button").first().click();
+        await expect(panel.locator("strong").first()).toContainText("Project prompt");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Knowledge automations preview, reject stale runs, undo and trigger across clients", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const title = `Automation ${Date.now()}`;
+        const first = await createDoc(scribli, title, `# ${title}`);
+        const second = await createDoc(scribli, `${title} two`, "Second project");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        let data = await client("get");
+        const write = async (action, args) => {
+            data = await client(action, {revision: data.revision, ...args});
+        };
+        await write("define", {field: {name: "Owner", type: "text"}});
+        await write("define", {field: {name: "Stage", type: "text"}});
+        const [owner, stage] = data.fields;
+        await write("set", {object: first, field: owner, value: "Original"});
+        await write("collection", {collection: {name: "My projects", query: {kind: "document", search: title}}});
+        const collectionID = data.collections[0].id;
+        await openDoc(scribli, first, title);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator(".knowledge");
+        const rules = panel.locator(".knowledge__automation");
+        await rules.locator("summary").click();
+        await rules.getByPlaceholder("Rule name").fill("Assign reviewer");
+        await rules.getByLabel("Target collection").selectOption(collectionID);
+        await rules.getByLabel("Set field", {exact: true}).selectOption(owner.id);
+        await rules.getByLabel("New explicit value").fill("Reviewer");
+        await rules.getByText("Save rule").click();
+        await rules.getByText("Preview collection run").click();
+        await expect(rules.locator("li")).toHaveCount(2);
+        await expect(rules.locator("ol")).toContainText("Original");
+        data = await client("get", {object: first});
+        expect(data.objects[0].properties[owner.id]).toBe("Original");
+        await write("set", {object: second, field: stage, value: "Review"});
+        await rules.getByText("Run (2)", {exact: true}).click();
+        await expect(panel.locator("main > [role=status]")).toContainText("refresh");
+        expect((await client("runs")).runs || []).toHaveLength(0);
+        await panel.locator("[data-op=refresh]").click();
+        await rules.getByText("Preview collection run").click();
+        await rules.getByText("Run (2)", {exact: true}).click();
+        await expect(panel.getByLabel("Owner", {exact: true})).toHaveValue("Reviewer");
+        const runs = await client("runs");
+        expect(runs.runs[0].changes).toHaveLength(2);
+        expect(runs.runs[0].source).toBe("local-ui");
+        await rules.getByText("Run history").click();
+        await rules.locator(".knowledge__runs summary").first().click();
+        await rules.getByText("Preview undo").click();
+        await rules.getByText("Undo (2)", {exact: true}).click();
+        await expect(panel.getByLabel("Owner", {exact: true})).toHaveValue("Original");
+        data = await client("get", {object: second});
+        expect(data.objects[0].properties[owner.id]).toBeUndefined();
+        await write("rule", {rule: {name: "Auto assign", trigger: "change", watch: stage.id, collectionID, field: owner.id, value: "Editor"}});
+        const proposal = {operation: "set", object: second, field: stage, value: "Accepted", revision: data.revision};
+        const proposed = await client("preview_change", proposal);
+        expect(proposed.impact.rules).toHaveLength(1);
+        expect(proposed.impact.values).toEqual(expect.arrayContaining([
+            expect.objectContaining({field: owner.id, before: {value: null}, after: {value: "Editor", origin: second}}),
+            expect.objectContaining({field: stage.id, after: {value: "Accepted", origin: second}}),
+        ]));
+        expect((await client("get", {object: second})).revision).toBe(data.revision);
+        const http = await api("/api/knowledge/call", {notebook, action: "preview_change", ...proposal});
+        expect(http.impact).toEqual(proposed.impact);
+        await expect(client("apply_change", {...proposal, plan: http.plan})).rejects.toThrow(/no longer matches/);
+        await expect(client("apply_change", {...proposal, value: "Other", plan: proposed.plan})).rejects.toThrow(/no longer matches/);
+        const change = await api("/api/knowledge/call", {notebook, action: "apply_change", ...proposal, plan: http.plan});
+        expect(change.impact).toEqual(proposed.impact);
+        expect(change.runs[0].trigger).toBe("change");
+        const trail = await client("provenance", {object: second, field: {id: owner.id}});
+        expect(trail.provenance).toHaveLength(3);
+        expect(trail.provenance[0]).toMatchObject({source: "http", field: stage.id, after: {value: "Editor"},
+            runs: [{id: change.runs[0].id, trigger: "change"}]});
+        expect(trail.provenance[1].runs[0].undoOf).toBe(runs.runs[0].id);
+        expect((await client("get", {object: second})).objects[0].properties[owner.id]).toBe("Editor");
+        expect((await client("get", {object: first})).objects[0].properties[owner.id]).toBe("Original");
+        await panel.locator("[data-op=refresh]").click();
+        await rules.locator(".knowledge__rule select").first().selectOption("");
+        await rules.getByPlaceholder("Rule name").fill("Morning review");
+        await rules.getByLabel("Target collection").selectOption(collectionID);
+        await rules.getByLabel("Trigger", {exact: true}).selectOption("schedule");
+        await rules.getByLabel("First run (local time)").fill("2039-04-02T09:00");
+        await rules.getByLabel(/Repeat every/).fill("1440");
+        await rules.getByLabel("Set field", {exact: true}).selectOption(owner.id);
+        await rules.getByLabel("New explicit value").fill("Scheduled");
+        await rules.getByText("Save paused schedule").click();
+        await rules.getByText("Preview schedule", {exact: true}).click();
+        await expect(rules.locator("li")).toHaveCount(2);
+        const paused = await client("get");
+        const draft = paused.rules.find(r => r.name === "Morning review");
+        expect(draft.disabled).toBe(true);
+        await expect(client("rule", {revision: paused.revision, rule: {...draft, disabled: false}})).rejects.toThrow(/preview/);
+        await rules.getByText("Activate schedule (2)").click();
+        await expect(rules.getByText("Pause and save schedule")).toBeVisible();
+        const active = await api("/api/knowledge/call", {action: "get", notebook});
+        expect(active.rules.find(r => r.id === draft.id)).toMatchObject({disabled: false, everyMinutes: 1440});
+        expect((await client("runs", {ruleID: draft.id})).runs || []).toHaveLength(0);
+        await rules.getByText("Pause and save schedule").click();
+        await expect.poll(async () => (await client("get")).rules.find(r => r.id === draft.id).disabled).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Hybrid collections isolate local overrides and restore the latest live source", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const title = `Forecast ${Date.now()}`;
+        const object = await createDoc(scribli, title, "Source stays independent");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const defined = await client("define", {revision: (await client("get")).revision, field: {name: "Estimate", type: "number"}});
+        const field = defined.fields[0];
+        const source = await client("set", {revision: defined.revision, object, field, value: 12});
+        const baseline = await client("collection", {revision: source.revision, collection: {name: "Baseline",
+            query: {kind: "document", search: title, measure: field.id}, localFields: [field.id]}});
+        const other = baseline.collections[0].id;
+        await openDoc(scribli, object, title);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator(".knowledge");
+        const builder = panel.locator(".knowledge__query");
+        await panel.getByLabel("Object scope").selectOption("document");
+        await builder.getByText("Filters and totals").click();
+        await builder.getByLabel("Measure").selectOption(field.id);
+        await builder.getByLabel("Order by").selectOption(field.id);
+        await builder.getByLabel("Collection-only overrides", {exact: true}).selectOption(field.id);
+        await builder.getByPlaceholder("Collection name").fill("Scenario");
+        await builder.getByText("Save collection").click();
+        const local = panel.locator("[data-local-values]");
+        await expect(local.locator("input")).toHaveValue("12");
+        await local.locator("input").fill("0");
+        await local.getByText("Save override").click();
+        await expect(local.getByText("Use source value")).toBeVisible();
+        const saved = await client("get");
+        const collection = saved.collections.find(c => c.name === "Scenario");
+        const collectionID = collection.id;
+        const query = () => api("/api/knowledge/call", {notebook, action: "query", collectionID});
+        const result = await query();
+        expect(result.summary.sum).toBe(0);
+        expect(result.objects.find(o => o.id === object).origins[field.id]).toBe(`collection:${collectionID}`);
+        expect((await client("query", {collectionID: other})).summary.sum).toBe(12);
+        await expect(client("set_local", {revision: baseline.revision, object, field, collectionID, value: 2})).rejects.toThrow(/changed/);
+        const hidden = await client("collection", {revision: saved.revision, collection: {...collection, query: {...collection.query, search: "no match here"}}});
+        expect((await query()).total).toBe(0);
+        await expect(client("set_local", {revision: hidden.revision, object, field, collectionID, value: 2})).rejects.toThrow(/no longer matches/);
+        const restored = await client("collection", {revision: hidden.revision, collection});
+        const updated = await client("set", {revision: restored.revision, object, field, value: 36});
+        expect((await query()).summary.sum).toBe(0);
+        expect((await client("query", {collectionID: other})).summary.sum).toBe(36);
+        await panel.locator("[data-op=refresh]").click();
+        await expect(panel.locator(".knowledge__fields").getByLabel("Estimate")).toHaveValue("36");
+        await local.getByText("Use source value").click();
+        await expect(local.locator("input")).toHaveValue("36");
+        expect((await query()).summary.sum).toBe(36);
+        expect((await client("query", {collectionID, at: updated.revision})).summary.sum).toBe(0);
+        const history = await client("history", {object, collectionID});
+        expect(history.history.filter(e => e.collectionID === collectionID).map(e => e.action)).toEqual(["clear_local", "set_local"]);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Knowledge collections share live totals, drill-down and historical filters across clients", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const title = `Budget ${Date.now()}`;
+        const first = await createDoc(scribli, title, `# ${title}`);
+        const second = await createDoc(scribli, `${title} second`, "Next project");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        let state = await client("get");
+        const write = async (action, args) => {
+            state = await client(action, {revision: state.revision, ...args});
+        };
+        await write("define", {field: {name: "Cost", type: "number"}});
+        await write("define", {field: {name: "Stage", type: "text"}});
+        const [cost, stage] = state.fields;
+        for (const [object, amount, phase] of [[first, 10, "Plan"], [second, 25, "Build"]]) {
+            await write("set", {object, field: cost, value: amount});
+            await write("set", {object, field: stage, value: phase});
+        }
+        await openDoc(scribli, first, title);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator(".knowledge");
+        const builder = panel.locator(".knowledge__query");
+        await panel.getByLabel("Object scope").selectOption("document");
+        await builder.getByText("Filters and totals").click();
+        await builder.getByText("Add condition").click();
+        await builder.getByLabel("Condition field").selectOption(cost.id);
+        await builder.getByLabel("Comparison").selectOption("gte");
+        await builder.getByLabel("Filter value").fill("10");
+        await builder.getByLabel("Order by").selectOption(cost.id);
+        await builder.getByLabel("Descending").check();
+        await builder.getByLabel("Group by").selectOption(stage.id);
+        await builder.getByLabel("Measure").selectOption(cost.id);
+        await builder.getByPlaceholder("Collection name").fill("Project costs");
+        await builder.getByText("Save collection").click();
+        const summary = builder.locator(".knowledge__summary");
+        await expect(summary).toContainText("Sum: 35");
+        await expect(panel.locator(".knowledge__list button").first()).toHaveAttribute("data-object", second);
+        const saved = await client("get");
+        const collectionID = saved.collections[0].id;
+        const query = {action: "query", notebook, collectionID};
+        const result = await api("/api/knowledge/call", query);
+        expect(result.summary.average).toBe(17.5);
+        expect(result.objects.map(o => o.id)).toEqual([second, first]);
+        await summary.getByRole("button").filter({hasText: "Build"}).click();
+        await expect(panel.locator(".knowledge__list button")).toHaveCount(1);
+        await summary.getByText("Show all groups").click();
+        await expect(panel.locator(".knowledge__list button")).toHaveCount(2);
+        await client("set", {object: second, revision: saved.revision, field: cost, value: 4});
+        await panel.locator("[data-op=refresh]").click();
+        await expect(panel.locator(".knowledge__list button")).toHaveCount(1);
+        expect((await client("query", {collectionID})).summary.sum).toBe(10);
+        expect((await client("query", {collectionID, at: saved.revision})).summary.sum).toBe(35);
+        await panel.locator("[data-op=history]").click();
+        await panel.locator(".knowledge__history button").filter({hasText: "Project costs"}).click();
+        await expect(summary).toContainText("Sum: 35");
+        await expect(builder.getByText("Save collection")).toBeDisabled();
+        await summary.getByRole("button").filter({hasText: "Build"}).click();
+        await panel.locator(`[data-object="${second}"]`).click();
+        await expect(panel.getByLabel("Cost", {exact: true})).toHaveValue("25");
+        await expect(panel.getByLabel("Cost", {exact: true})).toBeDisabled();
+        await panel.locator("[data-op=refresh]").click();
+        await expect(summary).toContainText("Sum: 10");
+        await expect(panel.getByLabel("Cost", {exact: true})).toHaveValue("4");
+        await builder.getByText("Archive", {exact: true}).click();
+        await expect(builder.getByRole("button", {name: "Restore"})).toBeVisible();
+        await builder.getByRole("button", {name: "Restore"}).click();
+        await expect(builder.getByRole("button", {name: "Archive"})).toBeVisible();
+        expect((await client("get")).collections[0].archived).toBe(false);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Knowledge type preview and assignment preserve explicit values and historical defaults", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const title = `Research ${Date.now()}`;
+        const id = await createDoc(scribli, title, `# ${title}\n\nResearch material`);
+        await openDoc(scribli, id, title);
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const context = {notebook, object: id};
+        const client = await branchClient(page, context, "knowledge");
+        const initial = await client("get");
+        const fields = await client("define", {revision: initial.revision, field: {name: "Priority", type: "number"}});
+        const field = fields.fields[0];
+        const base = await client("schema", {revision: fields.revision, schema: {name: "Note", layout: "grid", role: "Evidence",
+            fields: [{field: field.id, default: 5}]}});
+        const parent = base.schemas[0].id;
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator(".knowledge");
+        const types = panel.locator(".knowledge__types");
+        await types.getByText("Create type").click();
+        await types.getByPlaceholder("Type name").fill("Source");
+        await types.getByLabel("Parent type (optional)").selectOption(parent);
+        await types.getByLabel("Default value", {exact: true}).check();
+        await types.getByLabel("Priority Default value").fill("0");
+        await types.getByText("Save type").click();
+        await types.getByLabel("Object type").selectOption({label: "Source"});
+        await types.getByText("Preview assignment").click();
+        const input = panel.getByLabel("Priority", {exact: true});
+        await expect(input).toHaveValue("0");
+        await expect(input).toBeDisabled();
+        await expect(types).toContainText("Evidence");
+        expect((await client("get")).objects[0].typeID).toBeUndefined();
+        await types.getByText("Apply", {exact: true}).click();
+        await expect(input).toBeEnabled();
+        const applied = await client("query", {typeID: parent});
+        expect(applied.objects.map(o => o.id)).toEqual([id]);
+        expect(applied.objects[0].layout).toBe("grid");
+        await input.fill("7");
+        await panel.getByRole("button", {name: "Save", exact: true}).click();
+        await expect(panel.getByText("Clear", {exact: true})).toBeVisible();
+        await types.getByLabel("Object type").selectOption("");
+        await types.getByText("Preview assignment").click();
+        await expect(input).toHaveValue("7");
+        await types.getByText("Apply", {exact: true}).click();
+        await expect(input).toBeEnabled();
+        const now = await api("/api/knowledge/call", {...context, action: "get"});
+        expect(now.objects[0].typeID).toBeUndefined();
+        expect(now.objects[0].properties[field.id]).toBe(7);
+        expect((await client("get", {at: applied.revision})).objects[0].properties[field.id]).toBe(0);
+        await panel.getByPlaceholder("Property name").fill("Weighted priority");
+        await panel.getByLabel("New column type").selectOption("number");
+        await panel.getByLabel("Computed field").check();
+        await panel.getByLabel("Insert field reference").selectOption({label: "Priority"});
+        const formula = panel.getByLabel("Formula expression");
+        await expect(formula).toHaveValue(`field("${field.id}")`);
+        await formula.fill(`${await formula.inputValue()} * 3`);
+        await expect(panel.locator(".knowledge__formula [role=status]")).toHaveText("21");
+        expect((await client("get")).fields).toHaveLength(1);
+        await panel.getByText("Add field", {exact: true}).click();
+        await expect(panel.getByLabel("Weighted priority")).toHaveValue("21");
+        await expect(panel.getByLabel("Weighted priority")).toBeDisabled();
+        const computed = await client("get");
+        const calc = computed.fields.find(item => item.name === "Weighted priority");
+        expect(computed.objects[0].properties[calc.id]).toBe(21);
+        await panel.getByLabel("Review property and link changes before saving").check();
+        const review = panel.locator(".knowledge__impact");
+        const priority = panel.getByLabel("Priority", {exact: true});
+        await priority.fill("0");
+        await panel.locator(".knowledge__fields").getByRole("button", {name: "Save", exact: true}).click();
+        await expect(review).toContainText("Weighted priority: 21 (formula) → 0 (formula)");
+        expect((await client("get")).revision).toBe(computed.revision);
+        const update = await client("set", {revision: computed.revision, field, value: 4});
+        expect(update.objects[0].properties[calc.id]).toBe(12);
+        await review.getByText("Apply", {exact: true}).click();
+        await expect(panel.locator("main > [role=status]")).toContainText("refresh");
+        await panel.locator("[data-op=refresh]").click();
+        await expect(panel.getByLabel("Weighted priority")).toHaveValue("12");
+        await priority.fill("0");
+        await panel.locator(".knowledge__fields").getByRole("button", {name: "Save", exact: true}).click();
+        await expect(review).toContainText("Weighted priority: 12 (formula) → 0 (formula)");
+        await review.getByText("Apply", {exact: true}).click();
+        await expect(panel.getByLabel("Weighted priority")).toHaveValue("0");
+        expect((await client("get")).objects[0].properties[calc.id]).toBe(0);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Study history preserves FSRS schedules and rejects a stale review page", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const title = "Study examples";
+        const id = await createDoc(scribli, title, "Study source paragraph");
+        const dataDir = path.join(scribli.workspace, "data");
+        const filename = fs.readdirSync(dataDir, {recursive: true}).find(file => path.basename(file) === `${id}.sy`);
+        const readSource = () => fs.readFileSync(path.join(dataDir, filename));
+        await openDoc(scribli, id, title);
+        const blockID = await blockIDByText(page, "Study source paragraph");
+        const {id: deckID} = await api("/api/riff/createRiffDeck", {name: "Research notes"});
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Study isolation", password})).notebook.id;
+        const privateID = await api("/api/filetree/createDocWithMd", {notebook, path: "/Private study", markdown: "Not a shared card"});
+        await expect.poll(() => checkBlockExists(scribli, privateID)).toBeTruthy();
+        const source = readSource();
+        const inventory = () => api("/api/riff/study", {action: "inventory"});
+        const before = await inventory();
+        const denied = await page.evaluate(async args => (await fetch("/api/riff/addRiffCards", {method: "POST",
+            body: JSON.stringify(args)})).json(), {deckID, blockIDs: [blockID, privateID]});
+        expect(denied.code).not.toBe(0);
+        expect((await inventory()).revision).toBe(before.revision);
+        expect(readSource().equals(source)).toBe(true);
+        await api("/api/riff/addRiffCards", {deckID, blockIDs: [blockID]});
+        expect(readSource().includes(deckID)).toBe(true);
+        const client = await branchClient(page, {deckID}, "study");
+        const cards = await client("cards");
+        expect(cards.cards).toMatchObject([{blockID, reps: 0, reviews: 0}]);
+        const cardID = cards.cards[0].id;
+        await page.locator("#barWorkspace").click();
+        await page.locator(".b3-menu__item[data-id=config]:visible").click();
+        await page.locator(".config__side li[data-name=flashcard]").click();
+        await page.getByRole("button", {name: "Study history"}).click();
+        const panel = page.locator(".study-history");
+        const history = panel.getByRole("button", {name: `Reviews: ${cardID}`});
+        await expect(history).toHaveText("0");
+        const backups = panel.locator("details");
+        await backups.locator("summary").click();
+        await backups.getByLabel("Study backup name").fill("First session");
+        await backups.getByText("Save study backup").click();
+        await expect(backups.getByRole("status")).toContainText("Saved study backup: First session");
+        const baseline = (await client("backups")).backups[0];
+        expect(baseline.revision).toBe(cards.revision);
+        await api("/api/riff/reviewRiffCard", {deckID, cardID, rating: 3});
+        await history.press("Enter");
+        await expect(panel.locator("[role=alert]")).toContainText("study data changed");
+        await expect(client("history", {revision: cards.revision})).rejects.toThrow(/study data changed/);
+        await panel.getByText("Refresh", {exact: true}).click();
+        await expect(panel.locator("table")).toContainText("Good");
+        const saved = await api("/api/riff/study", {action: "history", deckID, cardID});
+        expect(saved.reviews).toMatchObject([{rating: 3, cardID, blockID, deckID}]);
+        expect(await client("history", {cardID})).toMatchObject(saved);
+        await panel.getByLabel("Study view").selectOption("cards");
+        await expect(history).toHaveText("1");
+        await history.press("Enter");
+        await expect(panel.locator("table")).toContainText("Good");
+        const after = await client("cards");
+        expect(after.revision).toBe(saved.revision);
+        expect(after.cards[0]).toMatchObject({id: cardID, blockID, reps: 1, reviews: 1});
+        await backups.getByText("Preview study restore").press("Enter");
+        await expect(backups.getByRole("status")).toContainText("Reviews: 1 → 0");
+        expect((await inventory()).revision).toBe(after.revision);
+        await backups.getByText("Restore all study files").click();
+        await expect(backups.getByRole("status")).toContainText("Previous files saved");
+        expect((await client("cards")).revision).toBe(cards.revision);
+        const previous = (await client("backups")).backups.find(b => b.revision === after.revision);
+        const restore = {backupID: previous.id, revision: cards.revision};
+        const preview = await client("preview_restore", restore);
+        expect(preview.changedSchedules).toBe(1);
+        const restored = await api("/api/riff/study", {action: "restore", ...restore, plan: preview.plan});
+        expect(restored.revision).toBe(after.revision);
+        expect((await client("history")).reviews).toEqual(saved.reviews);
+        await expect(client("restore", {...restore, plan: preview.plan})).rejects.toThrow(/study data changed/);
+        const resetArgs = {cardID, revision: restored.revision};
+        const resetPreview = await client("preview_reset", resetArgs);
+        const original = readSource();
+        await panel.getByText("Refresh", {exact: true}).click();
+        await panel.getByLabel("Study view").selectOption("cards");
+        const reset = panel.getByRole("button", {name: "Reset schedule"});
+        await reset.press("Enter");
+        await expect(page.getByText(/Start this card again as new/)).toBeVisible();
+        expect((await inventory()).revision).toBe(restored.revision);
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(reset).toBeDisabled();
+        await expect(history).toHaveText("1");
+        expect((await client("cards")).cards[0]).toMatchObject({id: cardID, reps: 0, reviews: 1, state: 0});
+        expect((await client("history")).reviews).toEqual(saved.reviews);
+        expect(readSource().equals(original)).toBe(true);
+        await expect(client("reset", {...resetArgs, plan: resetPreview.plan})).rejects.toThrow(/study data changed/);
+        expect((await client("backups")).backups[0].revision).toBe(restored.revision);
+        await panel.getByLabel("Study view").selectOption("activity");
+        const activity = panel.locator("[data-activity]");
+        await expect(activity).toContainText("Reviews: 1");
+        await activity.getByLabel("Days in each direction").selectOption("7");
+        await expect(panel.locator("table tr")).toHaveCount(8);
+        const initial = await client("activity", {days: 7});
+        expect(initial.activity.history[0]).toMatchObject({reviews: 1, good: 1});
+        await expect(page.locator("#confirmDialogConfirmBtn")).toHaveCount(0);
+        await expect(activity.getByText("Disable study index")).not.toBeVisible();
+        await activity.getByText("Build study index").click();
+        await expect(page.getByText(/Back up all decks and build/)).toBeVisible();
+        expect((await client("activity")).index.version).toBe(1);
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(activity).toContainText("Local study index is current");
+        const indexed = await api("/api/riff/study", {action: "activity", deckID, days: 7});
+        expect(indexed.activity).toEqual(initial.activity);
+        expect(indexed.revision).toBe(initial.revision);
+        expect(indexed.index.backupID).toBe((await client("backups")).backups[0].id);
+        await api("/api/riff/reviewRiffCard", {deckID, cardID, rating: 2});
+        await panel.getByText("Refresh", {exact: true}).click();
+        await expect(activity).toContainText("Showing live data");
+        await expect(activity).toContainText("Reviews: 2");
+        const updated = await client("activity");
+        expect(updated.activity.history[0]).toMatchObject({good: 1, hard: 1});
+        await activity.getByText("Refresh study index").click();
+        await expect(activity).toContainText("Local study index is current");
+        const rollback = await client("preview_rollback", {revision: updated.revision});
+        await api("/api/riff/study", {action: "rollback_migration", revision: updated.revision, plan: rollback.plan});
+        await panel.getByText("Refresh", {exact: true}).click();
+        await expect(activity).toContainText("Reading native study files");
+        expect((await client("history")).revision).toBe(updated.revision);
+        expect(readSource().equals(original)).toBe(true);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Recovery inspection reports locked notebook metadata consistently without changing it", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Recovery QA", password})).notebook.id;
+        await api("/api/notebook/closeNotebook", {notebook});
+        const backup = path.join(workspace, "data", notebook, ".scribli", "notebook-crypt-backup.json");
+        const original = fs.readFileSync(backup);
+        const client = await branchClient(page, {}, "notebook");
+        const status = () => api("/api/notebook/getEncryptedNotebookStatus", {});
+        const locked = await status();
+        expect(locked).toMatchObject({enabled: true, scanComplete: true, count: 1, backupStatus: "consistent",
+            boxes: [{id: notebook, unlocked: false, matched: true}]});
+        expect(await client("recovery_status")).toMatchObject(locked);
+        expect(JSON.stringify(locked)).not.toMatch(/wrappedDEK|masterSalt|kekVerifier|wrapNonce/i);
+        await page.locator("#barWorkspace").click();
+        await page.locator(".b3-menu__item[data-id=config]:visible").click();
+        await page.locator(".config__side li[data-name=access]").click();
+        const panel = page.locator("#notebookRecovery");
+        await expect(panel).toContainText("Recovery QA (Locked): Metadata matches");
+        expect(fs.readFileSync(backup).equals(original)).toBe(true);
+        const broken = Buffer.from("{");
+        fs.writeFileSync(backup, broken);
+        try {
+            await panel.getByText("Check recovery files").press("Enter");
+            await expect(panel).toContainText("Notebook key backup: Invalid");
+            const damaged = await status();
+            expect(damaged.boxes[0]).toMatchObject({matched: false, backup: "invalid", unlocked: false});
+            expect(await client("recovery_status")).toMatchObject(damaged);
+            expect(fs.readFileSync(backup).equals(broken)).toBe(true);
+        } finally {
+            fs.writeFileSync(backup, original);
+        }
+        await panel.getByText("Check recovery files").click();
+        await expect(panel).toContainText("Recovery QA (Locked): Metadata matches");
+        const replacement = randomBytes(32).toString("hex");
+        await api("/api/notebook/changeMasterPassword", {oldPassword: password, newPassword: replacement});
+        expect((await client("recovery_status")).boxes[0]).toMatchObject({matched: true, unlocked: false});
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password: replacement});
+        expect((await status()).boxes[0].unlocked).toBe(true);
+    } finally {
+        await scribli.close();
+    }
+});
+
+test("Local OpenAI connector scopes search and fetch to desktop consent and revokes on lock", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, port} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const other = await createDoc(scribli, "Research outside scope", "Not shared");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Connector QA", password})).notebook.id;
+        const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Research inside scope", markdown: "Source passage\n\npassword: samplevalue"});
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Source passage");
+        const rpc = async (token, method, params = {}) => {
+            const response = await fetch(`http://127.0.0.1:${port}/mcp/openai`, {method: "POST",
+                headers: {"Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}`},
+                body: JSON.stringify({jsonrpc: "2.0", id: 1, method, params})});
+            if (!response.ok) return {status: response.status};
+            const message = await response.json();
+            expect(message.error).toBeUndefined();
+            return message.result;
+        };
+        expect((await rpc("inactive", "tools/list")).status).toBe(401);
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator("[data-connector]");
+        await panel.locator("summary").click();
+        await expect(panel).toContainText("Not connected");
+        await expect(panel).toContainText("Connector QA");
+        await panel.getByText("Allow for one hour").click();
+        await page.locator("#cancelDialogConfirmBtn").click();
+        await expect(panel.getByText("Copy connection token")).toBeHidden();
+        const grant = async () => {
+            await expect(page.locator("#confirmDialogConfirmBtn")).toHaveCount(0);
+            await panel.getByText("Allow for one hour").click();
+            const [granted] = await Promise.all([
+                page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "openai_grant"),
+                page.locator("#confirmDialogConfirmBtn").click(),
+            ]);
+            await expect(panel.getByText("Copy connection token")).toBeVisible();
+            return (await granted.json()).data.connectorToken;
+        };
+        const token = await grant();
+        const initialized = await rpc(token, "initialize", {protocolVersion: "2025-11-25", capabilities: {}, clientInfo: {name: "Local QA", version: "1"}});
+        expect(initialized.serverInfo.name).toBe("Scribli");
+        expect((await rpc(token, "tools/list")).tools.map(t => t.name).sort()).toEqual(["fetch", "search"]);
+        const call = (name, args) => rpc(token, "tools/call", {name, arguments: args});
+        const search = await call("search", {query: "Research"});
+        expect(search.isError).not.toBe(true);
+        expect(search.structuredContent.results.map(doc => doc.id)).toEqual([id]);
+        const fetched = await call("fetch", {id});
+        expect(fetched.structuredContent.text).toContain("Source passage");
+        expect(fetched.structuredContent.text).not.toContain("samplevalue");
+        expect((await call("fetch", {id: other})).isError).toBe(true);
+        await panel.getByText("Revoke connection").click();
+        await expect(panel).toContainText("Not connected");
+        expect((await call("fetch", {id})).status).toBe(401);
+        const replacement = await grant();
+        expect((await rpc(replacement, "tools/list")).tools).toHaveLength(2);
+        await api("/api/notebook/closeNotebook", {notebook});
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
+        expect((await rpc(replacement, "tools/list")).status).toBe(401);
+    } finally {
+        await scribli.close();
+    }
+});
+
+test("Knowledge properties inherit across clients, reject stale writes and survive notebook lock", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Knowledge QA", password})).notebook.id;
+        const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Research", markdown: "Evidence paragraph"});
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Evidence paragraph");
+        const child = await visibleEditor(page).locator("[data-type=NodeParagraph]").first().getAttribute("data-node-id");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const route = "/api/knowledge/call";
+        const first = await client("get");
+        const schema = await client("define", {revision: first.revision, field: {name: "Reviewed by", type: "text", inherit: true}});
+        const field = schema.fields[0];
+        const base = await client("set", {revision: schema.revision, field, value: "Notebook default"});
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Properties and relationships", {exact: true}).last().click();
+        const panel = page.locator(".knowledge");
+        await expect(panel.getByLabel("Reviewed by")).toHaveValue("Notebook default");
+        await panel.getByLabel("Reviewed by").fill("Document editor");
+        await panel.getByRole("button", {name: "Save", exact: true}).click();
+        await expect(panel.getByRole("button", {name: "Clear", exact: true})).toBeVisible();
+        const inherited = await api(route, {action: "get", notebook, object: child});
+        expect(inherited.objects[0].origins[field.id]).toBe(id);
+        expect(inherited.objects[0].properties[field.id]).toBe("Document editor");
+        const trace = {object: child, field: {id: field.id}, pageSize: 1};
+        const newest = await client("provenance", trace);
+        expect(newest).toMatchObject({total: 2, nextPage: 2, revision: inherited.revision});
+        expect(newest.provenance[0]).toMatchObject({source: "local-ui", before: {origin: notebook, value: "Notebook default"},
+            after: {origin: id, value: "Document editor"}});
+        expect((await api(route, {action: "provenance", notebook, ...trace})).provenance).toEqual(newest.provenance);
+        const denied = args => page.evaluate(async args => (await fetch("/api/knowledge/call", {method: "POST",
+            headers: {"Content-Type": "application/json"}, body: JSON.stringify(args)})).json(), args);
+        expect((await denied({action: "set", notebook, revision: base.revision, field, value: "Stale"})).code).not.toBe(0);
+        await panel.getByPlaceholder("Property name").fill("Cites");
+        await panel.getByLabel("New column type").selectOption("relation");
+        await panel.getByText("Add field", {exact: true}).click();
+        await panel.getByLabel("Cites").fill(child);
+        await panel.getByRole("button", {name: "Link", exact: true}).click();
+        await expect(panel.locator(".knowledge__links")).toContainText(child);
+        const result = await client("query", {kind: "block", field, value: "Document editor"});
+        expect(result.objects.filter(o => o.id === child)).toHaveLength(1);
+        const found = result.objects.find(o => o.id === child);
+        expect(found.links[0].from).toBe(id);
+        const edge = found.links[0];
+        await panel.getByText("Link properties", {exact: true}).click();
+        await expect(panel.locator("strong").first()).toContainText(edge.id);
+        await panel.getByLabel("Reviewed by").fill("Citation reviewer");
+        await panel.getByRole("button", {name: "Save", exact: true}).click();
+        await expect(panel.getByRole("button", {name: "Clear", exact: true})).toBeVisible();
+        const citation = await client("query", {query: {kind: "relationship", relation: edge.field, from: id, to: child}});
+        expect(citation.total).toBe(1);
+        expect(citation.objects[0].properties[field.id]).toBe("Citation reviewer");
+        expect(citation.objects[0].origins[field.id]).toBe(edge.id);
+        expect((await api(route, {notebook, action: "get", object: id})).objects[0].properties[field.id]).toBe("Document editor");
+        await panel.locator(".knowledge__anchors").getByText(`Target object: ${child}`, {exact: true}).click();
+        await panel.getByLabel("Object scope").selectOption("relationship");
+        await panel.getByText("Use selection as target").click();
+        await panel.getByLabel("Relationship field").selectOption(edge.field);
+        await expect(panel.locator(".knowledge__list button")).toHaveCount(1);
+        await panel.locator(`button[data-object="${edge.id}"]`).click();
+        await expect(panel.getByLabel("Reviewed by")).toHaveValue("Citation reviewer");
+        await panel.getByLabel("Object scope").selectOption("current");
+        const events = await client("history", {object: child});
+        const older = await client("provenance", {...trace, at: newest.revision, page: newest.nextPage});
+        expect(older.provenance).toHaveLength(1);
+        expect(older.provenance[0]).toMatchObject({source: "mcp", revision: base.revision, before: {value: null}, after: {value: "Notebook default"}});
+        await expect(client("provenance", {...trace, page: 2})).rejects.toThrow(/first page revision/);
+        const links = await client("provenance", {object: child, field: {id: edge.field}});
+        expect(links.provenance[0].link).toEqual(edge);
+        expect(events.history.map(e => e.source)).toEqual(expect.arrayContaining(["local-ui", "mcp"]));
+        expect((await client("get", {object: child, at: base.revision})).objects[0].properties[field.id]).toBe("Notebook default");
+        await panel.locator(`button[data-object="${child}"]`).click();
+        await expect(panel.locator(".knowledge__links")).toContainText(id);
+        await panel.getByRole("button", {name: /^Value history\s*: Reviewed by$/}).press("Enter");
+        await expect(panel.locator(".knowledge__history h3")).toBeFocused();
+        await expect(panel.locator(".knowledge__history button")).toHaveCount(2);
+        await panel.locator(".knowledge__history button").filter({hasText: "mcp"}).press("Enter");
+        await expect(panel.getByLabel("Reviewed by", {exact: true})).toHaveValue("Notebook default");
+        await panel.locator("[data-op=refresh]").click();
+        await panel.locator("[data-op=history]").click();
+        await panel.locator(".knowledge__history button").filter({hasText: "Notebook default"}).click();
+        await expect(panel.getByLabel("Reviewed by")).toBeDisabled();
+        await expect(panel.getByLabel("Reviewed by")).toHaveValue("Notebook default");
+        await panel.locator("[data-op=refresh]").click();
+        const access = panel.locator(".knowledge__access");
+        await access.locator("summary").click();
+        await access.getByLabel("HTTP").selectOption("off");
+        await access.getByLabel("MCP").selectOption("read");
+        const saveAccess = async () => {
+            const response = page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "access");
+            await access.getByText("Save access").click();
+            expect((await (await response).json()).code).toBe(0);
+        };
+        await saveAccess();
+        expect((await denied({action: "get", notebook, object: child, at: base.revision})).code).not.toBe(0);
+        const restricted = await client("get", {object: child});
+        expect(restricted.access.mcp).toBe("read");
+        const privateDoc = await api("/api/filetree/createDocWithMd", {notebook, path: "/Private checklist", markdown: "- [ ] Confidential review"});
+        const privateTasks = () => client("tasks", {document: privateDoc});
+        await expect.poll(async () => (await privateTasks()).total).toBe(1);
+        const task = (await privateTasks()).tasks[0];
+        const finish = {object: task.id, revision: task.revision, taskState: "done"};
+        await expect(client("set_task", finish)).rejects.toThrow(/access denied/);
+        await expect(client("set", {object: child, field, value: "Blocked", revision: restricted.revision})).rejects.toThrow(/access denied/);
+        await access.getByLabel("HTTP").selectOption("manage");
+        await access.getByLabel("MCP").selectOption("manage");
+        await saveAccess();
+        expect((await api(route, {action: "get", notebook, object: child})).objects[0].properties[field.id]).toBe("Document editor");
+        const journal = fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json"));
+        expect(journal.includes("Citation reviewer")).toBe(false);
+        expect(journal.includes("Document editor")).toBe(false);
+        const completed = await api(route, {action: "set_task", notebook, ...finish});
+        expect(completed.tasks[0].state).toBe("done");
+        expect(fs.readFileSync(path.join(workspace, "data", notebook, `${privateDoc}.sy`)).includes("Confidential review")).toBe(false);
+        const hybrid = await client("collection", {revision: (await client("get")).revision,
+            collection: {name: "Private reviewers", localFields: [field.id], query: {kind: "document"}}});
+        const collectionID = hybrid.collections[0].id;
+        await client("set_local", {object: id, field, collectionID, revision: hybrid.revision, value: "Private override"});
+        expect(fs.readFileSync(path.join(workspace, "data", notebook, "storage", "knowledge.json")).includes("Private override")).toBe(false);
+        await api("/api/notebook/closeNotebook", {notebook});
+        await expect(panel).toHaveCount(0);
+        await expect(privateTasks()).rejects.toThrow();
+        await expect(client("get", {object: id, collectionID})).rejects.toThrow();
+        expect((await denied({action: "get", notebook, object: child})).code).not.toBe(0);
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
+        // Mount queues a background index; wait for the object, not just the notebook.
+        await expect.poll(async () => (await client("query", {search: child})).total).toBe(1);
+        await expect.poll(async () => (await privateTasks()).tasks?.[0]?.state).toBe("done");
+        expect((await client("get", {object: id, collectionID})).objects[0].properties[field.id]).toBe("Private override");
+        expect((await client("get", {object: edge.id})).objects[0].properties[field.id]).toBe("Citation reviewer");
+        expect((await client("get", {object: child})).objects[0].properties[field.id]).toBe("Document editor");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Document branches recover encrypted checkpoints without overwriting drafts", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Encrypted branch QA", password})).notebook.id;
+        const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Checkpoint QA", markdown: "Original checkpoint text"});
+        const context = {document: id, notebook};
+        const draft = await api("/api/history/createBranch", {...context, name: "First draft"});
+        await api("/api/history/saveBranch", {...context, branch: draft.branch, revision: draft.revision,
+            edits: [{id: draft.blocks[0].id, text: "Unpublished text"}]});
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Original checkpoint text");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Document branches", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        await review.getByText("Save checkpoint", {exact: true}).click();
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(review.getByRole("status")).toContainText("Checkpoint saved");
+        const client = await branchClient(page, context);
+        const {checkpoints} = await client("checkpoints");
+        expect(checkpoints).toHaveLength(1);
+        const copy = await client("recover", {checkpoint: checkpoints[0].id, name: "MCP copy"});
+        expect(copy.blocks[0].proposed).toBe("Unpublished text");
+        expect(copy.blocks[0].current).toBe("Original checkpoint text");
+        expect(copy.activity.at(-1).source).toBe("mcp");
+        await review.getByText("Checkpoints", {exact: true}).click();
+        const recover = page.locator(".b3-dialog").filter({hasText: "Recover as new branch"}).last();
+        await recover.getByPlaceholder("New branch name").fill("Recovered");
+        await recover.getByRole("button", {name: "Recover as new branch"}).click();
+        await expect(recover).toHaveCount(0);
+        const result = await api("/api/history/listBranches", context);
+        expect(Object.values(result.branches).sort()).toEqual(["First draft", "MCP copy", "Recovered"]);
+        await expect(review.locator("textarea").first()).toHaveValue("Unpublished text");
+        await api("/api/notebook/closeNotebook", {notebook});
+        await expect(review).toHaveCount(0);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Document branches keep private Canvas originals and copies inside the notebook", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible();
+        await page.keyboard.press("Escape");
+        const password = randomBytes(32).toString("hex");
+        await api("/api/notebook/enableEncryptedNotebooks", {password});
+        const notebook = (await api("/api/notebook/createEncryptedNotebook", {name: "Private Canvas QA", password})).notebook.id;
+        const canvas = await branchClient(page, {notebook}, "canvas");
+        const original = await canvas("create", {title: "Private original",
+            canvas: {nodes: [{id: "n1", type: "text", text: "Private card", x: 0, y: 0, width: 250, height: 120}], edges: []}});
+        const styled = await canvas("style", {id: original.id, revision: original.revision, style: {node: "n1", shape: "round"}});
+        const id = await api("/api/filetree/createDocWithMd", {notebook, path: "/Private canvas", markdown:
+            `Private intro\n\n\`\`\`scribli-canvas\n${original.id}\n\`\`\``});
+        const context = {document: id, notebook};
+        const {branch, revision, blocks} = await api("/api/history/createBranch", {...context, name: "Private fork"});
+        const block = blocks.find(item => item.resources?.[0].kind === "canvas");
+        const resource = block.resources[0];
+        const client = await branchClient(page, context);
+        const read = await client("resource", {branch, revision, block: block.id, resource});
+        const draft = JSON.parse(read.current);
+        expect(draft.nodes[0].scribli.shape).toBe("round");
+        draft.nodes[0].text = "Private revision";
+        await client("save", {branch, revision, edits: [{id: block.id, action: "resource",
+            resource: {...resource, hash: read.hash, content: Buffer.from(JSON.stringify(draft)).toString("base64")}}]});
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleCanvas(page)).toContainText("Private card");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Document branches", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        await review.locator("section[data-state=pending] input").check();
+        await review.getByText("Accept selected (1)").click();
+        const response = page.waitForResponse(r => r.url().endsWith("/approveBranch"));
+        await page.locator("#confirmDialogConfirmBtn").click();
+        const result = await (await response).json();
+        expect(result.code, result.msg).toBe(0);
+        const fork = result.data.blocks.find(row => row.id === block.id).resources[0].source;
+        expect(fork).not.toBe(original.id);
+        expect((await canvas("get", {id: original.id})).canvas.nodes[0].text).toBe("Private card");
+        expect((await canvas("get", {id: fork})).canvas.nodes[0].text).toBe("Private revision");
+        const knowledge = await branchClient(page, {notebook}, "knowledge");
+        const privateBoards = await knowledge("query", {kind: "canvas"});
+        expect(privateBoards.objects.map(item => item.nativeID)).toEqual([fork]);
+        await expect(knowledge("get", {object: `canvas:${original.id}`})).rejects.toThrow();
+        for (const key of [original.id, fork]) {
+            const file = `storage/canvas/${key}.canvas`;
+            expect(fs.existsSync(path.join(workspace, "data", file))).toBe(false);
+            expect(fs.readFileSync(path.join(workspace, "data", notebook, file)).includes("Private")).toBe(false);
+        }
+        await api("/api/notebook/closeNotebook", {notebook});
+        await expect(review).toHaveCount(0);
+        const denied = await page.evaluate(async args => (await fetch("/api/canvas/call", {method: "POST",
+            body: JSON.stringify(args)})).json(), {notebook, action: "get", id: fork});
+        expect(denied.code).not.toBe(0);
+        await expect(canvas("style", {id: original.id, revision: styled.revision, style: {node: "n1", shape: "ellipse"}})).rejects.toThrow();
+        await expect(knowledge("query", {kind: "canvas"})).rejects.toThrow();
+        await api("/api/notebook/unlockAndOpenNotebook", {notebook, password});
+        expect((await canvas("get", {id: fork})).canvas.nodes[0].text).toBe("Private revision");
+        await expect.poll(async () => (await knowledge("query", {kind: "canvas"})).total).toBe(1);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Document branches fork a Canvas, database and attachment without changing shared originals", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api, workspace} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const canvas = (await api("/api/canvas/call", {action: "create", title: "Original canvas"})).structuredContent;
+        const asset = `assets/notes-${await newNodeID(scribli)}.txt`;
+        const second = `assets/research-${await newNodeID(scribli)}.txt`;
+        fs.writeFileSync(path.join(workspace, "data", asset), "Original attachment");
+        fs.writeFileSync(path.join(workspace, "data", second), "Original research");
+        const id = await createDoc(scribli, `Resources ${Date.now()}`,
+            `Resource intro\n\n[Notes](${asset}) and [Research](${second})\n\n\`\`\`scribli-canvas\n${canvas.id}\n\`\`\``);
+        const database = await newNodeID(scribli);
+        const dbBlock = await newNodeID(scribli);
+        await createAttributeView(scribli, database, dbBlock);
+        await insertBlock(scribli, `<div class="av" data-node-id="${dbBlock}" data-av-id="${database}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: id});
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const context = {document: id, notebook};
+        const {branch, revision, blocks} = await api("/api/history/createBranch", {...context, name: "Forks"});
+        const client = await branchClient(page, context);
+        const edits = [];
+        for (const kind of ["asset", "database", "canvas"]) {
+            const block = blocks.find(item => item.resources?.[0].kind === kind);
+            expect(block, `missing ${kind}: ${blocks.map(item => item.kind).join(", ")}`).toBeTruthy();
+            const resource = block.resources[0];
+            const read = await client("resource", {branch, revision, block: block.id, resource});
+            const {content} = (await api("/api/history/getBranchResource", {...context, branch, revision, block: block.id, resource})).resource;
+            const value = kind === "asset" ? null : JSON.parse(Buffer.from(content, "base64").toString());
+            if (kind === "database") value.name = "Forked database";
+            if (kind === "canvas") value.scribli.title = "Forked canvas";
+            const proposed = Buffer.from(value ? JSON.stringify(value) : "Forked attachment").toString("base64");
+            edits.push({id: block.id, action: "resource", resource: {...resource, content: proposed, hash: read.hash}});
+        }
+        const secondRef = {kind: "asset", source: second};
+        const research = await client("resource", {branch, revision, block: edits[0].id, resource: secondRef});
+        edits.push({id: edits[0].id, action: "resource", resource: {...secondRef, hash: research.hash,
+            content: Buffer.from("Forked research").toString("base64")}});
+        const saved = await client("save", {branch, revision, edits});
+        expect(saved.blocks.find(row => row.id === edits[0].id).forks).toHaveLength(2);
+        fs.writeFileSync(path.join(workspace, "data", second), "Newer research");
+        const conflicted = await client("get", {branch});
+        expect(conflicted.blocks.find(row => row.id === edits[0].id).state).toBe("conflict");
+        fs.writeFileSync(path.join(workspace, "data", second), "Original research");
+        expect(saved.blocks.filter(row => row.state === "pending")).toHaveLength(3);
+        await page.evaluate(root => window.openFileByURL(`scribli://blocks/${root}?focus=1`), id);
+        await expect(visibleEditor(page)).toContainText("Resource intro");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.getByText("Document branches", {exact: true}).last().click();
+        const review = page.locator(".history__branches");
+        await expect(review.locator("section[data-state=pending]")).toHaveCount(3);
+        await review.locator("[data-fork=canvas]").click();
+        const resourceDialog = page.locator(".b3-dialog").filter({hasText: "Save an independent version"}).last();
+        await expect(resourceDialog.locator("textarea").last()).toHaveValue(/Forked canvas/);
+        const board = resourceDialog.locator("[data-canvas-draft]");
+        await board.locator("[data-type=canvas-add-text]").click();
+        await page.locator("[data-type=canvas-prompt-input]:visible").last().fill("Draft only");
+        await page.locator("[data-type=canvas-prompt-confirm]:visible").last().click();
+        await board.locator("[data-type=canvas-inline-text-editor]").fill("Visual revision");
+        await resourceDialog.getByText("Compare source").click();
+        await expect(resourceDialog.locator("textarea").last()).toHaveValue(/Visual revision/);
+        await resourceDialog.getByText("Visual editor").click();
+        await expect(board.locator("[data-type=canvas-inline-text-editor]")).toHaveValue("Visual revision");
+        await resourceDialog.getByRole("button", {name: "Save proposals"}).click();
+        await expect(resourceDialog).toHaveCount(0);
+        expect((await getCanvas(scribli, canvas.id)).nodes).toHaveLength(0);
+        await review.locator("[data-fork=database]").click();
+        await resourceDialog.getByRole("button", {name: "Add entry"}).click();
+        const grid = resourceDialog.locator(".history__branch-grid");
+        await grid.locator("tbody input").first().fill("Unpublished record");
+        await resourceDialog.getByLabel("New column type").selectOption("number");
+        await resourceDialog.getByRole("button", {name: "Add column"}).click();
+        await grid.locator("thead input").last().fill("Estimate");
+        await grid.locator("input[type=number]").fill("42");
+        await resourceDialog.getByRole("button", {name: "Undo", exact: true}).click();
+        await expect(grid.locator("input[type=number]")).toHaveValue("");
+        await resourceDialog.getByRole("button", {name: "Redo", exact: true}).click();
+        await expect(grid.locator("input[type=number]")).toHaveValue("42");
+        await grid.getByPlaceholder("New option").fill("In review");
+        await grid.getByRole("button", {name: "Add option"}).click();
+        await grid.locator("select").selectOption("In review");
+        await resourceDialog.getByLabel("New column type").selectOption("date");
+        await resourceDialog.getByRole("button", {name: "Add column"}).click();
+        await grid.locator("input[type=date]").first().fill("2027-03-05");
+        await grid.getByLabel("End date").fill("2027-03-07");
+        await resourceDialog.getByRole("button", {name: "Save proposals"}).click();
+        await expect(resourceDialog).toHaveCount(0);
+        expect(fs.readFileSync(path.join(workspace, "data/storage/av", `${database}.json`), "utf8")).not.toContain("Unpublished record");
+        for (const box of await review.locator("section[data-state=pending] input").all()) await box.check();
+        await review.getByText("Accept selected (3)").click();
+        const response = page.waitForResponse(r => r.url().endsWith("/approveBranch"));
+        await page.locator("#confirmDialogConfirmBtn").click();
+        const applied = await (await response).json();
+        expect(applied.code, applied.msg).toBe(0);
+        for (const edit of edits) {
+            const row = applied.data.blocks.find(item => item.id === edit.id);
+            expect(row.state, edit.resource.kind).toBe("applied");
+            const ref = row.resources[edit.resource.source === second ? 1 : 0];
+            expect(ref.source).not.toBe(edit.resource.source);
+            const read = await client("resource", {branch, revision: applied.data.revision, block: row.id, resource: ref});
+            expect(read.current).toContain("Forked");
+            if (edit.resource.kind === "canvas") expect(JSON.parse(read.current).nodes[0].text).toBe("Visual revision");
+            if (edit.resource.kind === "database") {
+                const db = JSON.parse(read.current);
+                const primary = db.keyValues.find(field => field.key.type === "block").values[0];
+                const estimate = db.keyValues.find(field => field.key.name === "Estimate").values[0];
+                expect(primary.block.content).toBe("Unpublished record");
+                expect(estimate.blockID).toBe(primary.blockID);
+                expect(estimate.number.content).toBe(42);
+                expect(db.keyValues.find(field => field.key.type === "select").values[0].mSelect[0].content).toBe("In review");
+                const range = db.keyValues.find(field => field.key.type === "date").values[0].date;
+                expect(range.hasEndDate).toBe(true);
+                expect(range.content2).toBeGreaterThan(range.content);
+                const rendered = await api("/api/av/renderAttributeView", {id: ref.source, blockID: row.id, page: 1, pageSize: 10});
+                expect(JSON.stringify(rendered)).toContain("Unpublished record");
+            }
+            if (edit.resource.kind === "asset") expect(read.current).toBe(Buffer.from(edit.resource.content, "base64").toString());
+        }
+        expect(fs.readFileSync(path.join(workspace, "data", asset), "utf8")).toBe("Original attachment");
+        expect(fs.readFileSync(path.join(workspace, "data", second), "utf8")).toBe("Original research");
+        expect((await getCanvas(scribli, canvas.id)).scribli.title).toBe("Original canvas");
+        expect(JSON.parse(fs.readFileSync(path.join(workspace, "data/storage/av", `${database}.json`), "utf8")).name).not.toBe("Forked database");
+        const knowledge = await branchClient(page, {notebook}, "knowledge");
+        const databaseObjects = await knowledge("query", {kind: "database", document: id});
+        expect(databaseObjects.objects[0].title).toBe("Forked database");
+        const parent = databaseObjects.objects[0].id;
+        const property = await knowledge("define", {revision: databaseObjects.revision, field: {name: "Team", type: "text", inherit: true}});
+        await knowledge("set", {object: parent, field: property.fields[0], revision: property.revision, value: "Research"});
+        const records = await knowledge("query", {kind: "record", document: id});
+        const record = records.objects.find(item => item.title === "Unpublished record");
+        expect(record.parent).toBe(parent);
+        expect(record.properties[property.fields[0].id]).toBe("Research");
+        expect(record.origins[property.fields[0].id]).toBe(parent);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Canvas shapes and directional connectors preserve identities and reject competing edits", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const client = await branchClient(page, {}, "canvas");
+        const {id} = await client("create", {title: "Flow", canvas: {nodes: [
+            {id: "draft", type: "text", text: "Draft", x: 0, y: 0, width: 200, height: 130, scribli: {future: "retain"}},
+            {id: "review", type: "text", text: "Review", x: 420, y: 0, width: 200, height: 130},
+        ], edges: []}});
+        const added = await client("add_edge", {id, edge: {fromNode: "draft", toNode: "review", future: 17}});
+        expect(added.edge.id).toBeTruthy();
+        const get = async () => (await api("/api/canvas/call", {action: "get", id})).structuredContent;
+        const title = "Flow diagram";
+        const doc = await createDoc(scribli, title, `\`\`\`scribli-canvas\n${id}\n\`\`\``);
+        await openDoc(scribli, doc, title);
+        const board = visibleCanvas(page);
+        const edit = async value => {
+            await expect(page.locator(".canvas-style")).toHaveCount(0);
+            await board.locator("[data-type=canvas-style]").click();
+            await page.getByLabel("Card or connector", {exact: true}).selectOption(value);
+        };
+        const apply = () => page.locator(".canvas-style + .b3-dialog__action").getByText("Apply").click();
+        await edit("n0");
+        await page.getByLabel("Card shape").selectOption("diamond");
+        await apply();
+        await expect(board.locator(".scribli-canvas__node--diamond")).toHaveCount(1);
+        expect((await get()).canvas.nodes[0].scribli).toMatchObject({future: "retain", shape: "diamond"});
+        await edit("e0");
+        await page.getByLabel("Connector label").fill("Needs <approval>");
+        await page.getByLabel("End marker").selectOption("arrow");
+        await page.getByLabel("Line style").selectOption("dashed");
+        await page.getByLabel("Line thickness").selectOption("4");
+        await apply();
+        await expect(board.locator(".scribli-canvas__edges text")).toHaveText("Needs <approval>");
+        await expect(board.locator(".scribli-canvas__edges polygon")).toHaveCount(1);
+        const reviewed = await client("get", {id});
+        expect(reviewed.canvas.edges[0]).toMatchObject({id: added.edge.id, future: 17, toEnd: "arrow", scribli: {stroke: "dashed", width: 4}});
+        await board.locator("[data-type=canvas-undo]").click();
+        await expect(board.locator(".scribli-canvas__edges text")).toHaveCount(0);
+        const undone = await get();
+        expect(undone.canvas.edges[0]).toEqual(added.edge);
+        await edit("e0");
+        await page.getByLabel("Connector label").fill("Stale");
+        const changed = await client("style", {id, revision: undone.revision, style: {edge: added.edge.id, label: "Approved", stroke: "dotted"}});
+        await apply();
+        await expect(page.locator(".canvas-style [role=alert]")).toContainText("changed");
+        await page.locator(".canvas-style + .b3-dialog__action").getByText("Cancel").click();
+        await board.locator("[data-type=canvas-undo]").click();
+        await expect(board.locator("[role=alert]")).toContainText("changed");
+        expect((await get()).revision).toBe(changed.revision);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
 
 test("Scribli Electron audit covers document creation and Canvas card workflows", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
@@ -166,11 +3424,11 @@ test("Scribli Electron audit covers document creation and Canvas card workflows"
             const node = surface.querySelector(".scribli-canvas__node").getBoundingClientRect();
             const buttons = Array.from(surface.querySelectorAll(".scribli-canvas__node-button")).map((button) => {
                 const rect = button.getBoundingClientRect();
-                return {height: rect.height, left: rect.left, top: rect.top, width: rect.width};
+                return {type: button.dataset.type, height: rect.height, left: rect.left, top: rect.top, width: rect.width};
             });
             return {buttons, node: {left: node.left, right: node.right, top: node.top}, toolbar: {bottom: toolbar.bottom, left: toolbar.left, right: toolbar.right, top: toolbar.top}};
         });
-        expect(layout.buttons.length).toBe(2);
+        expect(layout.buttons.map(button => button.type)).toEqual(["canvas-node-color", "canvas-node-duplicate", "canvas-node-delete"]);
         for (const button of layout.buttons) {
             expect(button.width).toBeGreaterThanOrEqual(20);
             expect(button.height).toBeGreaterThanOrEqual(20);
@@ -210,21 +3468,23 @@ test("Scribli Electron audit covers document creation and Canvas card workflows"
             return texts.join("|");
         }).toBe([addedText, editedText].sort().join("|"));
 
+        const picker = scribli.page.locator("[data-key='canvas-reference-picker'] .b3-dialog__content:visible").last();
+        const chooseDocument = async (id) => {
+            await picker.locator("[data-type='reference-search']").fill(id);
+            const row = picker.locator("[data-type='reference-results'] [role=button]").first();
+            const label = await row.locator(".b3-list-item__text").innerText();
+            await row.click();
+            await expect(picker).toHaveCount(0);
+            return label;
+        };
         await visibleCanvas(scribli.page).locator("[data-type='canvas-add-document']").click();
-        await scribli.page.locator("[data-type='canvas-prompt-input']:visible").last().fill(smokeDocID);
-        await scribli.page.locator("[data-type='canvas-prompt-confirm']:visible").last().click();
-        await scribli.page.locator("[data-type='canvas-prompt-input']:visible").last().fill(smokeTitle);
-        await scribli.page.locator("[data-type='canvas-prompt-confirm']:visible").last().click();
+        await chooseDocument(smokeDocID);
         let documentNode = visibleCanvas(scribli.page).locator(`.scribli-canvas__node[data-ref-id="${smokeDocID}"]`);
         await expect(documentNode).toBeVisible();
         const editInfoButton = documentNode.locator("[data-type='canvas-node-edit-info']");
         await expect(editInfoButton).toBeVisible();
         await editInfoButton.click();
-        await scribli.page.locator("[data-type='canvas-prompt-input']:visible").last().fill(uiDocID);
-        await scribli.page.locator("[data-type='canvas-prompt-confirm']:visible").last().click();
-        const editedDocumentLabel = `Edited canvas link ${Date.now()}`;
-        await scribli.page.locator("[data-type='canvas-prompt-input']:visible").last().fill(editedDocumentLabel);
-        await scribli.page.locator("[data-type='canvas-prompt-confirm']:visible").last().click();
+        const editedDocumentLabel = await chooseDocument(uiDocID);
         documentNode = visibleCanvas(scribli.page).locator(`.scribli-canvas__node[data-ref-id="${uiDocID}"]`);
         await expect(documentNode).toBeVisible();
         await expect(documentNode).toContainText(editedDocumentLabel);
@@ -254,11 +3514,11 @@ test("Scribli Electron audit covers document creation and Canvas card workflows"
         fs.mkdirSync(path.dirname(rawAssetPath), {recursive: true});
         fs.writeFileSync(rawAssetPath, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"360\" height=\"180\"><rect width=\"360\" height=\"180\" fill=\"#1d4ed8\"/><text x=\"36\" y=\"102\" font-size=\"34\" fill=\"#fff\">Raw Asset</text></svg>");
         const rawAssetLabel = `Raw asset card ${Date.now()}`;
+        await scribli.api("/api/canvas/call", {action: "add_scribli_node", id: canvasID, kind: "asset",
+            assetPath: rawAssetPath, label: rawAssetLabel, x: 360, y: 420});
         await visibleCanvas(scribli.page).locator("[data-type='canvas-add-asset']").click();
-        await scribli.page.locator("[data-type='canvas-prompt-input']:visible").last().fill(rawAssetPath);
-        await scribli.page.locator("[data-type='canvas-prompt-confirm']:visible").last().click();
-        await scribli.page.locator("[data-type='canvas-prompt-input']:visible").last().fill(rawAssetLabel);
-        await scribli.page.locator("[data-type='canvas-prompt-confirm']:visible").last().click();
+        await picker.locator("[data-type='asset-file']").setInputFiles(rawAssetPath);
+        await expect(visibleCanvas(scribli.page).locator(".scribli-canvas__node[data-asset-path^='assets/']").filter({hasText: rawAssetName})).toBeVisible();
         const rawAssetNode = visibleCanvas(scribli.page).locator(".scribli-canvas__node[data-kind='asset']").filter({hasText: rawAssetLabel});
         await expect(rawAssetNode).toBeVisible();
         await expect(rawAssetNode.locator("img")).toBeVisible();
@@ -279,7 +3539,10 @@ test("Scribli Electron audit covers document creation and Canvas card workflows"
         const beforeMove = await getCanvas(scribli, canvasID);
         const beforeDraggedNode = beforeMove.nodes.find((item) => item.id === draggedNodeID);
         expect(beforeDraggedNode).toBeTruthy();
-        const dragBox = await draggedNode.locator(".scribli-canvas__drag-handle").boundingBox();
+        const handle = draggedNode.locator(".scribli-canvas__drag-handle");
+        await handle.scrollIntoViewIfNeeded();
+        await handle.hover();
+        const dragBox = await handle.boundingBox();
         expect(dragBox).toBeTruthy();
         const dragTarget = await scribli.page.evaluate(({x, y}) => {
             const element = document.elementFromPoint(x, y);
@@ -291,12 +3554,9 @@ test("Scribli Electron audit covers document creation and Canvas card workflows"
             };
         }, {x: dragBox.x + 4, y: dragBox.y + 4});
         expect(dragTarget.isHandle, `drag hit target: ${JSON.stringify(dragTarget)}`).toBeTruthy();
-        await draggedNode.locator(".scribli-canvas__drag-handle").evaluate((handle, box) => {
-            const eventInit = {bubbles: true, cancelable: true, clientX: box.x + 4, clientY: box.y + 4, view: window};
-            handle.dispatchEvent(new MouseEvent("mousedown", eventInit));
-            document.dispatchEvent(new MouseEvent("mousemove", {...eventInit, clientX: box.x + 90, clientY: box.y + 70}));
-            document.dispatchEvent(new MouseEvent("mouseup", {...eventInit, clientX: box.x + 90, clientY: box.y + 70}));
-        }, dragBox);
+        await scribli.page.mouse.down();
+        await scribli.page.mouse.move(dragBox.x + 90, dragBox.y + 70, {steps: 8});
+        await scribli.page.mouse.up();
         try {
             await expect.poll(async () => {
                 const node = (await getCanvas(scribli, canvasID)).nodes.find((item) => item.id === draggedNodeID);

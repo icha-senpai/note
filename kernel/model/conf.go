@@ -1078,6 +1078,7 @@ func (conf *AppConf) language(num int) (ret string) {
 }
 
 func InitBoxes() {
+	migrateBranchStores("")
 	blockCount := treenode.CountBlocks()
 	initialized := 0 < blockCount
 	for _, box := range Conf.GetOpenedBoxes() {

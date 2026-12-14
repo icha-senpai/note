@@ -6,13 +6,10 @@ const {chromium, expect} = require("./playwright");
 
 const appRoot = path.resolve(__dirname, "../../..");
 const repoRoot = path.resolve(appRoot, "..");
-const artifactRoot = path.join(repoRoot, "tmp", "playwright-electron");
 const actionTimeout = 15000;
 const cdpTimeout = 15000;
 const mainWindowTimeout = 55000;
 const readyTimeout = 20000;
-
-const sanitizeName = (value) => value.replace(/[^a-z0-9_-]+/gi, "-").replace(/^-|-$/g, "").slice(0, 80) || "scribli";
 
 const getFreePort = () => new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -103,9 +100,9 @@ const waitForMainPage = async (browser) => {
 };
 
 const launchScribli = async (testInfo, options = {}) => {
-    const titlePath = Array.isArray(testInfo.titlePath) ? testInfo.titlePath : [testInfo.title || "scribli"];
-    const testSlug = sanitizeName(titlePath.join("-"));
-    const runRoot = path.join(artifactRoot, `${Date.now()}-${process.pid}-${testSlug}`);
+    // Playwright clears per-test output on the next run, even after an interrupted worker.
+    const artifactDir = fs.mkdtempSync(testInfo.outputPath("electron-"));
+    const runRoot = path.join(artifactDir, "runtime");
     const workspace = path.join(runRoot, "workspace");
     const appData = path.join(runRoot, "appdata");
     const configDir = path.join(runRoot, "config");
@@ -119,8 +116,8 @@ const launchScribli = async (testInfo, options = {}) => {
     const port = await getFreePort();
     const cdpPort = await getFreePort();
     const electronPath = require("electron");
-    const outLogPath = path.join(runRoot, "electron.out.log");
-    const errLogPath = path.join(runRoot, "electron.err.log");
+    const outLogPath = path.join(artifactDir, "electron.out.log");
+    const errLogPath = path.join(artifactDir, "electron.err.log");
     const outLog = fs.openSync(outLogPath, "a");
     const errLog = fs.openSync(errLogPath, "a");
     const env = {
@@ -154,9 +151,6 @@ const launchScribli = async (testInfo, options = {}) => {
     let page;
     const cleanup = async (cleanupOptions = {}) => {
         const preserveArtifacts = Boolean(cleanupOptions.preserveArtifacts);
-        if (preserveArtifacts && (pageErrors.length || consoleErrors.length)) {
-            fs.writeFileSync(path.join(runRoot, "browser-errors.json"), JSON.stringify({pageErrors, consoleErrors}, undefined, 2));
-        }
         if (browser) {
             await browser.close().catch(() => undefined);
         }
@@ -168,8 +162,10 @@ const launchScribli = async (testInfo, options = {}) => {
                 // Ignore duplicate close errors during failed launches.
             }
         }
-        if (!preserveArtifacts) {
-            await removeRunRoot(runRoot);
+        // Preserve diagnostics, never the workspace, profile or extracted binaries.
+        await removeRunRoot(preserveArtifacts ? runRoot : artifactDir);
+        if (preserveArtifacts && (pageErrors.length || consoleErrors.length)) {
+            fs.writeFileSync(path.join(artifactDir, "browser-errors.json"), JSON.stringify({pageErrors, consoleErrors}, undefined, 2));
         }
     };
 
@@ -204,7 +200,7 @@ const launchScribli = async (testInfo, options = {}) => {
         return response.data;
     };
 
-    return {api, appData, artifactDir: runRoot, close: cleanup, page, port, process: electronProcess, workspace};
+    return {api, appData, artifactDir, close: cleanup, page, port, process: electronProcess, workspace};
 };
 
 const createDoc = async (scribli, title, markdown) => {
@@ -269,4 +265,4 @@ const removeDocByID = async (scribli, id) => {
     return scribli.api("/api/filetree/removeDocByID", {id});
 };
 
-module.exports = {appRoot, artifactRoot, checkBlockExists, createAttributeView, createDoc, getBlockKramdown, getCanvas, insertBlock, launchScribli, newNodeID, openDoc, removeDocByID, repoRoot, updateBlock};
+module.exports = {appRoot, checkBlockExists, createAttributeView, createDoc, getBlockKramdown, getCanvas, insertBlock, launchScribli, newNodeID, openDoc, removeDocByID, repoRoot, updateBlock};

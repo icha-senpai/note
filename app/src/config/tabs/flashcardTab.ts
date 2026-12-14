@@ -1,4 +1,5 @@
 import type {SettingTabBuilder} from "../setting/builder";
+import {openStudyHistory} from "../../card/studyHistory";
 
 const registerFlashcardCreationGroup = (tab: SettingTabBuilder) => {
     const group = tab.group("creation", window.scribli.languages.configGroupCardCreation);
@@ -23,6 +24,12 @@ const registerFlashcardCreationGroup = (tab: SettingTabBuilder) => {
 
 const registerFlashcardReviewGroup = (tab: SettingTabBuilder) => {
     const group = tab.group("review", window.scribli.languages.configGroupReview);
+    group.slot({
+        key: "studyHistory",
+        keywords: [window.scribli.languages.studyHistory, window.scribli.languages.studySchedules],
+        html: () => `<div class="b3-label config-item"><button type="button" class="b3-button b3-button--outline" data-study-history>${window.scribli.languages.studyHistory}</button></div>`,
+        afterMount: root => root.querySelector("[data-study-history]").addEventListener("click", openStudyHistory),
+    });
 
     group.select("flashcard.reviewMode", {
         title: window.scribli.languages.reviewMode,

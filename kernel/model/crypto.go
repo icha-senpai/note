@@ -376,6 +376,9 @@ func readMasterPasswordMigration() (*masterPasswordMigration, error) {
 	if err = gulu.JSON.UnmarshalJSON(data, &m); err != nil {
 		return nil, fmt.Errorf("unmarshal master password migration failed: %w", err)
 	}
+	if !m.valid() {
+		return nil, errMasterPasswordMigrationPending
+	}
 	return &m, nil
 }
 
@@ -408,70 +411,79 @@ func recoverMasterPasswordMigration() {
 	}
 
 	Conf.m.RLock()
+	if Conf.NotebookCrypto == nil {
+		Conf.m.RUnlock()
+		return
+	}
 	currentVerifier := Conf.NotebookCrypto.KEKVerifier
 	Conf.m.RUnlock()
 
-	if bytes.Equal(currentVerifier, mig.NewVerifier) {
+	if bytes.Equal(currentVerifier, mig.OldVerifier) {
+		removeMasterPasswordMigration()
+		logging.LogErrorf("master password migration was interrupted, please retry")
+	} else {
+		logging.LogInfof("master password migration pending; waiting for password verification")
+	}
+}
 
-		for _, entry := range mig.Boxes {
-			box := &Box{ID: entry.BoxID}
-			boxConf := box.GetConf()
-			if !boxConf.Encrypted || boxConf.BoxCrypt == nil {
+func applyRecoveredMigration(mig *masterPasswordMigration, kek []byte) error {
+	if err := mig.preflight(kek); err != nil {
+		return err
+	}
 
-				backup, bErr := readNotebookCryptBackup(entry.BoxID)
-				if bErr == nil && backup != nil && len(backup.WrappedDEK) > 0 {
-					boxConf = box.GetConf()
-					boxConf.Encrypted = true
-					boxConf.BoxCrypt = backup
-					if saveErr := box.SaveConf(boxConf); saveErr != nil {
-						logging.LogErrorf("rebuild encrypted conf from backup [%s] failed: %s", entry.BoxID, saveErr)
-						return
-					}
-				} else {
+	for _, entry := range mig.Boxes {
+		box := &Box{ID: entry.BoxID}
+		boxConf := box.GetConf()
+		if !boxConf.Encrypted || boxConf.BoxCrypt == nil {
 
-					logging.LogWarnf("rebuild encrypted box [%s] from migration manifest (conf and backup both unavailable)", entry.BoxID)
-					boxConf = box.GetConf()
-					boxConf.Encrypted = true
-					boxConf.BoxCrypt = &conf.BoxEncryption{
-						WrappedDEK: entry.NewWrappedDEK,
-						WrapNonce:  entry.NewWrapNonce,
-						Spec:       entry.NewSpec,
-						CreatedAt:  time.Now().UnixMilli(),
-					}
-					if saveErr := box.SaveConf(boxConf); saveErr != nil {
-						logging.LogErrorf("rebuild encrypted conf from manifest [%s] failed: %s", entry.BoxID, saveErr)
-						return
-					}
+			backup, bErr := readNotebookCryptBackup(entry.BoxID)
+			if bErr == nil && backup != nil && len(backup.WrappedDEK) > 0 {
+				boxConf = box.GetConf()
+				boxConf.Encrypted = true
+				boxConf.BoxCrypt = backup
+				if saveErr := box.SaveConf(boxConf); saveErr != nil {
+					logging.LogErrorf("rebuild encrypted conf from backup [%s] failed: %s", entry.BoxID, saveErr)
+					return saveErr
 				}
-			}
+			} else {
 
-			if bytes.Equal(boxConf.BoxCrypt.WrappedDEK, entry.NewWrappedDEK) {
-				if writeErr := writeNotebookCryptBackup(entry.BoxID, boxConf.BoxCrypt); writeErr != nil {
-					logging.LogErrorf("refresh box crypt backup [%s] failed: %s", entry.BoxID, writeErr)
-					return
+				logging.LogWarnf("rebuild encrypted box [%s] from migration manifest (conf and backup both unavailable)", entry.BoxID)
+				boxConf = box.GetConf()
+				boxConf.Encrypted = true
+				boxConf.BoxCrypt = &conf.BoxEncryption{
+					WrappedDEK: entry.NewWrappedDEK,
+					WrapNonce:  entry.NewWrapNonce,
+					Spec:       entry.NewSpec,
+					CreatedAt:  time.Now().UnixMilli(),
 				}
-				continue
-			}
-			boxConf.BoxCrypt.WrappedDEK = entry.NewWrappedDEK
-			boxConf.BoxCrypt.Spec = entry.NewSpec
-			boxConf.BoxCrypt.WrapNonce = entry.NewWrapNonce
-			if saveErr := box.SaveConf(boxConf); saveErr != nil {
-				logging.LogErrorf("recover box conf [%s] failed: %s", entry.BoxID, saveErr)
-				return
-			}
-			if writeErr := writeNotebookCryptBackup(entry.BoxID, boxConf.BoxCrypt); writeErr != nil {
-				logging.LogErrorf("recover box crypt backup [%s] failed: %s", entry.BoxID, writeErr)
-				return
+				if saveErr := box.SaveConf(boxConf); saveErr != nil {
+					logging.LogErrorf("rebuild encrypted conf from manifest [%s] failed: %s", entry.BoxID, saveErr)
+					return saveErr
+				}
 			}
 		}
 
-		Conf.Save()
-		logging.LogInfof("master password migration data recovered, waiting for the new password to authenticate the backup")
-	} else {
-
-		removeMasterPasswordMigration()
-		logging.LogErrorf("master password migration was interrupted, please retry")
+		if bytes.Equal(boxConf.BoxCrypt.WrappedDEK, entry.NewWrappedDEK) {
+			if writeErr := writeNotebookCryptBackup(entry.BoxID, boxConf.BoxCrypt); writeErr != nil {
+				logging.LogErrorf("refresh box crypt backup [%s] failed: %s", entry.BoxID, writeErr)
+				return writeErr
+			}
+			continue
+		}
+		boxConf.BoxCrypt.WrappedDEK = entry.NewWrappedDEK
+		boxConf.BoxCrypt.Spec = entry.NewSpec
+		boxConf.BoxCrypt.WrapNonce = entry.NewWrapNonce
+		if saveErr := box.SaveConf(boxConf); saveErr != nil {
+			logging.LogErrorf("recover box conf [%s] failed: %s", entry.BoxID, saveErr)
+			return saveErr
+		}
+		if writeErr := writeNotebookCryptBackup(entry.BoxID, boxConf.BoxCrypt); writeErr != nil {
+			logging.LogErrorf("recover box crypt backup [%s] failed: %s", entry.BoxID, writeErr)
+			return writeErr
+		}
 	}
+
+	return nil
 }
 
 func hasEncryptedNotebook() (bool, error) {
@@ -645,12 +657,8 @@ func DisableEncryptedNotebook() error {
 	notebookCryptoMu.Lock()
 	defer notebookCryptoMu.Unlock()
 
-	ids, listErr := listAllEncryptedBoxIDs()
-	if listErr != nil {
-		return fmt.Errorf("list encrypted notebooks failed: %w", listErr)
-	}
-	if len(ids) > 0 {
-		return errors.New("cannot disable encrypted notebook feature while encrypted notebooks exist, remove them first")
+	if err := checkRecoveryBeforeDisable(); err != nil {
+		return err
 	}
 
 	hasHistory, historyErr := scanEncryptedNotebookHistory()
@@ -793,7 +801,10 @@ func deriveKEK(password string) ([]byte, error) {
 	}
 
 	if migrationPending {
-
+		if err = applyRecoveredMigration(mig, kek); err != nil {
+			zeroAndClear(kek)
+			return nil, errMasterPasswordMigrationPending
+		}
 		if !verifyKEKAgainstExistingBoxes(kek) {
 			zeroAndClear(kek)
 			return nil, errMasterPasswordMigrationPending
@@ -847,6 +858,14 @@ func UnlockBox(boxID string, password string, boxEnc *conf.BoxEncryption) error 
 		return errors.New("no encrypted key material for box")
 	}
 
+	// Run after releasing the lifecycle and key cache locks. Branch storage
+	// acquires its own lock and reads a copy of the unlocked notebook key.
+	unlocked := false
+	defer func() {
+		if unlocked {
+			migrateBranchStores(boxID)
+		}
+	}()
 	notebookCryptoMu.Lock()
 	defer notebookCryptoMu.Unlock()
 
@@ -897,6 +916,7 @@ func UnlockBox(boxID string, password string, boxEnc *conf.BoxEncryption) error 
 			logging.LogWarnf("write notebook crypt backup [%s] failed: %s", boxID, err)
 		}
 	}
+	unlocked = true
 	return nil
 }
 
@@ -922,6 +942,7 @@ func LockBox(boxID string) {
 }
 
 func lockBoxHeld(boxID string) {
+	revokeConnector(boxID)
 	RevokeManagedEncryptedExportsForBox(boxID)
 
 	cachedDEKsLock.Lock()
@@ -1049,6 +1070,9 @@ func ChangeMasterPassword(oldPassword, newPassword string) error {
 		return err
 	}
 	defer zeroAndClear(oldKEK)
+	if state, _ := recoveryMigration(); state != "missing" {
+		return errMasterPasswordMigrationPending
+	}
 
 	Conf.m.Lock()
 	nc := Conf.NotebookCrypto
@@ -1076,6 +1100,7 @@ func ChangeMasterPassword(oldPassword, newPassword string) error {
 			return errors.New(Conf.Language(316) + " [box=" + id + "]")
 		}
 		newWrapped, nErr := util.EncryptWithAAD(newKEK, dek, wrappedDEKAAD(id))
+		clear(dek)
 		if nErr != nil {
 			return nErr
 		}
@@ -1094,6 +1119,9 @@ func ChangeMasterPassword(oldPassword, newPassword string) error {
 		NewVerifierNonce: mustEncryptionNonce(newVerifier),
 		NewKDFParams:     newParamsJSON,
 		Boxes:            entries,
+	}
+	if err = mig.preflight(newKEK); err != nil {
+		return errors.New("notebook recovery metadata is incomplete; password unchanged")
 	}
 	if err = writeMasterPasswordMigration(mig); err != nil {
 		return err
@@ -1498,7 +1526,9 @@ func CreateEncryptedBox(name, password string) (id string, err error) {
 	}
 	defer zeroAndClear(kek)
 
-	id, err = CreateBox(name)
+	// Mount initializes the home document once its notebook key and isolated
+	// indexes are available. Creating it here would persist plaintext.
+	id, err = createBoxStorage(name, nil, false)
 	if err != nil {
 		return "", err
 	}

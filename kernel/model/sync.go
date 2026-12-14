@@ -35,6 +35,7 @@ import (
 	"github.com/icha-senpai/note/kernel/util"
 	"github.com/icha-senpai/note/third_party/forks/dejavu"
 	"github.com/icha-senpai/note/third_party/forks/dejavu/cloud"
+	"github.com/icha-senpai/note/third_party/forks/eventbus"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 	"github.com/icha-senpai/note/third_party/forks/logging"
 	"github.com/icha-senpai/note/third_party/forks/lute/html"
@@ -61,7 +62,7 @@ func PreviewManualSync() (*dejavu.SyncPreview, error) {
 	if _, _, err = indexRepoBeforeCloudSync(repo); err != nil {
 		return nil, err
 	}
-	return repo.PreviewSync(map[string]any{})
+	return repo.PreviewSync(map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToNone})
 }
 
 func SyncDataDownload() {

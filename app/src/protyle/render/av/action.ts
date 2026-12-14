@@ -32,6 +32,7 @@ import {addView, openViewMenu} from "./view";
 import {isOnlyMeta, writeText} from "../../util/compatibility";
 import {openSearchAV} from "./relation";
 import {Constants} from "../../../constants";
+import {openRecordPage} from "../../../databaseRecord";
 import {hideElements} from "../../ui/hideElements";
 import {fetchPost, fetchSyncPost} from "../../../util/fetch";
 import {scrollCenter} from "../../../util/highlightById";
@@ -74,6 +75,15 @@ const openDatabaseRowMore = (protyle: IProtyle, target: HTMLElement) => {
     }
     const isDetached = isDetachedDatabaseCell(cellElement);
     const menu = new Menu("av-row-more");
+    const database = cellElement.closest<HTMLElement>("[data-av-id]")?.dataset.avId;
+    const item = cellElement.closest<HTMLElement>(".av__row, .av__gallery-item")?.dataset.id;
+    if (database && item && protyle.notebookId) {
+        menu.addItem({
+            icon: "iconDatabase",
+            label: window.scribli.languages.recordPage,
+            click: () => { void openRecordPage(protyle.notebookId, `record:${database}:${item}`); }
+        });
+    }
     menu.addItem({
         icon: isDetached ? "iconLink" : "iconRefresh",
         label: isDetached ? window.scribli.languages.bind : window.scribli.languages.update,

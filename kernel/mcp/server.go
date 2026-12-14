@@ -52,6 +52,7 @@ type toolProjection struct {
 
 func Serve(ginServer *gin.Engine) {
 	handler := getHTTPHandler()
+	ginServer.POST("/mcp/openai", openAIEndpoint())
 
 	ginServer.POST("/mcp", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, serveHTTP(handler))
 	ginServer.GET("/mcp", model.CheckAuth, model.CheckAdminRole, serveHTTP(handler))

@@ -217,7 +217,7 @@ func (e *TxErr) Code() int {
 }
 
 func performTx(tx *Transaction) (ret *TxErr) {
-	if 1 > len(tx.DoOperations) {
+	if 1 > len(tx.DoOperations) && tx.taskWrite == nil {
 		return
 	}
 
@@ -249,6 +249,19 @@ func performTx(tx *Transaction) (ret *TxErr) {
 		}
 	}()
 
+	if tx.taskWrite != nil {
+		if err := tx.applyTaskWrite(tx.taskWrite); err != nil {
+			tx.rollback()
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+		}
+	}
+	if tx.branchMerge != nil {
+		if err := tx.prepareBranchMerge(); err != nil {
+			tx.rollback()
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+		}
+		tx.branchMerge = nil
+	}
 	isLargeInsert := tx.processLargeInsert()
 	isLargeDelete := tx.processLargeDelete()
 	if !isLargeInsert {
@@ -2050,6 +2063,9 @@ type Operation struct {
 }
 
 type Transaction struct {
+	study          *studyMutation
+	taskWrite      *taskWrite
+	branchMerge    *branchMerge
 	Timestamp      int64        `json:"timestamp"`
 	DoOperations   []*Operation `json:"doOperations"`
 	UndoOperations []*Operation `json:"undoOperations"`
@@ -2125,7 +2141,15 @@ func (tx *Transaction) begin() (err error) {
 }
 
 func (tx *Transaction) commit() (err error) {
+	if tx.study != nil {
+		if err = tx.study.install(); err != nil {
+			return err
+		}
+	}
 	for _, tree := range tx.trees {
+		if tx.study != nil && tx.study.docs[tree.ID] != nil {
+			continue
+		}
 		if err = writeTreeUpsertQueue(tree); err != nil {
 			return
 		}
@@ -2180,15 +2204,28 @@ func (tx *Transaction) commit() (err error) {
 		PushCreate(box, tree.Path, nil)
 	}
 
-	IncSync()
+	if tx.study != nil {
+		if err = tx.study.finalize(); err != nil {
+			return err
+		}
+	}
 	tx.state.Store(2)
-
+	defer tx.m.Unlock()
+	IncSync()
+	if tx.study != nil {
+		study := tx.study
+		tx.study = nil
+		study.publish(tx)
+	}
 	GlobalUndoLog.Record(tx)
-	tx.m.Unlock()
 	return
 }
 
 func (tx *Transaction) rollback() {
+	if tx.study != nil {
+		tx.study.abort()
+		tx.study = nil
+	}
 	tx.trees, tx.nodes, tx.boxIcons, tx.removedCreatedDocs, tx.restoredCreatedDocs = nil, nil, nil, nil, nil
 	tx.state.Store(3)
 	tx.m.Unlock()

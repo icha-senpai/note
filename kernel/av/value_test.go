@@ -18,6 +18,36 @@ package av
 
 import "testing"
 
+func TestRollupEmptyAndZero(t *testing.T) {
+	key := &Key{ID: "cost", Type: KeyTypeNumber}
+	values := []*KeyValues{{Key: key, Values: []*Value{
+		{BlockID: "a", Type: KeyTypeNumber, Number: &ValueNumber{}},
+		{BlockID: "b", Type: KeyTypeNumber, Number: NewFormattedValueNumber(8, NumberFormatNone)},
+		{BlockID: "c", Type: KeyTypeNumber, Number: NewFormattedValueNumber(0, NumberFormatNone)},
+	}}}
+	for _, tc := range []struct {
+		op   CalcOperator
+		ids  []string
+		want float64
+	}{
+		{CalcOperatorAverage, []string{"a", "b", "c"}, 4},
+		{CalcOperatorMedian, []string{"a", "b", "c"}, 4},
+		{CalcOperatorMin, []string{"a", "b"}, 8},
+		{CalcOperatorRange, []string{"a", "b"}, 0},
+	} {
+		r := &ValueRollup{}
+		r.BuildContents(values, key, &Value{Relation: &ValueRelation{BlockIDs: tc.ids}}, &RollupCalc{Operator: tc.op}, nil)
+		if len(r.Contents) != 1 || r.Contents[0].Number.Content != tc.want {
+			t.Fatalf("%s: got %+v", tc.op, r.Contents)
+		}
+	}
+	r := &ValueRollup{Contents: []*Value{{Checkbox: &ValueCheckbox{Checked: true}}, {Checkbox: &ValueCheckbox{}}, {Checkbox: &ValueCheckbox{}}}}
+	r.calcContents(&RollupCalc{Operator: CalcOperatorPercentChecked}, &Key{Type: KeyTypeCheckbox})
+	if r.Contents[0].Number.Content != 100.0/3 {
+		t.Fatal("truncated percentage")
+	}
+}
+
 func TestValueRollupCalcUniqueValues(t *testing.T) {
 	t.Run("Text", func(t *testing.T) {
 		rollup := &ValueRollup{Contents: []*Value{

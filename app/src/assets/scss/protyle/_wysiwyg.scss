@@ -917,7 +917,8 @@
     }
   }
 
-  @at-root .protyle-wysiwyg .code-block .scribli-canvas,
+  @at-root [data-canvas-draft] .scribli-canvas,
+  .protyle-wysiwyg .code-block .scribli-canvas,
   .protyle-wysiwyg .render-node[data-type="NodeCodeBlock"] .scribli-canvas {
     background:
       linear-gradient(var(--b3-theme-surface-lighter) 1px, transparent 1px),
@@ -1052,6 +1053,14 @@
         stroke-width: 2;
       }
 
+      text {
+        font: 600 13px var(--b3-font-family);
+        fill: var(--b3-theme-on-background);
+        stroke: var(--b3-theme-background);
+        stroke-width: 5px;
+        paint-order: stroke;
+      }
+
       .scribli-canvas__edge-hit {
         cursor: pointer;
         pointer-events: stroke;
@@ -1085,6 +1094,38 @@
       position: absolute;
       touch-action: none;
       user-select: none;
+
+      &--round { border-radius: 28px; }
+
+      &--ellipse, &--diamond {
+        background: transparent;
+        border-color: transparent;
+        box-shadow: none;
+        overflow: visible;
+        justify-content: center;
+        align-items: center;
+
+        &::before {
+          content: "";
+          position: absolute;
+          inset: 0;
+          border-radius: 50%;
+          background: color-mix(in srgb, var(--scribli-canvas-color, var(--b3-theme-primary)) 14%, var(--b3-theme-surface));
+          border: 2px solid var(--scribli-canvas-color, var(--b3-theme-primary));
+        }
+
+        .scribli-canvas__node-body { position: relative; max-width: 65%; max-height: 55%; text-align: center; flex: none; }
+        .scribli-canvas__node-title { position: absolute; bottom: 100%; width: 100%; box-sizing: border-box; visibility: hidden; }
+        &:hover, &:focus-within, &.scribli-canvas__node--selected {
+          .scribli-canvas__node-title { visibility: visible; background: var(--b3-theme-surface); }
+        }
+      }
+
+      &--diamond::before {
+        border-radius: 0;
+        clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+        background: color-mix(in srgb, var(--scribli-canvas-color, var(--b3-theme-primary)) 28%, var(--b3-theme-surface));
+      }
 
       &--colored {
         border-color: var(--scribli-canvas-color);

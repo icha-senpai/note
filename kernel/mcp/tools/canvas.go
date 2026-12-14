@@ -9,6 +9,8 @@
 package tools
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/icha-senpai/note/kernel/model"
@@ -31,14 +34,22 @@ var CanvasTool = &Tool{
 	InputSchema: ToolSchema{
 		Type: "object",
 		Properties: map[string]Property{
-			"action": {Type: "string", Description: "Operation", Enum: []string{"create", "create_and_embed", "list", "get", "update", "delete", "add_node", "add_scribli_node", "add_edge"}},
-			"id":     {Type: "string", Description: "Canvas ID. Defaults to a generated Scribli ID for create."},
-			"title":  {Type: "string", Description: "Canvas title for create."},
-			"kind":   {Type: "string", Description: "Scribli node kind for add_scribli_node.", Enum: []string{"document", "block", "asset", "database", "query", "executable_output"}},
-			"refID":  {Type: "string", Description: "Referenced Scribli document/block/output ID for add_scribli_node."},
-			"label":  {Type: "string", Description: "Display label for add_scribli_node."},
-			"text":   {Type: "string", Description: "Text body for add_scribli_node."},
-			"query":  {Type: "string", Description: "Search/query text for query nodes."},
+			"action":   {Type: "string", Description: "Operation", Enum: []string{"create", "create_and_embed", "list", "get", "update", "delete", "add_node", "add_scribli_node", "add_edge", "style"}},
+			"revision": {Type: "string", Description: "Revision from get. Required for style; optional compare-and-save for update and additions."},
+			"style": {Type: "object", Description: "Patch one node or connector by ID. Omitted properties are preserved.", Properties: map[string]Property{
+				"node": {Type: "string"}, "edge": {Type: "string"}, "shape": {Type: "string", Enum: []string{"card", "round", "ellipse", "diamond"}},
+				"label": {Type: "string"}, "fromEnd": {Type: "string", Enum: []string{"none", "arrow"}}, "toEnd": {Type: "string", Enum: []string{"none", "arrow"}},
+				"stroke": {Type: "string", Enum: []string{"solid", "dashed", "dotted"}}, "width": {Type: "integer"},
+			}},
+			"id":           {Type: "string", Description: "Canvas ID. Defaults to a generated Scribli ID for create."},
+			"notebook":     {Type: "string", Description: "Unlocked encrypted notebook ID for the private Canvas library. Omit for shared storage."},
+			"contextBlock": {Type: "string", Description: "Resolve the Canvas library from the embedding block's notebook."},
+			"title":        {Type: "string", Description: "Canvas title for create."},
+			"kind":         {Type: "string", Description: "Scribli node kind for add_scribli_node.", Enum: []string{"document", "block", "asset", "database", "query", "executable_output"}},
+			"refID":        {Type: "string", Description: "Referenced Scribli document/block/output ID for add_scribli_node."},
+			"label":        {Type: "string", Description: "Display label for add_scribli_node."},
+			"text":         {Type: "string", Description: "Text body for add_scribli_node."},
+			"query":        {Type: "string", Description: "Search/query text for query nodes."},
 			"assetPath": {
 				Type:        "string",
 				Description: "Local workspace asset path for asset nodes, such as assets/image.png.",
@@ -88,7 +99,7 @@ var CanvasTool = &Tool{
 	EffectScope:  EffectScopeLocal,
 	ActionEffects: mergeEffectMaps(
 		effectMap(ToolEffects{LocalRead: true}, "list", "get"),
-		effectMap(ToolEffects{LocalWrite: true}, "create", "create_and_embed", "update", "delete", "add_node", "add_scribli_node", "add_edge"),
+		effectMap(ToolEffects{LocalWrite: true}, "create", "create_and_embed", "update", "delete", "add_node", "add_scribli_node", "add_edge", "style"),
 	),
 	Handler: canvasHandler,
 }
@@ -97,37 +108,102 @@ func init() {
 	register(CanvasTool)
 }
 
-func canvasHandler(args map[string]any) (CallToolResult, error) {
+func canvasScope(args map[string]any, embed *canvasEmbed) (scope model.CanvasStorage, err error) {
+	box, _ := args["notebook"].(string)
+	ctx, _ := args["contextBlock"].(string)
+	if args["notebook"] != nil && !ast.IsNodeIDPattern(box) || args["contextBlock"] != nil && !ast.IsNodeIDPattern(ctx) {
+		return "", model.ErrInvalidID
+	}
+	ids := []string{ctx}
+	if embed != nil {
+		ids = append(ids, embed.ParentID, embed.PreviousID, embed.NextID)
+	}
+	owner := ""
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		bt := treenode.GetBlockTree(id)
+		if bt == nil || owner != "" && owner != bt.BoxID || box != "" && box != bt.BoxID {
+			return "", errors.New("Canvas notebook context changed")
+		}
+		owner = bt.BoxID
+	}
+	if owner != "" && model.IsEncryptedBox(owner) {
+		box = owner
+	}
+	scope = model.CanvasStorage(box)
+	_, err = scope.Directory()
+	return
+}
+
+var canvasEdits sync.Mutex
+
+func canvasRevision(canvas map[string]any) string {
+	raw, _ := json.Marshal(canvas)
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+func canvasHandler(args map[string]any) (result CallToolResult, callErr error) {
+	defer func() {
+		if out, ok := result.StructuredContent.(map[string]any); ok {
+			if canvas, ok := out["canvas"].(map[string]any); ok {
+				out["revision"] = canvasRevision(canvas)
+			}
+		}
+	}()
 	action, _ := args["action"].(string)
+	if action == "create_and_embed" {
+		return canvasCreateAndEmbed(args)
+	}
+	scope, err := canvasScope(args, nil)
+	if err != nil {
+		return errorResult(err.Error()), nil
+	}
+	if action != "get" && action != "list" {
+		canvasEdits.Lock()
+		defer canvasEdits.Unlock()
+		if _, checked := args["revision"]; checked || action == "style" {
+			id, err := canvasRequiredID(args)
+			if err != nil {
+				return errorResult(err.Error()), nil
+			}
+			current, err := readCanvas(scope, id)
+			if err != nil || args["revision"] != canvasRevision(current) {
+				return errorResult("Canvas changed; reload before saving"), nil
+			}
+			if action == "style" {
+				return canvasStyle(args, scope, id, current)
+			}
+		}
+	}
 	switch action {
 	case "create":
-		return canvasCreate(args)
-	case "create_and_embed":
-		return canvasCreateAndEmbed(args)
+		return canvasCreate(args, scope)
 	case "list":
-		return canvasList(args)
+		return canvasList(scope)
 	case "get":
-		return canvasGet(args)
+		return canvasGet(args, scope)
 	case "update":
-		return canvasUpdate(args)
+		return canvasUpdate(args, scope)
 	case "delete":
-		return canvasDelete(args)
+		return canvasDelete(args, scope)
 	case "add_node":
-		return canvasAddNode(args)
+		return canvasAddNode(args, scope)
 	case "add_scribli_node":
-		return canvasAddScribliNode(args)
+		return canvasAddScribliNode(args, scope)
 	case "add_edge":
-		return canvasAddEdge(args)
+		return canvasAddEdge(args, scope)
 	}
 	return errorResult("unknown action '" + action + "', expected one of: [create, create_and_embed, list, get, update, delete, add_node, add_scribli_node, add_edge]"), nil
 }
 
-func canvasCreate(args map[string]any) (CallToolResult, error) {
+func canvasCreate(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, title, canvas, err := buildNewCanvas(args)
 	if err != nil {
 		return errorResult("create canvas error: " + err.Error()), nil
 	}
-	if err := writeCanvas(id, canvas); err != nil {
+	if err := writeCanvas(scope, id, canvas, true); err != nil {
 		return errorResult("create canvas error: " + err.Error()), nil
 	}
 	return structuredTextResult("canvas created: "+id, map[string]any{
@@ -195,13 +271,17 @@ func canvasCreateAndEmbed(args map[string]any) (CallToolResult, error) {
 	if err != nil {
 		return errorResult("create_and_embed canvas error: " + err.Error()), nil
 	}
-	if err := writeCanvas(id, canvas); err != nil {
+	scope, err := canvasScope(args, &embed)
+	if err != nil {
+		return errorResult(err.Error()), nil
+	}
+	if err := writeCanvas(scope, id, canvas, true); err != nil {
 		return errorResult("create_and_embed canvas error: " + err.Error()), nil
 	}
 
 	embedBlockID, markdown, err := insertCanvasEmbedBlock(id, embed)
 	if err != nil {
-		if path, pathErr := canvasFilePath(id); pathErr == nil {
+		if path, pathErr := scope.Path(id); pathErr == nil {
 			_ = os.Remove(path)
 		}
 		return errorResult("create_and_embed canvas error: " + err.Error()), nil
@@ -218,8 +298,8 @@ func canvasCreateAndEmbed(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasList(_ map[string]any) (CallToolResult, error) {
-	dir, err := canvasStorageDir()
+func canvasList(scope model.CanvasStorage) (CallToolResult, error) {
+	dir, err := scope.Directory()
 	if err != nil {
 		return errorResult("list canvas error: " + err.Error()), nil
 	}
@@ -237,7 +317,7 @@ func canvasList(_ map[string]any) (CallToolResult, error) {
 			continue
 		}
 		id := strings.TrimSuffix(entry.Name(), ".canvas")
-		canvas, readErr := readCanvas(id)
+		canvas, readErr := readCanvas(scope, id)
 		if readErr != nil {
 			items = append(items, map[string]any{"id": id, "error": readErr.Error()})
 			continue
@@ -262,12 +342,12 @@ func canvasList(_ map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasGet(args map[string]any) (CallToolResult, error) {
+func canvasGet(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, err := canvasRequiredID(args)
 	if err != nil {
 		return errorResult("get canvas error: " + err.Error()), nil
 	}
-	canvas, err := readCanvas(id)
+	canvas, err := readCanvas(scope, id)
 	if err != nil {
 		return errorResult("get canvas error: " + err.Error()), nil
 	}
@@ -278,7 +358,7 @@ func canvasGet(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasUpdate(args map[string]any) (CallToolResult, error) {
+func canvasUpdate(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, err := canvasRequiredID(args)
 	if err != nil {
 		return errorResult("update canvas error: " + err.Error()), nil
@@ -294,7 +374,7 @@ func canvasUpdate(args map[string]any) (CallToolResult, error) {
 		"format":  "json-canvas",
 		"updated": time.Now().UTC().Format(time.RFC3339),
 	})
-	if err = writeCanvas(id, next); err != nil {
+	if err = writeCanvas(scope, id, next, false); err != nil {
 		return errorResult("update canvas error: " + err.Error()), nil
 	}
 	return structuredTextResult("canvas updated: "+id, map[string]any{
@@ -304,12 +384,12 @@ func canvasUpdate(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasDelete(args map[string]any) (CallToolResult, error) {
+func canvasDelete(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, err := canvasRequiredID(args)
 	if err != nil {
 		return errorResult("delete canvas error: " + err.Error()), nil
 	}
-	path, err := canvasFilePath(id)
+	path, err := scope.Path(id)
 	if err != nil {
 		return errorResult("delete canvas error: " + err.Error()), nil
 	}
@@ -322,7 +402,7 @@ func canvasDelete(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasAddNode(args map[string]any) (CallToolResult, error) {
+func canvasAddNode(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, err := canvasRequiredID(args)
 	if err != nil {
 		return errorResult("add_node canvas error: " + err.Error()), nil
@@ -331,16 +411,19 @@ func canvasAddNode(args map[string]any) (CallToolResult, error) {
 	if !ok || node == nil {
 		return errorResult("add_node canvas error: node object is required"), nil
 	}
-	canvas, err := readCanvas(id)
+	canvas, err := readCanvas(scope, id)
 	if err != nil {
 		return errorResult("add_node canvas error: " + err.Error()), nil
 	}
 	nextNode := normalizeCanvasNode(cloneJSONMap(node))
 	nodes := canvasArray(canvas["nodes"])
+	if canvasHasID(nodes, nextNode["id"]) {
+		return errorResult("duplicate Canvas node ID"), nil
+	}
 	nodes = append(nodes, nextNode)
 	canvas["nodes"] = nodes
 	touchCanvas(canvas, id)
-	if err = writeCanvas(id, canvas); err != nil {
+	if err = writeCanvas(scope, id, canvas, false); err != nil {
 		return errorResult("add_node canvas error: " + err.Error()), nil
 	}
 	return structuredTextResult("canvas node added: "+fmt.Sprintf("%v", nextNode["id"]), map[string]any{
@@ -351,7 +434,7 @@ func canvasAddNode(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasAddScribliNode(args map[string]any) (CallToolResult, error) {
+func canvasAddScribliNode(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, err := canvasRequiredID(args)
 	if err != nil {
 		return errorResult("add_scribli_node canvas error: " + err.Error()), nil
@@ -360,7 +443,7 @@ func canvasAddScribliNode(args map[string]any) (CallToolResult, error) {
 	if err != nil {
 		return errorResult("add_scribli_node canvas error: " + err.Error()), nil
 	}
-	canvas, err := readCanvas(id)
+	canvas, err := readCanvas(scope, id)
 	if err != nil {
 		return errorResult("add_scribli_node canvas error: " + err.Error()), nil
 	}
@@ -368,7 +451,7 @@ func canvasAddScribliNode(args map[string]any) (CallToolResult, error) {
 	nodes = append(nodes, node)
 	canvas["nodes"] = nodes
 	touchCanvas(canvas, id)
-	if err = writeCanvas(id, canvas); err != nil {
+	if err = writeCanvas(scope, id, canvas, false); err != nil {
 		return errorResult("add_scribli_node canvas error: " + err.Error()), nil
 	}
 	return structuredTextResult("scribli canvas node added: "+fmt.Sprintf("%v", node["id"]), map[string]any{
@@ -379,7 +462,7 @@ func canvasAddScribliNode(args map[string]any) (CallToolResult, error) {
 	}), nil
 }
 
-func canvasAddEdge(args map[string]any) (CallToolResult, error) {
+func canvasAddEdge(args map[string]any, scope model.CanvasStorage) (CallToolResult, error) {
 	id, err := canvasRequiredID(args)
 	if err != nil {
 		return errorResult("add_edge canvas error: " + err.Error()), nil
@@ -388,19 +471,23 @@ func canvasAddEdge(args map[string]any) (CallToolResult, error) {
 	if !ok || edge == nil {
 		return errorResult("add_edge canvas error: edge object is required"), nil
 	}
-	canvas, err := readCanvas(id)
+	canvas, err := readCanvas(scope, id)
 	if err != nil {
 		return errorResult("add_edge canvas error: " + err.Error()), nil
 	}
 	nextEdge := normalizeCanvasEdge(cloneJSONMap(edge))
-	if nextEdge["fromNode"] == "" || nextEdge["toNode"] == "" {
+	nodes := canvasArray(canvas["nodes"])
+	if !canvasHasID(nodes, nextEdge["fromNode"]) || !canvasHasID(nodes, nextEdge["toNode"]) {
 		return errorResult("add_edge canvas error: edge requires fromNode and toNode"), nil
 	}
 	edges := canvasArray(canvas["edges"])
+	if canvasHasID(edges, nextEdge["id"]) {
+		return errorResult("duplicate Canvas connector ID"), nil
+	}
 	edges = append(edges, nextEdge)
 	canvas["edges"] = edges
 	touchCanvas(canvas, id)
-	if err = writeCanvas(id, canvas); err != nil {
+	if err = writeCanvas(scope, id, canvas, false); err != nil {
 		return errorResult("add_edge canvas error: " + err.Error()), nil
 	}
 	return structuredTextResult("canvas edge added: "+fmt.Sprintf("%v", nextEdge["id"]), map[string]any{
@@ -580,63 +667,32 @@ func validateCanvasID(id string) error {
 	return nil
 }
 
-func canvasStorageDir() (string, error) {
-	if strings.TrimSpace(util.DataDir) == "" {
-		return "", errors.New("workspace data directory is not available")
-	}
-	dir := filepath.Join(util.DataDir, "storage", "canvas")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
-func canvasFilePath(id string) (string, error) {
-	if err := validateCanvasID(id); err != nil {
-		return "", err
-	}
-	dir, err := canvasStorageDir()
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, id+".canvas")
-	cleanDir := filepath.Clean(dir) + string(os.PathSeparator)
-	cleanPath := filepath.Clean(path)
-	if !strings.HasPrefix(cleanPath, cleanDir) {
-		return "", errors.New("resolved canvas path escapes storage directory")
-	}
-	return cleanPath, nil
-}
-
-func readCanvas(id string) (map[string]any, error) {
-	path, err := canvasFilePath(id)
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
+func readCanvas(scope model.CanvasStorage, id string) (map[string]any, error) {
+	data, err := scope.Read(id)
 	if err != nil {
 		return nil, err
 	}
 	var canvas map[string]any
-	if err = json.Unmarshal(data, &canvas); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err = decoder.Decode(&canvas); err != nil {
 		return nil, err
+	}
+	if canvas == nil || !json.Valid(data) {
+		return nil, errors.New("invalid Canvas data")
 	}
 	normalizeCanvas(canvas)
 	return canvas, nil
 }
 
-func writeCanvas(id string, canvas map[string]any) error {
-	path, err := canvasFilePath(id)
-	if err != nil {
-		return err
-	}
+func writeCanvas(scope model.CanvasStorage, id string, canvas map[string]any, create bool) error {
 	normalizeCanvas(canvas)
 	data, err := json.MarshalIndent(canvas, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0644)
+	return scope.Write(id, data, create)
 }
 
 func normalizeCanvas(canvas map[string]any) {
@@ -649,7 +705,7 @@ func normalizeCanvas(canvas map[string]any) {
 }
 
 func normalizeCanvasNode(node map[string]any) map[string]any {
-	if strings.TrimSpace(fmt.Sprintf("%v", node["id"])) == "" {
+	if id, _ := node["id"].(string); strings.TrimSpace(id) == "" {
 		node["id"] = ast.NewNodeID()
 	}
 	if strings.TrimSpace(fmt.Sprintf("%v", node["type"])) == "" || fmt.Sprintf("%v", node["type"]) == "<nil>" {
@@ -663,7 +719,7 @@ func normalizeCanvasNode(node map[string]any) map[string]any {
 }
 
 func normalizeCanvasEdge(edge map[string]any) map[string]any {
-	if strings.TrimSpace(fmt.Sprintf("%v", edge["id"])) == "" {
+	if id, _ := edge["id"].(string); strings.TrimSpace(id) == "" {
 		edge["id"] = ast.NewNodeID()
 	}
 	return edge

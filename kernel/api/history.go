@@ -17,7 +17,9 @@
 package api
 
 import (
+	"crypto/subtle"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -135,6 +137,45 @@ func clearWorkspaceHistory(c *gin.Context) {
 		return
 	}
 	util.PushUpdateMsg(msgId, model.Conf.Language(99), 1000*5)
+}
+
+var desktopBranchKey = func() string {
+	key := os.Getenv("SCRIBLI_BRANCH_APPROVAL")
+	_ = os.Unsetenv("SCRIBLI_BRANCH_APPROVAL")
+	return key
+}()
+
+func localBranchApproval(c *gin.Context, key string) bool {
+	if !model.IsLocalRequest(c) || c.GetHeader("Authorization") != "" || c.Query("token") != "" {
+		return false
+	}
+	return key != "" && subtle.ConstantTimeCompare([]byte(key), []byte(c.GetHeader("X-Scribli-Branch-Approval"))) == 1
+}
+
+func documentBranches(action string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ret := gulu.Ret.NewResult()
+		defer c.JSON(http.StatusOK, ret)
+		if action == "merge" && !localBranchApproval(c, desktopBranchKey) {
+			ret.Code, ret.Msg = -1, "Review and accept the selection in the local Scribli window"
+			return
+		}
+		var req model.BranchRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+		req.Source = "http"
+		if localBranchApproval(c, desktopBranchKey) {
+			req.Source = "local-ui"
+		}
+		result, err := model.DocumentBranches(action, req)
+		if err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+		ret.Data = result
+	}
 }
 
 func diffDocVersions(c *gin.Context) {

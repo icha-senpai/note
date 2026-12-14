@@ -18,6 +18,8 @@ package av
 
 import (
 	"bytes"
+	"crypto/sha256"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -36,6 +38,8 @@ import (
 )
 
 type AttributeView struct {
+	projection        bool
+	origin            *databaseOrigin
 	Spec              int                `json:"spec"`
 	ID                string             `json:"id"`
 	Name              string             `json:"name"`
@@ -151,11 +155,13 @@ const (
 )
 
 type Key struct {
-	ID   string  `json:"id"`
-	Name string  `json:"name"`
-	Type KeyType `json:"type"`
-	Icon string  `json:"icon"`
-	Desc string  `json:"desc"`
+	Formula    string           `json:"scribliFormula,omitempty"`
+	Validation *FieldValidation `json:"scribliValidation,omitempty"`
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	Type       KeyType          `json:"type"`
+	Icon       string           `json:"icon"`
+	Desc       string           `json:"desc"`
 
 	Options []*SelectOption `json:"options,omitempty"`
 
@@ -584,6 +590,12 @@ func ParseAttributeViewByPath(avJSONPath string) (ret *AttributeView, err error)
 }
 
 func parseAttributeViewByPathInBox(avJSONPath, boxID string) (ret *AttributeView, err error) {
+	id := strings.TrimSuffix(filepath.Base(avJSONPath), ".json")
+	if avJSONPath == attributeViewDataPathByBox(id, boxID) {
+		if err = recoverRelationPair(boxID, id, false); err != nil {
+			return nil, err
+		}
+	}
 	if !filelock.IsExist(avJSONPath) {
 		err = ErrViewNotFound
 		return
@@ -593,13 +605,14 @@ func parseAttributeViewByPathInBox(avJSONPath, boxID string) (ret *AttributeView
 	avID = strings.TrimSuffix(avID, filepath.Ext(avID))
 
 	var data []byte
-	if cached, ok := cache.GetAVDataInBox(avID, boxID); ok {
+	if cached, ok := cache.GetAVDataInBox(avID, boxID); ok && boxID == "" {
 		data = cached
 	} else {
 		var readErr error
 		data, readErr = filelock.ReadFile(avJSONPath)
 		if nil != readErr {
 			logging.LogErrorf("read attribute view [%s] failed: %s", avID, readErr)
+			err = readErr
 			return
 		}
 
@@ -607,17 +620,31 @@ func parseAttributeViewByPathInBox(avJSONPath, boxID string) (ret *AttributeView
 			data, readErr = decryptAVData(boxID, avID, data)
 			if readErr != nil {
 				logging.LogErrorf("decrypt attribute view [%s] failed: %s", avID, readErr)
+				err = readErr
 				return
 			}
 		} else if util.IsCiphertext(data) {
-
+			err = errors.New("database requires an unlocked notebook")
 			return
 		}
-		cache.SetAVDataInBox(avID, boxID, data)
+		if boxID == "" {
+			cache.SetAVDataInBox(avID, boxID, data)
+		}
 	}
 
+	origin := &databaseOrigin{id: avID, box: boxID, hash: sha256.Sum256(data)}
+	if !stdjson.Valid(data) {
+		return nil, errors.New("invalid database JSON")
+	}
 	ret = &AttributeView{RenderedViewables: map[string]Viewable{}}
-	if err = json.Unmarshal(data, ret); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(ret); err != nil {
+		origin.extensions = true
+		ret = &AttributeView{RenderedViewables: map[string]Viewable{}}
+		err = json.Unmarshal(data, ret)
+	}
+	if err != nil {
 		if strings.Contains(err.Error(), ".relation.contents of type av.Value") {
 			mapAv := map[string]any{}
 			if err = json.Unmarshal(data, &mapAv); err != nil {
@@ -674,17 +701,38 @@ func parseAttributeViewByPathInBox(avJSONPath, boxID string) (ret *AttributeView
 	}
 	if nil == err {
 		err = CheckSpec(ret)
+		if ret.ID == avID {
+			ret.origin = origin
+		}
 	}
 	return
 }
 
-func SaveAttributeView(av *AttributeView) (err error) {
+// Renderers may normalize old layouts, regroup rows or repair missing fields.
+// Those changes must never leave a historical or read-only projection.
+func (av *AttributeView) MakeProjection() { av.projection = true }
+
+// Historical and unsaved projections have no live file origin.
+func (av *AttributeView) FormulaRevision() string {
+	if av.origin == nil || av.origin.box != "" || av.origin.id != av.ID {
+		return ""
+	}
+	return fmt.Sprintf("%x", av.origin.hash)
+}
+
+func encodeAttributeView(av *AttributeView) (data []byte, err error) {
 	if !ast.IsNodeIDPattern(av.ID) {
 		err = ErrInvalidAttributeViewID
 		logging.LogErrorf("save attribute view failed: %s", err)
 		return
 	}
 
+	if av.Spec > CurrentSpec {
+		return nil, ErrSpecTooNew
+	}
+	if err = av.ValidateFields(); err != nil {
+		return nil, err
+	}
 	UpgradeSpec(av)
 
 	blockValues := av.GetBlockKeyValues()
@@ -724,7 +772,6 @@ func SaveAttributeView(av *AttributeView) (err error) {
 		}
 	}
 
-	var data []byte
 	if util.UseSingleLineSave {
 		data, err = gulu.JSON.MarshalJSON(av)
 	} else {
@@ -732,29 +779,68 @@ func SaveAttributeView(av *AttributeView) (err error) {
 	}
 	if err != nil {
 		logging.LogErrorf("marshal attribute view [%s] failed: %s", av.ID, err)
+	}
+	return
+}
+
+func SaveAttributeView(av *AttributeView) (err error) {
+	if av.projection {
+		return nil
+	}
+	data, err := encodeAttributeView(av)
+	if err != nil {
 		return
 	}
+	if av.origin != nil && av.origin.id == av.ID {
+		if err = recoverRelationPair(av.origin.box, av.ID, false); err != nil {
+			return err
+		}
+	}
 
+	lock := &saveStripes[sha256.Sum256([]byte(av.ID))[0]%64]
+	lock.Lock()
+	defer lock.Unlock()
 	avJSONPath, avBoxID := FindAttributeViewPath(av.ID)
+	origin := av.origin
+	if origin != nil && origin.id == av.ID {
+		avBoxID = origin.box
+		avJSONPath = attributeViewDataPathByBox(av.ID, avBoxID)
+	}
 	if avJSONPath == "" {
 
 		avJSONPath = GetAttributeViewDataPath(av.ID)
 	}
-	if cachedData, ok := cache.GetAVDataInBox(av.ID, avBoxID); ok {
-		if len(cachedData) == len(data) && bytes.Equal(cachedData, data) {
-			return
+	if err = checkPendingPair(avBoxID, av.ID); err != nil {
+		return err
+	}
+	diskData, readErr := filelock.ReadFile(avJSONPath)
+	existing := readErr == nil
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return readErr
+	}
+	if existing && avBoxID != "" {
+		diskData, err = decryptAVData(avBoxID, av.ID, diskData)
+		if err != nil {
+			return err
 		}
-	} else {
-		if diskData, readErr := filelock.ReadFile(avJSONPath); nil == readErr {
-
-			if avBoxID != "" {
-				diskData, _ = decryptAVData(avBoxID, av.ID, diskData)
-			}
-			if len(diskData) == len(data) && bytes.Equal(diskData, data) {
-				cache.SetAVDataInBox(av.ID, avBoxID, data)
-				return
-			}
+	}
+	loaded := origin != nil && origin.id == av.ID
+	if loaded && (!existing || sha256.Sum256(diskData) != origin.hash) {
+		cache.RemoveAVDataInBox(av.ID, avBoxID)
+		return ErrDatabaseChanged
+	}
+	extensions := existing && (!loaded || origin.extensions)
+	if extensions {
+		data, err = preserveDatabaseFields(diskData, data, util.UseSingleLineSave)
+		if err != nil {
+			return err
 		}
+	}
+	if bytes.Equal(diskData, data) {
+		if avBoxID == "" {
+			cache.SetAVDataInBox(av.ID, avBoxID, data)
+		}
+		return nil
 	}
 
 	writeData := data
@@ -777,7 +863,10 @@ func SaveAttributeView(av *AttributeView) (err error) {
 		}
 	}
 
-	cache.SetAVDataInBox(av.ID, avBoxID, data)
+	av.origin = &databaseOrigin{id: av.ID, box: avBoxID, hash: sha256.Sum256(data), extensions: extensions}
+	if avBoxID == "" {
+		cache.SetAVDataInBox(av.ID, avBoxID, data)
+	}
 
 	if util.ExceedLargeFileWarningSize(len(data)) {
 		msg := fmt.Sprintf(util.Langs[util.Lang][268], av.Name+" "+filepath.Base(avJSONPath), util.LargeFileWarningSize)
