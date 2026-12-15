@@ -56,6 +56,15 @@ func init() {
 			"verifyCopies":   {Type: "boolean", Description: "dashboard_copies: verify every saved dashboard body against its content ID and widget definitions. Returns verified entries and damagedCopyIDs without recalculating live data."},
 			"explain":        {Type: "boolean", Description: "provenance only: return calculation steps for one computed field at the specified revision instead of change history. Omit paging. Inputs are actual reads, including outgoing relation counts."},
 			"kit": {Type: "object", Description: "Export definitions only. Preview with ordered destination database IDs and starter or exported JSON. Apply with identical kit and returned revision and plan. Resume only a previously reviewed interrupted install.", Properties: map[string]Property{
+				"importHistory": {Type: "boolean", Description: "preview_kit: list this notebook's database import receipts and saved mappings."},
+				"import": {Type: "object", Description: "Instead of definition: inspect with preview_kit, then preview and apply with newDocument and optional ordered column overrides. XLSX data is base64.", Properties: map[string]Property{
+					"profile": {Type: "string"}, "allowDuplicate": {Type: "boolean"},
+					"links":  {Type: "array", Description: "Zero-based source column, existing notebook database ID and optional match field ID (default title)", Items: &Property{Type: "object", Properties: map[string]Property{"column": {Type: "integer"}, "database": {Type: "string"}, "field": {Type: "string"}}}},
+					"format": {Type: "string", Enum: []string{"csv", "tsv", "semicolon", "pipe", "json", "xlsx", "sqlite", "trello"}}, "data": {Type: "string"}, "sheet": {Type: "string"}, "noHeader": {Type: "boolean"}, "inspect": {Type: "boolean"},
+					"listSheets":     {Type: "boolean", Description: "With inspect and base64 xlsx or sqlite, list sheets or tables without reading rows."},
+					"generateTitles": {Type: "boolean", Description: "Generate numbered titles from newDocument instead of mapping a source column to title."},
+					"columns":        {Type: "array", Items: &Property{Type: "object", Properties: map[string]Property{"name": {Type: "string"}, "type": {Type: "string", Enum: []string{"title", "skip", "text", "number", "date", "checkbox", "url", "email", "phone", "select", "mSelect"}}}}},
+				}},
 				"newDocument": {Type: "string", Description: "Instead of databases, give a new document title to create all destinations. Apply returns kit.document and kit.impact[].database IDs."},
 				"parentID":    {Type: "string", Description: "Optional same-notebook parent document ID with newDocument. Omit for notebook root. Review kit.parentPath and repeat parentID when applying."},
 				"databases":   {Type: "array", Items: &Property{Type: "string"}}, "starter": {Type: "string", Enum: []string{"projects", "reading"}}, "definition": {Type: "string"},
@@ -276,6 +285,31 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 	}
 	if result.Kit != nil {
 		k := result.Kit
+		for i := range k.History {
+			r := &k.History[i]
+			r.Name = redactSensitiveText(r.Name)
+			r.Profile = redactSensitiveText(r.Profile)
+			for j := range r.Headers {
+				r.Headers[j] = redactSensitiveText(r.Headers[j])
+			}
+			for j := range r.Columns {
+				r.Columns[j].Name = redactSensitiveText(r.Columns[j].Name)
+			}
+		}
+		if k.Import != nil {
+			k.Import.Headers = nil
+			k.Import.CSV = ""
+			k.Import.Sample = nil
+			for i := range k.Import.Links {
+				k.Import.Links[i] = redactSensitiveText(k.Import.Links[i])
+			}
+			for i := range k.Import.Columns {
+				k.Import.Columns[i].Name = redactSensitiveText(k.Import.Columns[i].Name)
+			}
+			for i := range k.Import.Sheets {
+				k.Import.Sheets[i] = redactSensitiveText(k.Import.Sheets[i])
+			}
+		}
 		if redactSensitiveText(k.Definition) != k.Definition {
 			return errorResult("kit contains sensitive text; review locally"), nil
 		}

@@ -65,6 +65,7 @@ type DatabaseBatchResult struct {
 }
 
 type databaseRecovery struct {
+	Import           bool               `json:"import,omitempty"`
 	Execution        *DatabaseExecution `json:"execution,omitempty"`
 	FieldID          string             `json:"fieldID,omitempty"`
 	OriginalRevision string             `json:"originalRevision"`
@@ -245,6 +246,21 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 			return nil, errors.New("invalid database recovery data")
 		}
 		next = prior.Original
+		if prior.Import {
+			if apply && !b.manage {
+				return nil, errors.New("import rollback requires manage access")
+			}
+			links, e := nativeDatabaseLinks(box)
+			if e != nil {
+				return nil, e
+			}
+			prefix := "record:" + id + ":"
+			for _, link := range links {
+				if strings.HasPrefix(link.To, prefix) && !strings.HasPrefix(link.From, prefix) {
+					return nil, errors.New("another database references these imported rows; review its links first")
+				}
+			}
+		}
 		if prior.Execution != nil {
 			if apply && !b.manage {
 				return nil, errors.New("automation undo requires manage access")
@@ -325,22 +341,7 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		}
 	}
 	if !b.Undo && len(res.Changes) > 0 {
-		data, err := json.Marshal(databaseRecovery{Execution: execution, FieldID: res.FieldID, OriginalRevision: b.Revision, Database: id, Revision: revision, Original: raw, Changes: res.Changes})
-		if err != nil {
-			return nil, err
-		}
-		data, err = knowledgeCrypt(box, data, true)
-		if err != nil {
-			return nil, err
-		}
-		if err = os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
-		path := filepath.Join(dir, revision+".json")
-		if util.IsSymlinkPath(path) {
-			return nil, errors.New("invalid recovery file")
-		}
-		if err = gulu.File.WriteFileSafer(path, data, 0600); err != nil {
+		if err = saveDatabaseRecovery(box, &databaseRecovery{Execution: execution, FieldID: res.FieldID, OriginalRevision: b.Revision, Database: id, Revision: revision, Original: raw, Changes: res.Changes}); err != nil {
 			return nil, err
 		}
 	}
@@ -353,6 +354,29 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 	}
 	ReloadAttrView(id)
 	return res, nil
+}
+
+func saveDatabaseRecovery(box string, r *databaseRecovery) error {
+	dir := filepath.Join(util.DataDir, box, "storage", "database-recovery")
+	if util.IsSymlinkPath(dir) || !validCheckpointHash(r.Revision) {
+		return errors.New("invalid database recovery path")
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	data, err = knowledgeCrypt(box, data, true)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, r.Revision+".json")
+	if util.IsSymlinkPath(path) {
+		return errors.New("invalid recovery file")
+	}
+	return gulu.File.WriteFileSafer(path, data, 0600)
 }
 
 func batchValue(v *av.Value) any {

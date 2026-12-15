@@ -76,23 +76,27 @@ type KitView struct {
 }
 
 type KitRequest struct {
-	ParentID    string   `json:"parentID,omitempty"`
-	NewDocument string   `json:"newDocument,omitempty"`
-	Definition  string   `json:"definition,omitempty"`
-	Databases   []string `json:"databases,omitempty"`
-	Starter     string   `json:"starter,omitempty"`
+	ImportHistory bool         `json:"importHistory,omitempty"`
+	Import        *TableImport `json:"import,omitempty"`
+	ParentID      string       `json:"parentID,omitempty"`
+	NewDocument   string       `json:"newDocument,omitempty"`
+	Definition    string       `json:"definition,omitempty"`
+	Databases     []string     `json:"databases,omitempty"`
+	Starter       string       `json:"starter,omitempty"`
 }
 
 type KitResult struct {
-	ParentID   string      `json:"parentID,omitempty"`
-	ParentPath string      `json:"parentPath,omitempty"`
-	Document   string      `json:"document,omitempty"`
-	Definition string      `json:"definition,omitempty"`
-	Name       string      `json:"name"`
-	Impact     []KitImpact `json:"impact"`
-	Warnings   []string    `json:"warnings,omitempty"`
-	Plan       string      `json:"plan,omitempty"`
-	Applied    bool        `json:"applied"`
+	History    []ImportReceipt `json:"history,omitempty"`
+	Import     *ImportSummary  `json:"import,omitempty"`
+	ParentID   string          `json:"parentID,omitempty"`
+	ParentPath string          `json:"parentPath,omitempty"`
+	Document   string          `json:"document,omitempty"`
+	Definition string          `json:"definition,omitempty"`
+	Name       string          `json:"name"`
+	Impact     []KitImpact     `json:"impact"`
+	Warnings   []string        `json:"warnings,omitempty"`
+	Plan       string          `json:"plan,omitempty"`
+	Applied    bool            `json:"applied"`
 }
 
 type KitImpact struct {
@@ -819,9 +823,52 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		out.ParentID, out.ParentPath = parent.ID, parent.HPath
 	}
 	result := &KnowledgeResult{Notebook: req.Notebook, Revision: s.revision, Kit: out}
+	if q.ImportHistory {
+		if req.Action != "preview_kit" || q.Import != nil {
+			return nil, errors.New("read import history separately")
+		}
+		for i := len(j.Events) - 1; i >= 0; i-- {
+			if r := j.Events[i].ImportReceipt; r != nil {
+				out.History = append(out.History, *r)
+			}
+		}
+		return result, nil
+	}
 	var kit WorkspaceKit
+	var seed *DatabaseTransfer
 	var err error
 	switch {
+	case q.Import != nil:
+		if q.Definition != "" || q.Starter != "" || len(q.Databases) > 0 || req.Action == "export_kit" ||
+			q.Import.Inspect && req.Action != "preview_kit" || !q.Import.Inspect && q.NewDocument == "" {
+			return nil, errors.New("import requires a new document and separate preview")
+		}
+		out.Import = &ImportSummary{}
+		input := *q.Import
+		qCopy := *q
+		qCopy.Import = &input
+		q = &qCopy
+		kit, seed, err = q.Import.prepare(q.NewDocument, out.Import)
+		if err != nil {
+			return nil, err
+		}
+		if q.Import.Inspect {
+			return result, nil
+		}
+		if len(q.Import.Profile) > 160 {
+			return nil, errors.New("import profile name too long")
+		}
+		if !q.Import.AllowDuplicate {
+			if out.Import.Duplicates > 0 {
+				return nil, fmt.Errorf("review %d duplicate rows before importing", out.Import.Duplicates)
+			}
+			hash := importDigest(q.Import)
+			for _, e := range j.Events {
+				if r := e.ImportReceipt; r != nil && r.Digest == hash {
+					return nil, fmt.Errorf("already imported as %s; confirm duplicate import", r.Name)
+				}
+			}
+		}
 	case req.Action == "export_kit" && q.Starter == "":
 		kit, err = s.exportKit(req.Notebook, q.Databases, out)
 	case q.Starter != "":
@@ -873,6 +920,19 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		var t *kitTarget
 		if fresh {
 			t, err = newKitTarget(d.Name)
+			if err == nil && seed != nil {
+				for _, col := range out.Import.Columns {
+					if col.Type != "title" {
+						continue
+					}
+					title := strings.TrimSpace(col.Name)
+					if title == "" || len(title) > 160 {
+						return nil, errors.New("provide a title field name up to 160 bytes")
+					}
+					t.db.GetBlockKey().Name = title
+					t.raw, err = json.Marshal(t.db)
+				}
+			}
 		} else {
 			t, err = s.kitTarget(req.Notebook, q.Databases[i])
 		}
@@ -908,8 +968,27 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		targets[d.ID] = t
 	}
 	data, _ := json.Marshal([]any{req.Notebook, s.revision, source, q.Databases, revisions, definition})
+	var linked []*kitTarget
 	if fresh {
 		plan := []any{"new-kit-v1", util.WorkspaceEpoch(), req.Notebook, s.revision, source, q.NewDocument, definition}
+		if seed != nil {
+			plan = append(plan, q.Import)
+			for i, link := range q.Import.Links {
+				key := fmt.Sprintf("target%d", i)
+				if link.Database == "" {
+					targets[key] = targets["import"]
+					linked = append(linked, nil)
+					continue
+				}
+				target, e := s.importLinkTarget(req.Notebook, link)
+				if e != nil {
+					return nil, e
+				}
+				targets[key] = target
+				linked = append(linked, target)
+				plan = append(plan, resourceHash(target.raw))
+			}
+		}
 		if parent != nil {
 			plan = append(plan, parent)
 		}
@@ -932,12 +1011,46 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		if err != nil {
 			return nil, err
 		}
-		intent.Files = append(intent.Files, kitFile{ID: t.id, Before: revisions[i], After: resourceHash(next), Data: next})
+		var recovery *databaseRecovery
+		if seed != nil {
+			recovery = &databaseRecovery{Database: t.id, Original: next, OriginalRevision: resourceHash(next), Import: true}
+			for j, key := range seed.Fields {
+				if key != "" && key != "title" {
+					seed.Fields[j] = t.ids[key]
+				}
+			}
+			next, recovery.Changes, err = prepareTransfer(next, t.db, seed, true)
+			if err != nil {
+				return nil, err
+			}
+			if len(linked) > 0 {
+				next, err = seedRelations(next, t, seed, q.Import.Links, linked)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if _, err = av.DecodeDatabaseForInspection(next, t.id); err != nil {
+				return nil, err
+			}
+			out.Impact[i].Records = out.Import.Rows
+			recovery.Revision = resourceHash(next)
+		}
+		intent.Files = append(intent.Files, kitFile{ID: t.id, Before: revisions[i], After: resourceHash(next), Data: next, Recovery: recovery})
 		if fresh {
 			intent.Files[i].Block = ast.NewNodeID()
 		}
 		if err = s.kitMetadata(d, t, fields, &workspace, &intent.Events, req.Notebook, source); err != nil {
 			return nil, err
+		}
+		if seed != nil {
+			r := &ImportReceipt{Document: intent.Document, Database: t.id, Name: q.NewDocument, Rows: out.Import.Rows, Revision: recovery.Revision, Time: time.Now().UTC(), Digest: importDigest(q.Import), Format: q.Import.Format}
+			if q.Import.Profile != "" {
+				r.Profile = q.Import.Profile
+				r.Headers = out.Import.Headers
+				r.Columns = out.Import.Columns
+				r.GenerateTitles = q.Import.GenerateTitles
+			}
+			intent.Events[len(intent.Events)-1].ImportReceipt = r
 		}
 	}
 	for _, d := range kit.Databases {

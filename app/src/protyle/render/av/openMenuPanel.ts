@@ -699,11 +699,11 @@ export const openMenuPanel = (options: {
                     event.preventDefault();
                     event.stopPropagation();
                     break;
-                } else if (type === "database-catalog") {
+                } else if (type === "database-catalog" || type === "database-import") {
                     event.preventDefault();
                     event.stopPropagation();
                     avPanelElement.remove();
-                    openDatabaseCatalog(options.protyle.notebookId, options.protyle.block.rootID, avID);
+                    openDatabaseCatalog(options.protyle.notebookId, options.protyle.block.rootID, avID, type === "database-import");
                     break;
                 } else if (type === "go-properties") {
                     tabRect = options.blockElement.querySelector(".av__views").getBoundingClientRect();

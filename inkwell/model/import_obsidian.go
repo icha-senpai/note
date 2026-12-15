@@ -67,6 +67,9 @@ const (
 )
 
 type ObsidianVaultAnalysis struct {
+	Tables                  []string `json:"tables,omitempty"`
+	StudyCards              int      `json:"studyCards,omitempty"`
+	Export                  bool     `json:"export,omitempty"`
 	VaultName               string   `json:"vaultName"`
 	VaultPath               string   `json:"vaultPath"`
 	NotebookName            string   `json:"notebookName"`
@@ -156,6 +159,7 @@ type obsidianAssetPlan struct {
 }
 
 type obsidianVaultContext struct {
+	Export           *notebookExport
 	Root             string
 	Files            map[string]*obsidianSourceFile
 	Docs             []*obsidianDocPlan
@@ -352,6 +356,9 @@ func isObsidianPreImportState(state string) bool {
 }
 
 func finishObsidianTaskLocked(task *obsidianTask, state, message, errMessage string) {
+	if task.Context != nil && task.Context.Export != nil {
+		go os.RemoveAll(task.Context.Export.root)
+	}
 	task.State = state
 	task.Message = message
 	task.Err = errMessage
@@ -386,6 +393,9 @@ func updateObsidianTask(taskID, state string, progress int, message string) bool
 func failObsidianTask(taskID, stage string, err error, result *ObsidianVaultImportResult) {
 	logging.LogErrorf("Obsidian Vault import task [%s] failed at [%s]: %s", taskID, stage, err)
 	userError := Conf.Language(334)
+	if stage == "conversion" || stage == "study" || stage == "tables" {
+		userError = err.Error()
+	}
 	if stage == "analyzing" {
 		userError = Conf.Language(333)
 		if language := obsidianVaultErrorLanguage(err); language > 0 {
@@ -428,7 +438,26 @@ func analyzeObsidianVaultTask(ctx context.Context, taskID, localPath string) {
 	if !updateObsidianTask(taskID, ObsidianTaskStateAnalyzing, 1, "Analyzing Obsidian Vault") {
 		return
 	}
-	vaultContext, err := analyzeObsidianVault(ctx, localPath, func(progress int, message string) {
+	export, err := prepareNotebookExport(ctx, localPath)
+	if err != nil {
+		failObsidianTask(taskID, "conversion", err, nil)
+		return
+	}
+	handedOff := false
+	if export != nil {
+		localPath = export.root
+		defer func() {
+			if !handedOff {
+				os.RemoveAll(export.root)
+			}
+		}()
+	}
+	analyze := analyzeObsidianVault
+	if export != nil {
+		// Only the engine's private staging directory may be under workspace/temp.
+		analyze = analyzeNotebookRoot
+	}
+	vaultContext, err := analyze(ctx, localPath, func(progress int, message string) {
 		updateObsidianTask(taskID, ObsidianTaskStateAnalyzing, progress, message)
 	})
 	if err != nil {
@@ -439,11 +468,25 @@ func analyzeObsidianVaultTask(ctx context.Context, taskID, localPath string) {
 		return
 	}
 
+	if export != nil {
+		vaultContext.Export = export
+		if err = vaultContext.planTables(); err != nil {
+			failObsidianTask(taskID, "conversion", err, nil)
+			return
+		}
+	}
 	obsidianTasksMu.Lock()
 	task := obsidianTasks[taskID]
 	if task == nil || isObsidianTerminalState(task.State) {
 		obsidianTasksMu.Unlock()
 		return
+	}
+	if export != nil {
+		vaultContext.Analysis.Export = true
+		vaultContext.Analysis.VaultName = export.name
+		vaultContext.Analysis.NotebookName = export.name
+		vaultContext.Analysis.StudyCards = len(export.cards)
+		handedOff = true
 	}
 	task.Context = vaultContext
 	task.Analysis = vaultContext.Analysis
@@ -468,6 +511,11 @@ func analyzeObsidianVault(ctx context.Context, localPath string, progress func(i
 	if err != nil {
 		return nil, err
 	}
+	return analyzeNotebookRoot(ctx, root, progress)
+}
+
+func analyzeNotebookRoot(ctx context.Context, root string, progress func(int, string)) (*obsidianVaultContext, error) {
+	var err error
 	ret := &obsidianVaultContext{
 		Root: root, Files: map[string]*obsidianSourceFile{}, DocsByRel: map[string]*obsidianDocPlan{},
 		DocsByBase: map[string][]*obsidianDocPlan{}, Assets: map[string]*obsidianAssetPlan{},
@@ -1731,6 +1779,24 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 		failObsidianTask(taskID, "indexing", errors.New("created notebook is not mounted"), result)
 		removeObsidianTemp(taskID)
 		return
+	}
+	if vault.Export != nil && len(vault.Export.tables) > 0 {
+		if err = vault.installTables(boxID); err != nil {
+			result.Incomplete = true
+			markObsidianNotebookIncomplete(boxID, notebookName)
+			failObsidianTask(taskID, "tables", err, result)
+			removeObsidianTemp(taskID)
+			return
+		}
+	}
+	if vault.Export != nil && len(vault.Export.cards) > 0 {
+		if err = installAnki(boxID, vault); err != nil {
+			result.Incomplete = true
+			markObsidianNotebookIncomplete(boxID, notebookName)
+			failObsidianTask(taskID, "study", err, result)
+			removeObsidianTemp(taskID)
+			return
+		}
 	}
 	event := util.NewCmdResult("createnotebook", 0, util.PushModeBroadcast)
 	event.Data = map[string]any{"box": box, "existed": existed}

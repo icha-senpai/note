@@ -511,6 +511,12 @@ test("Workspace kits create linked databases in a new document and preserve encr
         const box = (await api("/api/notebook/createEncryptedNotebook", {name: "Private kits", password})).notebook.id;
         const knowledge = await branchClient(page, {notebook: box}, "knowledge");
         const privateHost = await api("/api/filetree/createDocWithMd", {notebook: box, path: "/Library", markdown: "Keep this note"});
+        const imported = {newDocument: "Private imports", import: {format: "tsv", noHeader: true, generateTitles: true, data: "private-values\t\n\t09"}};
+        const approval = await knowledge("preview_kit", {kit: imported});
+        const seeded = await knowledge("apply_kit", {kit: imported, revision: approval.revision, plan: approval.kit.plan});
+        const privateID = seeded.kit.impact[0].database;
+        expect(fs.readFileSync(path.join(workspace, "data", box, "storage", "av", `${privateID}.json`)).includes("private-values")).toBe(false);
+        expect(fs.existsSync(path.join(workspace, "data", "storage", "av", `${privateID}.json`))).toBe(false);
         const kit = {newDocument: "Private reading", starter: "reading", parentID: privateHost};
         await expect(knowledge("preview_kit", {kit: {...kit, parentID: host}})).rejects.toThrow();
         const initial = await knowledge("preview_kit", {kit});
@@ -533,8 +539,11 @@ test("Workspace kits create linked databases in a new document and preserve encr
         const read = () => api("/api/knowledge/call", {action: "describe_database", notebook: box, object: `database:${id}`});
         await api("/api/notebook/closeNotebook", {notebook: box});
         await expect(read()).rejects.toThrow();
+        await expect(knowledge("describe_database", {object: `database:${privateID}`})).rejects.toThrow();
         await api("/api/notebook/unlockAndOpenNotebook", {notebook: box, password});
         await expect.poll(() => checkBlockExists(scribli, result.document)).toBeTruthy();
+        const privateRows = await api("/api/av/renderAttributeView", {id: privateID});
+        expect(privateRows.view.rows.map(r => r.cells[0].value.block.content)).toEqual(["Private imports 1", "Private imports 2"]);
         expect((await read()).database.anchors[0].document).toBe(result.document);
     } finally {
         await scribli.close({preserveArtifacts: true});
@@ -2450,6 +2459,135 @@ test("Database schema previews preserve field identities, source values and nati
     }
 });
 
+test("Table import creates a reviewed child database and binds approvals to actual data", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
+    const {page, notebook, api} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const host = await createDoc(scribli, "Incoming files", "Drop here");
+        await openDoc(scribli, host, "Incoming files");
+        const drop = await page.evaluateHandle(() => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(["Name;Code;Qty;Due;Done;Status\nA;0001;0;2026-04-01;false;Ready\nB;0002;12;2026-04-02;true;Waiting"], "Orders.csv", {type: "text/csv"}));
+            return dt;
+        });
+        await visibleEditor(page).locator("[data-type=NodeParagraph]").first().dispatchEvent("drop", {dataTransfer: drop});
+        const wizard = page.locator(".table-import");
+        await expect(wizard.getByLabel("New document and database name")).toHaveValue("Orders");
+        await wizard.getByText("Map columns").click();
+        const col = i => wizard.getByLabel(`Destination column ${i}`, {exact: true});
+        for (const [i, value] of ["title", "text", "number", "date", "checkbox"].entries()) await expect(col(i + 1)).toHaveValue(value);
+        await col(6).selectOption("select");
+        await wizard.getByLabel("Save mapping as (optional)").fill("Order mapping");
+        await wizard.getByText("Preview changes").click();
+        await expect(wizard.getByText("Import (2)")).toBeVisible();
+        await wizard.getByLabel("New field name 3").fill("Units");
+        await expect(wizard.getByText("Import (2)")).toHaveCount(0);
+        await wizard.getByText("Preview changes").click();
+        const applied = page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "apply_kit");
+        await wizard.getByText("Import (2)").click();
+        const result = await (await applied).json();
+        expect(result.code, result.msg).toBe(0);
+        const {parentID, impact} = result.data.kit;
+        expect(parentID).toBe(host);
+        const id = impact[0].database;
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("0001");
+        const db = await branchClient(page, {notebook}, "database");
+        const schema = (await db("describe", {id})).database;
+        expect(schema.detached).toBe(2);
+        expect(schema.fields.find(f => f.name === "Units").type).toBe("number");
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const kit = {newDocument: "From JSON", import: {format: "json", data: '[{"title":"One","n":0},{"title":"Two","n":2}]'}};
+        const preview = await client("preview_kit", {kit});
+        expect(preview.kit.impact[0].records).toBe(2);
+        const apply = data => client("apply_kit", {revision: preview.revision, plan: preview.kit.plan, kit: {...kit, import: {...kit.import, data}}});
+        await expect(apply(kit.import.data.replace("Two", "Three"))).rejects.toThrow(/preview changed/);
+        const copy = await apply(kit.import.data);
+        const read = await api("/api/av/renderAttributeView", {id: copy.kit.impact[0].database});
+        expect(read.view.rows).toHaveLength(2);
+        const history = (await client("preview_kit", {kit: {importHistory: true}})).kit.history;
+        expect(history.find(r => r.database === id).profile).toBe("Order mapping");
+        await expect(client("preview_kit", {kit: {...kit, newDocument: "Copy"}})).rejects.toThrow(/already imported/);
+        const linked = {newDocument: "Airtable links", import: {format: "csv", data: "Title,Target\nTask,One", links: [{column: 1, database: copy.kit.impact[0].database}]}};
+        const install = async input => {
+            const checked = await client("preview_kit", {kit: input});
+            return (await client("apply_kit", {kit: input, revision: checked.revision, plan: checked.kit.plan})).kit.impact[0].database;
+        };
+        const childID = await install(linked);
+        const linkedSchema = (await db("describe", {id: childID})).database;
+        expect(linkedSchema.fields.find(f => f.type === "relation").relation.avID).toBe(copy.kit.impact[0].database);
+        await expect(db("preview_cells", {id: history[0].database, batch: {revision: history[0].revision, undo: true}})).rejects.toThrow(/references these imported rows/);
+        const board = {lists: [{id: "q", name: "Queue"}], cards: [{id: "alpha", idList: "q", name: "Test", due: "2027-01-02T00:00:00Z", labels: [{name: "Red"}]}],
+            checklists: [{idCard: "alpha", name: "Test steps", checkItems: [{name: "Confirm", state: "complete"}]}]};
+        const boardID = await install({newDocument: "Trello board", import: {format: "trello", data: JSON.stringify(board)}});
+        const trello = (await db("describe", {id: boardID})).database;
+        expect(trello.detached).toBe(2);
+        expect(trello.views.some(v => v.layout === "kanban")).toBe(true);
+        const kanban = trello.views.find(v => v.layout === "kanban");
+        const rendered = await api("/api/av/renderAttributeView", {id: boardID, viewID: kanban.id});
+        expect(JSON.stringify(rendered.view)).toContain("Queue");
+        const batch = {revision: history.find(r => r.database === id).revision, undo: true};
+        const rollback = (await db("preview_cells", {id, batch})).batch;
+        await db("apply_cells", {id, batch: {...batch, plan: rollback.plan}});
+        expect((await db("describe", {id})).database.items || []).toHaveLength(0);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Notebook migration publishes ENEX attachments and installs an Anki deck", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {api, page, artifactDir} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        const run = async (localPath, name) => {
+            const {taskID} = await api("/api/import/startObsidianVaultAnalysis", {localPath});
+            const wait = async stage => {
+                let task;
+                await expect.poll(async () => {
+                    task = await api("/api/import/getObsidianVaultTask", {taskID});
+                    if (task.state === "failed") throw new Error(JSON.stringify(task));
+                    return task.state;
+                }, {timeout: 30000}).toBe(stage);
+                return task;
+            };
+            const review = await wait("ready");
+            expect(review.analysis.export).toBe(true);
+            await api("/api/import/startObsidianVaultImport", {taskID, notebookName: name});
+            return (await wait("completed")).result;
+        };
+        const enex = path.join(artifactDir, "sample.enex");
+        fs.writeFileSync(enex, "<en-export><note><title>Archive</title><content><![CDATA[<en-note><div>Saved note</div><en-media type=\"image/png\" hash=\"900150983cd24fb0d6963f7d28e17f72\"/></en-note>]]></content><resource><data>YWJj</data><mime>image/png</mime></resource></note></en-export>");
+        expect((await run(enex, "Evernote test")).importedAttachmentCount).toBe(1);
+        fs.mkdirSync(path.join(artifactDir, "Notes"));
+        fs.writeFileSync(path.join(artifactDir, "Notes", "Projects.csv"), "Title,Code\nNew,0003\nDone,0004");
+        fs.writeFileSync(path.join(artifactDir, "Notes", "Index.md"), "[Projects](Projects.csv)");
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath Notes -DestinationPath notes.zip"], {cwd: artifactDir});
+        const archive = await run(path.join(artifactDir, "notes.zip"), "Notion export");
+        const ledger = await api("/api/knowledge/call", {notebook: archive.notebookID, action: "preview_kit", kit: {importHistory: true}});
+        expect(ledger.kit.history[0]).toMatchObject({name: "Projects", rows: 2});
+        const native = await api("/api/av/renderAttributeView", {id: ledger.kit.history[0].database});
+        expect(JSON.stringify(native.view.rows)).toContain("0003");
+        const source = path.join(artifactDir, "collection.anki2");
+        const {DatabaseSync} = require("node:sqlite");
+        const database = new DatabaseSync(source);
+        database.exec(`CREATE TABLE col(crt,decks);INSERT INTO col VALUES(1704067200,'{"1":{"name":"Course"}}');
+            CREATE TABLE cards(id,did,ord,queue,due,ivl,reps,lapses,nid);INSERT INTO cards VALUES(1,1,0,2,30,10,4,1,2);
+            CREATE TABLE notes(id,flds,tags);INSERT INTO notes VALUES(2,'Question'||char(31)||'Answer','quiz')`);
+        database.close();
+        const apkg = path.join(artifactDir, "course.apkg");
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath collection.anki2 -DestinationPath course.zip"], {cwd: artifactDir});
+        fs.renameSync(path.join(artifactDir, "course.zip"), apkg);
+        expect((await run(apkg, "Course notes")).markdownCount).toBe(1);
+        expect((await api("/api/riff/getRiffDecks")).find(d => d.name === "Course").size).toBe(1);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
 test("Database transfers append detached CSV rows and map reordered TSV updates without altering documents", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
@@ -2468,18 +2606,18 @@ test("Database transfers append detached CSV rows and map reordered TSV updates 
         const hours = await field("Hours", "number");
         await openDoc(scribli, host, "Transfer register");
         await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
-        await page.locator(".av__panel [data-type=database-catalog]").click();
+        await page.locator(".av__panel").getByText("Import CSV / TSV").click();
         const explorer = page.locator(".database-catalog");
         const read = async () => (await database("describe", {id, includeItems: true})).database;
         const before = await read();
         const dir = path.join(scribli.workspace, "data", notebook);
         const doc = path.join(dir, fs.readdirSync(dir, {recursive: true}).find(file => path.basename(file) === `${host}.sy`));
         const original = fs.readFileSync(doc);
-        await explorer.getByText("CSV and TSV", {exact: true}).click();
-        await explorer.getByLabel("Import mode").selectOption("append");
+        await expect(explorer.getByLabel("Import mode")).toHaveValue("append");
         const data = explorer.getByLabel("Delimited data with headers");
         const map = async value => {
-            await data.fill(value);
+            await explorer.getByLabel("Import file").setInputFiles({name: "records.csv", mimeType: "text/csv", buffer: Buffer.from(value)});
+            await expect(data).toHaveValue(value);
             await explorer.getByText("Map columns", {exact: true}).click();
             await explorer.getByLabel("Destination column 1").selectOption("title");
             await explorer.getByLabel("Destination column 3").selectOption(hours);

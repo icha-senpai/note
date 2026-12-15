@@ -19,6 +19,7 @@ import (
 )
 
 type kitFile struct {
+	Recovery          *databaseRecovery `json:",omitempty"`
 	Block             string
 	ID, Before, After string
 	Data              []byte
@@ -276,6 +277,14 @@ func (p *kitIntent) finish(path string, j *knowledgeJournal) error {
 		}
 	}
 	for i, f := range p.Files {
+		if r := f.Recovery; r != nil {
+			if !fresh || r.Database != f.ID || r.Revision != f.After || resourceHash(r.Original) != r.OriginalRevision {
+				return errors.New("invalid import rollback")
+			}
+			if err = saveDatabaseRecovery(p.Box, r); err != nil {
+				return err
+			}
+		}
 		if current[i] == nil {
 			continue
 		}

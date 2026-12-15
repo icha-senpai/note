@@ -1,3 +1,5 @@
+import {tableSource} from "./databaseImport";
+
 export interface TransferResult {
     headers: string[];
     fields: string[];
@@ -15,7 +17,7 @@ interface Result {
 
 export const databaseTransfer = (root: HTMLElement, db: {id: string; name: string; revision: string;
     fields: Array<{id: string; name: string; type: string; scribliFormula?: string}>},
-    request: (action: string, args: object) => Promise<Result>, active: () => boolean, back: () => void) => {
+    request: (action: string, args: object) => Promise<Result>, active: () => boolean, back: () => void, appendByDefault = false) => {
     const lang = window.scribli.languages;
     const add = <T extends keyof HTMLElementTagNameMap>(host: HTMLElement, tag: T, text = "") => {
         const el = document.createElement(tag);
@@ -50,7 +52,6 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
     const fields = db.fields.filter(f => !f.scribliFormula && ["text", "number", "checkbox", "date", "select", "mSelect", "url", "email", "phone"].includes(f.type));
     const object = `database:${db.id}`;
     const preview = async (transfer: object) => (await request("preview_cells", {object, batch: {revision: db.revision, transfer}})).batch;
-    add(root, "h2", `${db.name} / ${lang.databaseTransfer}`);
     add(root, "p", lang.transferScope);
     const controls = add(root, "div");
     controls.className = "database-report__controls";
@@ -70,17 +71,10 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
     });
     const status = add(root, "div");
     status.setAttribute("role", "status");
-    const file = add(root, "input");
-    file.type = "file";
-    file.accept = ".csv,.tsv";
-    file.setAttribute("aria-label", lang.transferFile);
-    const data = add(root, "textarea");
-    data.rows = 6;
-    data.className = "b3-text-field fn__block";
-    data.setAttribute("aria-label", lang.transferData);
-    data.placeholder = lang.transferData;
+    const source = tableSource(root, request, () => reset(), work);
     const encoded = check(root, lang.transferEncoded);
     const mode = select(root, lang.transferMode, [["update", lang.transferUpdate], ["append", lang.transferAppend]]);
+    if (appendByDefault) mode.value = "append";
     const mapping = add(root, "div");
     const review = add(root, "div");
     const reset = () => {
@@ -88,23 +82,18 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
         review.replaceChildren();
         status.textContent = "";
     };
-    data.oninput = format.onchange = mode.onchange = reset;
+    mode.onchange = reset;
     encoded.onchange = () => review.replaceChildren();
-    file.onchange = () => work(async () => {
-        reset();
-        const input = file.files[0];
-        if (!input) return;
-        if (input.size > 8388608) throw new Error(lang.transferSize);
-        format.value = input.name.toLowerCase().endsWith(".tsv") ? "tsv" : "csv";
-        data.value = new TextDecoder("utf-8", {fatal: true}).decode(await input.arrayBuffer());
-    });
     button(root, lang.transferMap, async () => {
         reset();
-        const input = {format: format.value, data: data.value};
+        const {summary} = await source.inspect();
+        if (!active()) return;
+        const input = {format: "csv", data: summary.csv};
         const {transfer} = await preview({...input, mode: "inspect"});
         if (!active()) return;
         const append = mode.value === "append";
         add(mapping, "h3", `${lang.databaseRecords}: ${transfer.rows}`);
+        const duplicate = append && summary.duplicates > 0 ? check(mapping, `${lang.importDuplicate} (${summary.duplicates})`) : null;
         const match = append ? null : select(mapping, lang.transferMatch, [["itemID", lang.transferID],
             ...fields.filter(f => ["text", "email", "number"].includes(f.type)).map(f => [f.id, f.name])]);
         const clear = append ? null : check(mapping, lang.transferClear);
@@ -116,12 +105,15 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
                 append ? ["title", lang.transferTitle] : ["itemID", lang.transferID], ...fields.map(f => [f.id, `${f.name} (${f.type})`])]);
             el.value = transfer.fields[index];
             if (el.selectedIndex < 0) el.selectedIndex = 0;
+            if (append && summary.columns[index].type === "title" && !el.value && !transfer.fields.includes("title")) el.value = "title";
+            add(row, "td", summary.sample.map(r => r[index].slice(0, 80)).filter(Boolean).join(" / "));
             if (/^scribli:(formula|error|links):\d{14}-[a-z0-9]{7}:/.test(header)) el.disabled = true;
             return el;
         });
         mapping.onchange = () => review.replaceChildren();
         button(mapping, lang.databaseBatchPreview, async () => {
             review.replaceChildren();
+            if (duplicate && !duplicate.checked) throw new Error(lang.importDuplicate);
             const transfer = {...input, mode: mode.value, fields: selectors.map(el => el.value), match: match?.value, clearBlank: clear?.checked, encoded: encoded.checked};
             const result = await preview(transfer);
             if (!active()) return;

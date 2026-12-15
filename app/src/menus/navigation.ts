@@ -8,6 +8,7 @@ import {openNotebookHome, openNotebookWorkspace} from "../notebookWorkspace";
 import {openNotebookInbox} from "../notebookInbox";
 import {openManuscripts} from "../manuscripts";
 import {openDatabaseCatalog} from "../databaseCatalog";
+import {openTableImport} from "../databaseImport";
 import {getDisplayName, getNotebookName, getTopPaths, isEncryptedBox, pathPosix, useShell} from "../util/pathName";
 import {showMessage} from "../dialog/message";
 import {confirmDialog} from "../dialog/confirmDialog";
@@ -238,6 +239,12 @@ export const initNavigationMenu = (app: App, liElement: HTMLElement) => {
         label: window.scribli.languages.databaseCatalog,
         icon: "iconDatabase",
         click: () => openDatabaseCatalog(notebookId)
+    }).element);
+    if (!window.scribli.config.readonly) window.scribli.menus.menu.append(new MenuItem({
+        id: "importTable",
+        label: window.scribli.languages.importTable,
+        icon: "iconUpload",
+        click: () => openTableImport(notebookId)
     }).element);
     window.scribli.menus.menu.append(new MenuItem({
         id: "writingDesk",

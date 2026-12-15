@@ -17,6 +17,7 @@ import {
     isInEmbedBlock
 } from "./hasClosest";
 import {Constants} from "../../constants";
+import {isTableFile, openTableImport} from "../../databaseImport";
 import {paste} from "./paste";
 import {
     cancelSB,
@@ -836,6 +837,15 @@ export const dropEvent = (protyle: IProtyle, editorElement: HTMLElement) => {
         if (protyle.disabled || event.dataTransfer.getData(Constants.SCRIBLI_DROP_EDITOR)) {
             event.preventDefault();
             event.stopPropagation();
+            return;
+        }
+        if (!window.scribli.dragElement && !event.shiftKey && !event.altKey && !event.ctrlKey && !window.scribli.config.readonly &&
+            protyle.notebookId && event.dataTransfer.files.length === 1 && isTableFile(event.dataTransfer.files[0]) &&
+            !hasClosestByClassName(event.target, "av")) {
+            event.preventDefault();
+            event.stopPropagation();
+            cleanupDragIndicators(editorElement);
+            openTableImport(protyle.notebookId, protyle.block.rootID, event.dataTransfer.files[0]);
             return;
         }
         if (event.dataTransfer.types.includes(Constants.SCRIBLI_DROP_BLOCK_REF)) {

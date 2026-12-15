@@ -103,6 +103,7 @@ type KnowledgeRequest struct {
 }
 
 type KnowledgeEvent struct {
+	ImportReceipt  *ImportReceipt       `json:"importReceipt,omitempty"`
 	Template       *NotebookTemplate    `json:"template,omitempty"`
 	EditorLayout   *EditorLayout        `json:"editorLayout,omitempty"`
 	DatabaseAction *DatabaseAction      `json:"databaseAction,omitempty"`

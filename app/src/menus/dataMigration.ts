@@ -5,6 +5,7 @@ import {fetchPost} from "../util/fetch";
 import {confirmDialog} from "../dialog/confirmDialog";
 import {showMessage} from "../dialog/message";
 import {importObsidianVault} from "./importObsidian";
+import {openTableImport} from "../databaseImport";
 import {saveExportFile, writeText} from "../protyle/util/compatibility";
 import {exitScribli} from "../dialog/processSystem";
 import {exportLayout} from "../layout/util";
@@ -101,6 +102,10 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
 <button class="b3-list-item fn__block" data-type="obsidian">
     <svg class="b3-list-item__graphic"><use xlink:href="#iconObsidian"></use></svg>
     <span class="b3-list-item__text">Obsidian Vault</span>
+</button>
+<button class="b3-list-item fn__block" data-type="notebook-export">
+    <svg class="b3-list-item__graphic"><use xlink:href="#iconFolder"></use></svg>
+    <span class="b3-list-item__text">${window.scribli.languages.importNotebookExport}</span>
 </button>`;
     /// #endif
     const dialog = new Dialog({
@@ -132,6 +137,10 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
             <span class="b3-list-item__text">Markdown .zip</span>
             <input class="b3-form__upload" data-type="markdown-zip" type="file" accept="application/zip"${notebooks.length === 0 ? " disabled" : ""}>
         </label>
+        <button class="b3-list-item fn__block" data-type="table-import">
+            <svg class="b3-list-item__graphic"><use xlink:href="#iconDatabase"></use></svg>
+            <span class="b3-list-item__text">${window.scribli.languages.importTables}</span>
+        </button>
         ${nativeImportHTML}
     </div>
     <div class="fn__hr"></div>
@@ -336,6 +345,15 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
     };
     dialog.element.querySelector('[data-type="markdown-file"]')?.addEventListener("click", () => void importMarkdown(true));
     dialog.element.querySelector('[data-type="markdown-folder"]')?.addEventListener("click", () => void importMarkdown(false));
+    dialog.element.querySelector('[data-type="notebook-export"]')?.addEventListener("click", async () => {
+        const selected = await ipcRenderer.invoke(Constants.SCRIBLI_GET, {
+            cmd: "showOpenDialog", properties: ["openFile"],
+            filters: [{name: window.scribli.languages.importNotebookExport, extensions: ["zip", "html", "htm", "enex", "apkg"]}],
+        });
+        if (!selected.filePaths?.length) return;
+        dialog.destroy();
+        await importObsidianVault(selected.filePaths[0], options.onContentImportComplete);
+    });
     dialog.element.querySelector('[data-type="obsidian"]')?.addEventListener("click", async () => {
         const localPath = await ipcRenderer.invoke(Constants.SCRIBLI_GET, {
             cmd: "showOpenDialog",
@@ -350,4 +368,8 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
         await importObsidianVault(localPath.filePaths[0], options.onContentImportComplete);
     });
     /// #endif
+    dialog.element.querySelector('[data-type="table-import"]').addEventListener("click", () => selectTargetNotebook(id => {
+        dialog.destroy();
+        openTableImport(id);
+    }));
 };

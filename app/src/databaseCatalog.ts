@@ -1,6 +1,7 @@
 import {Dialog} from "./dialog";
 import {databaseActions} from "./databaseActions";
 import {databaseTransfer, type TransferResult} from "./databaseTransfer";
+import {openTableImport} from "./databaseImport";
 import {reviewRemoval} from "./databaseRemoval";
 import {databaseKits, type KitResult} from "./databaseKits";
 import {databaseProject, type Project, type ProjectTime} from "./databaseProject";
@@ -99,7 +100,7 @@ const spreadsheetChanges = (text: string, fields: Description["fields"], items: 
     return changes;
 };
 
-export const openDatabaseCatalog = (box: string, source = "", initialDatabase = "") => {
+export const openDatabaseCatalog = (box: string, source = "", initialDatabase = "", importRows = false) => {
     const lang = window.scribli.languages;
     let generation = 0;
     let selection = 0;
@@ -116,6 +117,7 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                 <input type="search" class="b3-text-field" placeholder="${lang.search}" aria-label="${lang.search}">
                 <div data-list></div>
                 <button class="b3-button b3-button--outline">${lang.refresh}</button>
+                ${window.scribli.config.readonly ? "" : `<button class="b3-button b3-button--text" data-import>${lang.importTable}</button>`}
                 <button class="b3-button b3-button--text" data-kits>${lang.workspaceKits}</button>
             </aside>
             <main aria-live="polite"></main>
@@ -840,12 +842,20 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
             button(controls, lang.databaseBatchPreview, () => review({action: "format", keyID: field.value, numberFormat: format.value}));
         }
     };
-    const describe = async (entry: Entry, membership?: Entry) => {
+    const describe = async (entry: Entry, membership?: Entry, importing = false) => {
         const current = ++selection;
         main.replaceChildren();
         try {
             const {database: db} = await request("describe_database", {object: entry.id});
             if (current !== selection) return;
+            const transfer = () => {
+                const token = ++selection;
+                main.replaceChildren();
+                node(main, "h2", `${importing ? lang.databaseImport : lang.databaseTransfer} / ${db.name || db.id}`);
+                button(main, lang.cancel, () => describe(entry, membership));
+                databaseTransfer(node(main, "div", ""), db, request, () => token === selection && root.isConnected, () => describe(entry, membership), importing);
+            };
+            if (importing) return transfer();
             node(main, "h2", db.name || db.id);
             node(main, "span", `${lang.databaseRecords}: ${db.records} / ${lang.databaseDetached}: ${db.detached}`);
             button(main, lang.databaseBulk, () => edit(entry, () => describe(entry, membership)));
@@ -883,12 +893,7 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                     if (version === selection) node(main, "p", error.message);
                 }
             });
-            button(main, lang.databaseTransfer, () => {
-                const token = ++selection;
-                main.replaceChildren();
-                button(main, lang.cancel, () => describe(entry, membership));
-                databaseTransfer(node(main, "div", ""), db, request, () => token === selection && root.isConnected, () => describe(entry, membership));
-            });
+            button(main, lang.databaseTransfer, transfer);
             button(main, lang.databaseSchema, () => schemaEditor(entry, db, () => describe(entry, membership)));
             button(main, lang.databaseFormatting, () => presentation(entry, db, () => describe(entry, membership)));
             button(main, lang.databaseIncoming, () => whereUsed(entry, membership));
@@ -1028,12 +1033,14 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                     const el = button(list, entry.title, () => {
                         list.querySelector("[aria-current]")?.removeAttribute("aria-current");
                         el.setAttribute("aria-current", "true");
-                        describe(entry, members.get(entry.id));
+                        describe(entry, members.get(entry.id), importRows && entry.id === `database:${initialDatabase}`);
                     });
                     el.dataset.database = entry.id;
                 }
                 const initial = Array.from(list.querySelectorAll("button")).find(el => el.dataset.database === `database:${initialDatabase}`);
-                (initial || list.querySelector("button"))?.click();
+                if (importRows && !initial) node(main, "p", lang.databaseViewNotFound);
+                else (initial || list.querySelector("button"))?.click();
+                importRows = false;
                 initialDatabase = "";
             };
             search.oninput = filter;
@@ -1051,6 +1058,11 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
         }
     };
     root.querySelector<HTMLButtonElement>("aside > button").onclick = load;
+    const create = root.querySelector<HTMLButtonElement>("[data-import]");
+    if (create) create.onclick = () => {
+        dialog.destroy();
+        openTableImport(box, source);
+    };
     mode.onchange = load;
     load();
 };

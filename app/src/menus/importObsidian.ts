@@ -4,6 +4,9 @@ import {escapeAttr, escapeHtml} from "../util/escape";
 import {fetchSyncPost} from "../util/fetch";
 
 interface IObsidianAnalysis {
+    export?: boolean;
+    studyCards?: number;
+    tables?: string[];
     vaultName: string;
     notebookName: string;
     markdownCount: number;
@@ -185,7 +188,9 @@ const showConfirmation = (taskID: string, analysis: IObsidianAnalysis, onComplet
     const dialog = new Dialog({
         title: window.scribli.languages.obsidianVaultImport,
         content: `<div class="b3-dialog__content">
-    <div class="b3-label">${window.scribli.languages.obsidianCompatibilityTip}</div>
+    <div class="b3-label">${analysis.export ? window.scribli.languages.importNotebookHint : window.scribli.languages.obsidianCompatibilityTip}</div>
+    ${analysis.studyCards ? `<div class="b3-label">${window.scribli.languages.importAnkiHint} (${analysis.studyCards})</div>` : ""}
+    ${analysis.tables?.length ? `<div class="b3-label">${window.scribli.languages.importZipTables}<div class="b3-label__text">${analysis.tables.map(s => escapeHtml(s)).join("<br>")}</div></div>` : ""}
     <div class="b3-label">${escapeHtml(analysis.vaultName)}${basicStats ? `<div>${escapeHtml(basicStats)}</div>` : ""}</div>
     ${syntaxStats ? `<div class="b3-label">${escapeHtml(syntaxStats)}</div>` : ""}
     ${issues.length > 0 ? `<div class="b3-label">${window.scribli.languages.obsidianIssueSummary}<div class="b3-label__text">${issues.join("<br>")}</div></div>` : ""}

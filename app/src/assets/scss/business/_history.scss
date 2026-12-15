@@ -330,6 +330,29 @@
 }
 
 [data-record-root] { height: 100%; }
+.table-import {
+  overflow: auto;
+  box-sizing: border-box;
+  height: 100%;
+  padding: 18px 24px;
+  section:not(:empty) { margin-block: 18px; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 16px; }
+  td, th { padding: 6px; text-align: start; border-bottom: 1px solid var(--b3-border-color); }
+  td:last-child { overflow-wrap: anywhere; color: var(--b3-theme-on-surface); }
+  p { font-size: 13px; }
+  [role=alert]:not(:empty) { padding-bottom: 12px; }
+}
+.table-import__drop {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  margin-block: 14px;
+  border: 1px dashed var(--b3-theme-primary);
+  background: var(--b3-theme-surface);
+  border-radius: 8px;
+  input { max-width: 100%; }
+  ~ textarea { margin-block: 12px; resize: vertical; }
+}
 .database-catalog {
   .database-spatial__frame {
     max-height: 42vh;

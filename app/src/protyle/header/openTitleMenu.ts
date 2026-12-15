@@ -23,6 +23,7 @@ import {openManuscripts} from "../../manuscripts";
 import {openEditorLayout} from "../../editorLayout";
 import {editReusableEmbed} from "../render/reusableEmbed";
 import {openDatabaseCatalog} from "../../databaseCatalog";
+import {openTableImport} from "../../databaseImport";
 import {openNewWindowById} from "../../window/openNewWindow";
 import {transferBlockRef} from "../../menus/block";
 import {addEditorToDatabase} from "../render/av/addToDatabase";
@@ -301,6 +302,12 @@ export const openTitleMenu = (protyle: IProtyle, position: IPosition, from: stri
             label: window.scribli.languages.databaseCatalog,
             icon: "iconDatabase",
             click: () => openDatabaseCatalog(protyle.notebookId, protyle.block.rootID)
+        }).element);
+        if (!window.scribli.config.readonly) window.scribli.menus.menu.append(new MenuItem({
+            id: "importTable",
+            label: window.scribli.languages.importTable,
+            icon: "iconUpload",
+            click: () => openTableImport(protyle.notebookId, protyle.block.rootID)
         }).element);
         window.scribli.menus.menu.append(new MenuItem({
             id: "writingDesk",
