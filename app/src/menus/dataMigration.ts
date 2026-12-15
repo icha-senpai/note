@@ -106,6 +106,10 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
 <button class="b3-list-item fn__block" data-type="notebook-export">
     <svg class="b3-list-item__graphic"><use xlink:href="#iconFolder"></use></svg>
     <span class="b3-list-item__text">${window.scribli.languages.importNotebookExport}</span>
+</button>
+<button class="b3-list-item fn__block" data-type="migration-history">
+    <svg class="b3-list-item__graphic"><use xlink:href="#iconHistory"></use></svg>
+    <span class="b3-list-item__text">${window.scribli.languages.importNotebookHistory}</span>
 </button>`;
     /// #endif
     const dialog = new Dialog({
@@ -345,10 +349,69 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
     };
     dialog.element.querySelector('[data-type="markdown-file"]')?.addEventListener("click", () => void importMarkdown(true));
     dialog.element.querySelector('[data-type="markdown-folder"]')?.addEventListener("click", () => void importMarkdown(false));
+    dialog.element.querySelector('[data-type="migration-history"]')?.addEventListener("click", () => {
+        const lang = window.scribli.languages;
+        fetchPost("/api/import/notebookHistory", {}, response => {
+            const history = new Dialog({title: lang.importNotebookHistory, width: "540px", content: "<div class=\"b3-dialog__content\"></div>"});
+            const list = history.element.querySelector(".b3-dialog__content");
+            if (!response.data.length) list.textContent = lang.importEmpty;
+            for (const r of response.data) {
+                const row = document.createElement("div");
+                row.className = "b3-label";
+                row.textContent = `${r.name} / ${r.format} / ${new Date(r.created).toLocaleString()}`;
+                const stats = document.createElement("div");
+                stats.className = "b3-label__text";
+                stats.textContent = `${lang.doc}: ${r.documents} / ${lang.database}: ${r.tables} / ${lang.assets}: ${r.attachments}`;
+                row.append(stats);
+                list.append(row);
+                if (r.incomplete || r.cards) {
+                    stats.textContent += ` / ${r.incomplete ? lang.importPartial : lang.importSharedCards}`;
+                    if (r.studyBackup && !r.incomplete) {
+                        const preview = document.createElement("button");
+                        preview.className = "b3-button b3-button--outline";
+                        preview.textContent = lang.reviewImportStudy;
+                        row.append(preview);
+                        preview.onclick = () => fetchPost("/api/riff/study", {action: "inventory"}, current => {
+                            const args = {revision: current.data.revision, backupID: r.studyBackup, importID: r.notebook};
+                            fetchPost("/api/riff/study", {action: "preview_restore_import", ...args}, result => {
+                                const change = result.data;
+                                const diff = change.reviewDiff;
+                                if (!change.changedSchedules && !diff.liveOnly && !diff.backupOnly && !diff.changed) {
+                                    showMessage(lang.importStudyUnchanged);
+                                    return;
+                                }
+                                const text = `${escapeHtml(r.name)} (${r.cards})<br>${lang.importStudyScope}<br>${lang.importStudyChanges}: ${change.changedSchedules || 0}<br>${lang.importStudyLater}: ${diff.liveOnly}<br>${lang.importStudyRestore}: ${diff.backupOnly}<br>${lang.importStudyReplace}: ${diff.changed}`;
+                                confirmDialog(lang.reviewImportStudy, text, () => {
+                                    fetchPost("/api/riff/study", {action: "restore_import", ...args, plan: change.plan}, () => {
+                                        history.destroy();
+                                        showMessage(lang.rollbackCompleted);
+                                    });
+                                });
+                            });
+                        });
+                    }
+                    continue;
+                }
+                const button = document.createElement("button");
+                button.textContent = lang.importArchive;
+                button.className = "b3-button b3-button--outline";
+                row.append(button);
+                button.onclick = () => fetchPost("/api/import/archiveNotebookImport", {notebook: r.notebook}, preview => {
+                    confirmDialog(lang.importArchive, `${escapeHtml(r.name)}<br>${lang.importArchiveHint}`, () => {
+                        fetchPost("/api/import/archiveNotebookImport", {notebook: r.notebook, plan: preview.data.plan}, () => {
+                            history.destroy();
+                            dialog.destroy();
+                            options.onContentImportComplete?.();
+                        });
+                    });
+                });
+            }
+        });
+    });
     dialog.element.querySelector('[data-type="notebook-export"]')?.addEventListener("click", async () => {
         const selected = await ipcRenderer.invoke(Constants.SCRIBLI_GET, {
             cmd: "showOpenDialog", properties: ["openFile"],
-            filters: [{name: window.scribli.languages.importNotebookExport, extensions: ["zip", "html", "htm", "enex", "apkg"]}],
+            filters: [{name: window.scribli.languages.importNotebookExport, extensions: ["zip", "canvas", "one", "onepkg", "html", "htm", "mht", "mhtml", "enex", "apkg", "colpkg"]}],
         });
         if (!selected.filePaths?.length) return;
         dialog.destroy();

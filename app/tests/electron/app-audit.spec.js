@@ -1917,7 +1917,9 @@ test("Database presentation reviews per-view colors, numeric formats, stale chan
         await visibleEditor(page).locator(`.av[data-av-id="${id}"] [data-type=av-more]`).click({force: true});
         await page.locator(".av__panel [data-type=database-catalog]").click();
         const explorer = page.locator(".database-catalog");
-        const open = () => explorer.getByText("Field and view formatting", {exact: true}).click();
+        // The preview table has an identically named heading while Save is pending.
+        const formatting = explorer.getByRole("button", {name: "Field and view formatting", exact: true});
+        const open = () => formatting.click();
         await open();
         const before = await read();
         const cost = (operator, content) => ({column: keyID, operator, value: {type: "number", number: {content, isNotEmpty: true}}});
@@ -1961,7 +1963,7 @@ test("Database presentation reviews per-view colors, numeric formats, stale chan
         await explorer.getByLabel("Number format").selectOption("USD");
         await explorer.getByText("Preview changes", {exact: true}).click();
         await explorer.getByText("Save", {exact: true}).click();
-        await expect(explorer.getByText("Field and view formatting", {exact: true})).toBeVisible();
+        await expect(formatting).toBeVisible();
         expect((await read()).fields.find(f => f.id === keyID).numberFormat).toBe("USD");
         expect((await render(table)).cells.find(cell => cell.keyID === keyID)).toMatchObject({typed: 0, value: "$0.00"});
     } finally {
@@ -2516,22 +2518,229 @@ test("Table import creates a reviewed child database and binds approvals to actu
             return (await client("apply_kit", {kit: input, revision: checked.revision, plan: checked.kit.plan})).kit.impact[0].database;
         };
         const childID = await install(linked);
+        const xl = path.join(scribli.artifactDir, "xl");
+        fs.mkdirSync(path.join(xl, "_rels"), {recursive: true});
+        fs.mkdirSync(path.join(xl, "worksheets"));
+        fs.writeFileSync(path.join(xl, "workbook.xml"), "<workbook><sheets><sheet name='Blank' id='a'/><sheet name='Orders' id='b'/></sheets></workbook>");
+        fs.writeFileSync(path.join(xl, "_rels", "workbook.xml.rels"), "<Relationships><Relationship Id='a' Target='worksheets/a.xml'/><Relationship Id='b' Target='worksheets/b.xml'/></Relationships>");
+        fs.writeFileSync(path.join(xl, "worksheets", "a.xml"), "<worksheet><sheetData/></worksheet>");
+        fs.writeFileSync(path.join(xl, "styles.xml"), "<styleSheet><cellXfs><xf numFmtId='0'/><xf numFmtId='10'/><xf numFmtId='22'/></cellXfs></styleSheet>");
+        fs.writeFileSync(path.join(xl, "worksheets", "b.xml"), `<worksheet><sheetData>
+            <row>${["Name", "Units", "Total", "Share", "Meeting", "Combined", "Discount", "Running total"].map(h => `<c t="inlineStr"><is><t>${h}</t></is></c>`).join("")}</row>
+            <row><c t="inlineStr"><is><t>Parts</t></is></c><c r="B2"><v>3</v></c><c r="C2"><f t="shared" si="0">B2*4</f><v>12</v></c>
+            <c r="D2" s="1"><v>0.25</v></c><c r="E2" s="2"><v>45292.5</v></c><c r="F2"><f>SUM(B2:C2)</f><v>15</v></c>
+            <c r="G2"><f>IF(AND(B2>4,C2>15),ROUND(PRODUCT(SUM(B2:C2),12.5%),2),0)</f><v>0</v></c><c r="H2"><f>SUM($B$2:B2)</f><v>3</v></c></row>
+            <row><c t="inlineStr"><is><t>Labor</t></is></c><c r="B3"><v>2</v></c><c r="C3"><f t="shared" si="0"/><v>8</v></c>
+            <c r="D3" s="1"><v>0.75</v></c><c r="E3" s="2"><v>45293.5</v></c><c r="F3"><f>SUM(B3:C3)</f><v>10</v></c>
+            <c r="G3"><f>IF(AND(B3>4,C3>15),ROUND(PRODUCT(SUM(B3:C3),12.5%),2),0)</f><v>0</v></c><c r="H3"><f>SUM($B$2:B3)</f><v>5</v></c></row>
+            </sheetData></worksheet>`);
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath xl -DestinationPath sheet.zip"], {cwd: scribli.artifactDir});
+        const workbook = {format: "xlsx", allTables: true, data: fs.readFileSync(path.join(scribli.artifactDir, "sheet.zip")).toString("base64")};
+        const inspection = await client("preview_kit", {kit: {import: {...workbook, inspect: true}}});
+        expect(inspection.kit.import.tables[0].cachedColumns).toEqual([7]);
+        expect(inspection.kit.import.tables[0].formulas.map(f => f.column)).toEqual([2, 5, 6]);
+        const spreadsheet = await install({newDocument: "Calculated workbook", import: {...workbook, liveFormulas: true}});
+        const calculated = (await db("describe", {id: spreadsheet, includeItems: true})).database;
+        const units = calculated.fields.find(f => f.name === "Units").id;
+        expect(calculated.fields.find(f => f.name === "Total").scribliFormula).toContain(units);
+        expect(calculated.fields.find(f => f.name === "Share").numberFormat).toBe("percent");
+        expect(calculated.fields.find(f => f.name === "Meeting").type).toBe("date");
+        expect(calculated.fields.find(f => f.name === "Combined").scribliFormula).toContain(units);
+        expect(calculated.fields.find(f => f.name === "Discount").scribliFormula).toContain(units);
+        await db("item_update", {id: spreadsheet, itemID: calculated.items[0].id, keyID: units, value: JSON.stringify({type: "number", number: {content: 7, isNotEmpty: true}})});
+        const update = await api("/api/av/renderAttributeView", {id: spreadsheet});
+        expect(update.view.rows[0].cells.some(c => c.value?.number?.content === 28)).toBe(true);
+        expect(update.view.rows[0].cells.some(c => c.value?.number?.content === 35)).toBe(true);
+        expect(update.view.rows[0].cells.some(c => c.value?.number?.content === 4.38)).toBe(true);
+        expect(update.view.rows[0].cells.some(c => c.value?.number?.content === 3)).toBe(true);
+        expect(update.view.rows[1].cells.some(c => c.value?.number?.content === 10)).toBe(true);
+        const stream = {job: "a".repeat(64), part: 1, total: 3};
+        const streamed = await install({newDocument: "Streamed records", import: {format: "csv", data: "Name,Code\nFirst,001", stream}});
+        const progress = async () => (await db("describe", {id: streamed, includeItems: true})).database;
+        const original = await progress();
+        const part = {format: "csv", data: "Name,Code\nSecond,002", stream: {...stream, part: 2}};
+        const reviewPart = async (revision, transfer) => (await db("preview_cells", {id: streamed, batch: {revision, transfer}})).batch;
+        const mapping = (await reviewPart(original.revision, {...part, mode: "inspect"})).transfer;
+        expect(mapping.completed).toBe(1);
+        const next = {...part, mode: "append", fields: mapping.fields};
+        const repeated = {...next, data: "Name,Code\nFirst,001\nFirst,001\nSecond,002"};
+        expect((await reviewPart(original.revision, {...repeated, mode: "inspect", fields: undefined})).transfer.duplicates).toBe(2);
+        await expect(reviewPart(original.revision, repeated)).rejects.toThrow(/duplicate rows/);
+        const accepted = await reviewPart(original.revision, {...repeated, allowDuplicate: true});
+        expect(accepted.changes.length).toBeGreaterThan(0);
+        await expect(reviewPart(original.revision, {...next, stream: {...stream, part: 3}})).rejects.toThrow(/next unprocessed/);
+        const proposedPart = await reviewPart(original.revision, next);
+        await db("apply_cells", {id: streamed, batch: {revision: original.revision, transfer: next, plan: proposedPart.plan}});
+        const resumed = await progress();
+        expect(resumed.items).toHaveLength(2);
+        await expect(reviewPart(resumed.revision, next)).rejects.toThrow(/next unprocessed/);
+        const undoPart = {revision: resumed.revision, undo: true};
+        const undoPlan = (await db("preview_cells", {id: streamed, batch: undoPart})).batch.plan;
+        await db("apply_cells", {id: streamed, batch: {...undoPart, plan: undoPlan}});
+        expect((await progress()).revision).toBe(original.revision);
+        expect((await reviewPart(original.revision, {...part, mode: "inspect"})).transfer.duplicates || 0).toBe(0);
+        const appendPart = async (revision, transfer) => {
+            const {plan} = await reviewPart(revision, transfer);
+            return (await db("apply_cells", {id: streamed, batch: {revision, transfer, plan}})).batch.revision;
+        };
+        const secondJob = {job: "b".repeat(64), part: 1, total: 2};
+        const mid = await appendPart(original.revision, {...next, stream: secondJob});
+        const rollbackJob = (revision, job) => ({revision, undo: true, undoStream: job});
+        const partial = (await db("preview_cells", {id: streamed, batch: rollbackJob(mid, secondJob.job)})).batch;
+        const last = await appendPart(mid, {...next, stream: {...secondJob, part: 2}, data: "Name,Code\nThird,003"});
+        await expect(db("apply_cells", {id: streamed, batch: {...rollbackJob(last, secondJob.job), plan: partial.plan}})).rejects.toThrow();
+        await expect(db("preview_cells", {id: streamed, batch: rollbackJob(last, stream.job)})).rejects.toThrow(/chain/);
+        const all = rollbackJob(last, secondJob.job);
+        const checked = (await db("preview_cells", {id: streamed, batch: all})).batch;
+        expect(checked.changes.map(d => d.before)).toEqual(["Third", "Second"]);
+        await db("apply_cells", {id: streamed, batch: {...all, plan: checked.plan}});
+        expect((await progress()).revision).toBe(original.revision);
         const linkedSchema = (await db("describe", {id: childID})).database;
         expect(linkedSchema.fields.find(f => f.type === "relation").relation.avID).toBe(copy.kit.impact[0].database);
         await expect(db("preview_cells", {id: history[0].database, batch: {revision: history[0].revision, undo: true}})).rejects.toThrow(/references these imported rows/);
-        const board = {lists: [{id: "q", name: "Queue"}], cards: [{id: "alpha", idList: "q", name: "Test", due: "2027-01-02T00:00:00Z", labels: [{name: "Red"}]}],
-            checklists: [{idCard: "alpha", name: "Test steps", checkItems: [{name: "Confirm", state: "complete"}]}]};
+        const board = {lists: [{id: "q", name: "Queue", pos: 20}, {id: "empty", name: "Waiting", pos: 10}],
+            members: [{id: "lead", fullName: "Alex"}, {id: "reviewer", fullName: "Alex", username: "alex2"}],
+            customFields: [{id: "pts", name: "Points", type: "number"}, {id: "p", name: "Priority", type: "list",
+                options: [{id: "1", value: {text: "Urgent"}}, {id: "2", value: {text: "Later"}}]}],
+            actions: [{type: "commentCard", date: "2026-01-02", memberCreator: {fullName: "Alex"}, data: {card: {id: "alpha"}, text: "Keep this comment"}}],
+            cards: [{id: "alpha", idList: "q", name: "Test", due: "2027-01-02T00:00:00Z", labels: [{name: "Red"}],
+                customFieldItems: [{idCustomField: "pts", value: {number: "17"}}, {idCustomField: "p", idValue: "1"}]}],
+            checklists: [{idCard: "alpha", name: "Test steps", checkItems: [{id: "step", name: "Confirm", state: "complete", idMember: "reviewer", due: "2027-01-01T16:30:00Z"}]}]};
         const boardID = await install({newDocument: "Trello board", import: {format: "trello", data: JSON.stringify(board)}});
         const trello = (await db("describe", {id: boardID})).database;
         expect(trello.detached).toBe(2);
+        const members = trello.fields.find(f => f.name === "Members");
+        expect(members.type).toBe("mSelect");
+        expect(members.options.map(o => o.name)).toEqual(["Alex", "Alex (alex2)"]);
+        expect(trello.fields.find(f => f.name === "Points").type).toBe("number");
+        expect(trello.fields.find(f => f.name === "Priority").options.map(o => o.name)).toEqual(["Urgent", "Later"]);
+        expect(trello.fields.find(f => f.name === "List").options.map(o => o.name)).toEqual(["Waiting", "Queue", "Checklist"]);
+        expect(trello.views.find(v => v.layout === "calendar").dateKey).toBe(trello.fields.find(f => f.name === "Due").id);
+        const table = await api("/api/av/renderAttributeView", {id: boardID});
+        expect(JSON.stringify(table.view.rows)).toContain("Alex: Keep this comment");
+        const step = table.view.rows.find(row => row.cells.some(c => c.value?.text?.content === "step"));
+        expect(step.cells.some(c => c.value?.mSelect?.[0]?.content === "Alex (alex2)")).toBe(true);
+        expect(step.cells.some(c => c.value?.date?.content === Date.parse("2027-01-01T16:30:00Z"))).toBe(true);
         expect(trello.views.some(v => v.layout === "kanban")).toBe(true);
         const kanban = trello.views.find(v => v.layout === "kanban");
         const rendered = await api("/api/av/renderAttributeView", {id: boardID, viewID: kanban.id});
-        expect(JSON.stringify(rendered.view)).toContain("Queue");
+        const lanes = rendered.view.groups.map(g => g.groupValue.mSelect?.[0]?.content).filter(Boolean);
+        expect(lanes).toEqual(["Waiting", "Queue", "Checklist"]);
+        const grouped = {newDocument: "Project portfolio", import: {format: "csv", allTables: true, profile: "Portfolio",
+            tables: [{name: "Teams", data: "Name,Code\nAlpha,001\nBeta,002"}, {name: "Tasks", data: "Name,Teams,Days\nPlan,\"Alpha, Beta\",2",
+                columns: [{name: "Task", type: "title"}, {name: "Owners", type: "mSelect"}, {name: "Duration", type: "number"}]}],
+            relations: [{from: "Tasks", columns: ["Teams"], to: "Teams", keys: ["Name"], multiple: true}]}};
+        const proposed = await client("preview_kit", {kit: grouped});
+        const approve = input => client("apply_kit", {kit: input, revision: proposed.revision, plan: proposed.kit.plan});
+        const changed = structuredClone(grouped);
+        changed.import.tables[0].data = changed.import.tables[0].data.replace("001", "003");
+        await expect(approve(changed)).rejects.toThrow(/preview changed/);
+        const renamed = structuredClone(grouped);
+        renamed.import.tables[1].columns[2].name = "Weeks";
+        await expect(approve(renamed)).rejects.toThrow(/preview changed/);
+        const created = (await approve(grouped)).kit;
+        const [teams, tasks] = created.impact.map(t => t.database);
+        const inspectGroup = async id => (await db("describe", {id, includeItems: true})).database;
+        const teamInfo = await inspectGroup(teams);
+        const taskInfo = await inspectGroup(tasks);
+        expect(taskInfo.fields.find(f => f.name === "Duration").type).toBe("number");
+        expect(taskInfo.fields.find(f => f.name === "Owners").options.map(o => o.name)).toEqual(["Alpha", "Beta"]);
+        const portfolio = (await client("preview_kit", {kit: {importHistory: true}})).kit.history.filter(h => h.profile === "Portfolio");
+        expect(portfolio).toHaveLength(2);
+        expect(portfolio.find(h => h.database === tasks).columns[2]).toMatchObject({name: "Duration", type: "number"});
+        const forward = taskInfo.fields.find(f => f.type === "relation");
+        const reverse = teamInfo.fields.find(f => f.type === "relation");
+        expect(forward.relation.backKeyID).toBe(reverse.id);
+        expect(reverse.relation.backKeyID).toBe(forward.id);
+        const taskRows = (await api("/api/av/renderAttributeView", {id: tasks})).view.rows;
+        expect(JSON.stringify(taskRows)).toContain(teamInfo.items[0].id);
+        expect(JSON.stringify(taskRows)).toContain(teamInfo.items[1].id);
+        const undoGroup = {rollbackImport: created.document};
+        const checkUndo = await client("preview_kit", {kit: undoGroup});
+        expect(checkUndo.kit.impact.map(t => t.records)).toEqual([2, 1]);
+        const clearGroup = () => client("apply_kit", {kit: undoGroup, revision: checkUndo.revision, plan: checkUndo.kit.plan});
+        await clearGroup();
+        await expect(clearGroup()).rejects.toThrow();
+        for (const id of [teams, tasks]) {
+            const empty = await inspectGroup(id);
+            expect(empty.items || []).toHaveLength(0);
+            expect(empty.fields.some(f => f.type === "relation")).toBe(true);
+        }
         const batch = {revision: history.find(r => r.database === id).revision, undo: true};
         const rollback = (await db("preview_cells", {id, batch})).batch;
         await db("apply_cells", {id, batch: {...batch, plan: rollback.plan}});
-        expect((await db("describe", {id})).database.items || []).toHaveLength(0);
+        expect((await inspectGroup(id)).items || []).toHaveLength(0);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("SQLite group maps circular foreign keys and keeps an empty table through rollback", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, artifactDir} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        const host = await createDoc(scribli, "Group landing", "Drop here");
+        await openDoc(scribli, host, "Group landing");
+        const file = path.join(artifactDir, "Portfolio.sqlite");
+        const {DatabaseSync} = require("node:sqlite");
+        const database = new DatabaseSync(file);
+        database.exec(`PRAGMA foreign_keys=OFF; CREATE TABLE teams(code INTEGER PRIMARY KEY, lead TEXT REFERENCES people);
+            CREATE TABLE people(name TEXT COLLATE NOCASE PRIMARY KEY, team TEXT REFERENCES teams);
+            CREATE TABLE inventory(code TEXT, qty INTEGER);
+            INSERT INTO teams VALUES(1,'JANE'); INSERT INTO people VALUES('Jane','001')`);
+        database.close();
+        const drop = await page.evaluateHandle(bytes => {
+            const dt = new DataTransfer();
+            dt.items.add(new File([Uint8Array.from(bytes)], "Portfolio.sqlite"));
+            return dt;
+        }, Array.from(fs.readFileSync(file)));
+        await visibleEditor(page).locator("[data-type=NodeParagraph]").first().dispatchEvent("drop", {dataTransfer: drop});
+        const wizard = page.locator(".table-import");
+        await wizard.getByText("Import related tables together").click();
+        await wizard.locator("input[multiple]").setInputFiles([
+            {name: "Teams.csv", mimeType: "text/csv", buffer: Buffer.from("Name,Code\nAlpha,001\nBeta,002")},
+            {name: "Tasks.csv", mimeType: "text/csv", buffer: Buffer.from("Name,Teams,Days\nPlan,\"Alpha, Beta\",2")},
+        ]);
+        await wizard.getByText("Map CSV files", {exact: true}).click();
+        await expect(wizard.getByLabel("Teams / Destination column 2")).toHaveValue("text");
+        await expect(wizard.getByLabel("Tasks / Destination column 3")).toHaveValue("number");
+        await wizard.getByLabel("Tasks / Destination column 2").selectOption("mSelect");
+        await wizard.getByLabel("Tasks / New field name 2").fill("Owners");
+        await wizard.getByText("Preview changes").click();
+        await expect(wizard.getByText("Tasks.Teams -> Teams.Name")).toBeVisible();
+        await expect(wizard.getByText("Import (3)")).toBeVisible();
+        await wizard.getByLabel("Tasks / New field name 2").fill("Assignees");
+        await expect(wizard.getByText("Import (3)")).toHaveCount(0);
+        await wizard.getByText("Map all SQLite tables").click();
+        await expect(wizard.getByText("teams.lead -> people.name")).toBeVisible();
+        await wizard.getByText("Preview changes").click();
+        const applied = page.waitForResponse(r => r.url().endsWith("/api/knowledge/desktop") && r.request().postDataJSON().action === "apply_kit");
+        await wizard.getByText("Import (2)").click();
+        const result = await (await applied).json();
+        expect(result.code, result.msg).toBe(0);
+        const {notebook} = result.data;
+        const {impact, document} = result.data.kit;
+        expect(impact.map(t => t.records)).toEqual([0, 1, 1]);
+        const tableRows = async index => (await scribli.api("/api/av/renderAttributeView", {id: impact[index].database})).view.rows;
+        const [person] = await tableRows(1);
+        const [team] = await tableRows(2);
+        const peers = row => row.cells.filter(cell => cell.value?.relation).map(cell => cell.value.relation.blockIDs);
+        expect(peers(person)).toEqual([[team.id], [team.id]]);
+        expect(peers(team)).toEqual([[person.id], [person.id]]);
+        expect(person.cells.some(cell => cell.value?.block?.content === "001" || cell.value?.text?.content === "001")).toBe(true);
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const kit = {rollbackImport: document};
+        const preview = await client("preview_kit", {kit});
+        await client("apply_kit", {kit, revision: preview.revision, plan: preview.kit.plan});
+        const db = await branchClient(page, {notebook}, "database");
+        const inventory = (await db("describe", {id: impact[0].database, includeItems: true})).database;
+        expect(await tableRows(1)).toHaveLength(0);
+        expect(await tableRows(2)).toHaveLength(0);
+        expect(inventory.fields.map(f => f.name)).toEqual(expect.arrayContaining(["code", "qty"]));
+        expect(inventory.fields.find(f => f.name === "qty").type).toBe("number");
+        expect(inventory.items || []).toHaveLength(0);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -2543,7 +2752,7 @@ test("Notebook migration publishes ENEX attachments and installs an Anki deck", 
     const {api, page, artifactDir} = scribli;
     try {
         await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
-        const run = async (localPath, name) => {
+        const run = async (localPath, name, repeated = false) => {
             const {taskID} = await api("/api/import/startObsidianVaultAnalysis", {localPath});
             const wait = async stage => {
                 let task;
@@ -2556,14 +2765,166 @@ test("Notebook migration publishes ENEX attachments and installs an Anki deck", 
             };
             const review = await wait("ready");
             expect(review.analysis.export).toBe(true);
-            await api("/api/import/startObsidianVaultImport", {taskID, notebookName: name});
+            if (name === "Evernote stack") expect(review.analysis.evernoteBooks).toEqual(["Work/Meetings", "Work/Projects"]);
+            if (repeated) {
+                expect(review.analysis.previousImports).toContain("OneNote lesson");
+                await expect(api("/api/import/startObsidianVaultImport", {taskID, notebookName: name})).rejects.toThrow(/repeated/);
+            }
+            await api("/api/import/startObsidianVaultImport", {taskID, notebookName: name, allowDuplicate: repeated});
             return (await wait("completed")).result;
         };
+        const mht = path.join(artifactDir, "Lesson.mht");
+        fs.writeFileSync(mht, ["Content-Type: multipart/related; boundary=web", "", "--web", "Content-Type: text/html; charset=utf-8",
+            "Content-Location: file:///D:/Lesson.htm", "", "<p>Lesson</p><img src='cid:logo'><a href='Notes.htm'>Notes</a>",
+            "--web", "Content-Type: image/png", "Content-ID: <logo>", "Content-Location: diagram.png", "Content-Transfer-Encoding: base64", "", "YWJj",
+            "--web", "Content-Type: text/html", "Content-Location: Notes.htm", "", "<p>Second page</p>", "--web--", ""].join("\r\n"));
+        expect(await run(mht, "OneNote lesson")).toMatchObject({markdownCount: 2, importedAttachmentCount: 1, convertedLinkCount: 2, preservedUnresolvedCount: 0});
+        expect((await run(mht, "OneNote copy", true)).markdownCount).toBe(2);
+        const htmlExport = path.join(artifactDir, "Tasks.htm");
+        fs.writeFileSync(htmlExport, Buffer.from("\ufeff<p>R\u00e9sum\u00e9</p><p><input type='checkbox' checked>Review</p><img src='data:image/png;base64,YWJj'><object data='data:application/pdf;base64,ZGVm'></object>", "utf16le"));
+        const htmlNotes = await run(htmlExport, "Standalone notes");
+        expect(htmlNotes).toMatchObject({markdownCount: 1, importedAttachmentCount: 2, convertedLinkCount: 2, preservedUnresolvedCount: 0});
+        const htmlDir = path.join(scribli.workspace, "data", htmlNotes.notebookID);
+        const editable = fs.readdirSync(htmlDir, {recursive: true}).filter(f => f.endsWith(".sy"))
+            .map(f => fs.readFileSync(path.join(htmlDir, f), "utf8")).find(raw => JSON.parse(raw).Properties.title === "Tasks");
+        expect(editable).toContain("R\u00e9sum\u00e9");
+        expect(editable).toContain("NodeTaskListItemMarker");
+        expect(editable).not.toContain("base64,");
+        if (process.env.SCRIBLI_ONE_FIXTURE) {
+            // onenote.rs parser sample "New Section 1.one", not part of our distribution.
+            const one = path.join(artifactDir, "Section.one");
+            fs.copyFileSync(process.env.SCRIBLI_ONE_FIXTURE, one);
+            const pkg = path.join(artifactDir, "Course.onepkg");
+            await promisify(execFile)("makecab.exe", [one, pkg]);
+            for (const input of [one, pkg]) {
+                const importedSection = await run(input, `Native ${path.extname(input).slice(1)}`);
+                expect(importedSection).toMatchObject({markdownCount: 1, importedAttachmentCount: 2});
+                const dir = path.join(scribli.workspace, "data", importedSection.notebookID);
+                const pageData = fs.readdirSync(dir, {recursive: true}).filter(f => f.endsWith(".sy"))
+                    .map(f => fs.readFileSync(path.join(dir, f), "utf8")).find(raw => JSON.parse(raw).Properties.title === "Test Page");
+                expect(pageData).toContain("ABCDEF");
+                expect(pageData).toContain("NodeTable");
+                expect(pageData).toContain("https://example.com");
+                expect(pageData).toContain("strong");
+                expect(pageData).not.toContain("HYPERLINK");
+                expect(pageData).toContain(".jpg");
+                expect(pageData).toContain(".svg");
+                expect(pageData).not.toContain("media/one-");
+                const receipt = JSON.parse(fs.readFileSync(path.join(dir, ".scribli", "import.json"), "utf8"));
+                const [layoutID] = Object.keys(receipt.layouts);
+                expect(pageData).toContain(layoutID);
+                const layout = await getCanvas(scribli, layoutID);
+                expect(layout.scribli.title).toBe("Test Page");
+                expect(layout.nodes.some(n => n.text?.includes("ABCDEF") && n.x === 48 && n.height > 100)).toBe(true);
+                expect(layout.nodes.some(n => n.file?.startsWith("assets/") && n.file.endsWith(".svg"))).toBe(true);
+                const handwriting = layout.nodes.find(n => n.scribli?.kind === "ink");
+                expect(handwriting.scribli.ink.strokes.length).toBeGreaterThan(0);
+                expect(handwriting.scribli.ink.strokes[0].points.length).toBeGreaterThan(3);
+                expect(JSON.stringify(layout)).not.toContain("media/one-");
+                const archiveRequest = {notebook: importedSection.notebookID};
+                await api("/api/import/archiveNotebookImport", archiveRequest);
+                await api("/api/canvas/call", {action: "add_node", id: layoutID, node: {type: "text", text: "Edited layout"}});
+                await expect(api("/api/import/archiveNotebookImport", archiveRequest)).rejects.toThrow(/Canvas changed/);
+            }
+        }
+        if (process.env.SCRIBLI_ONE_LINK_FIXTURE) {
+            const links = path.join(artifactDir, "Links.one");
+            fs.copyFileSync(process.env.SCRIBLI_ONE_LINK_FIXTURE, links);
+            const linkBook = await run(links, "Multilingual links");
+            const dir = path.join(scribli.workspace, "data", linkBook.notebookID);
+            const pages = fs.readdirSync(dir, {recursive: true}).filter(f => f.endsWith(".sy"))
+                .map(f => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+            const local = pages.find(doc => doc.Properties.title === "\u98ce\u666f");
+            const source = JSON.stringify(pages.find(doc => doc.Properties.title.includes("Web view")));
+            expect(source).not.toContain("HYPERLINK");
+            expect(source.split(local.ID)).toHaveLength(3);
+            expect(source).toContain("block-ref");
+            expect(JSON.stringify(pages)).toContain("https://zh.wikipedia.org/");
+            expect(JSON.stringify(pages)).toContain("88D803A5");
+        }
+        if (process.env.SCRIBLI_INK_FIXTURE) {
+            const ink = path.join(artifactDir, "Handwriting.one");
+            fs.copyFileSync(process.env.SCRIBLI_INK_FIXTURE, ink);
+            const inkBook = await run(ink, "Handwritten pages");
+            const dir = path.join(scribli.workspace, "data", inkBook.notebookID);
+            const pages = fs.readdirSync(dir, {recursive: true}).filter(f => f.endsWith(".sy"))
+                .map(f => fs.readFileSync(path.join(dir, f), "utf8"));
+            const written = pages.find(raw => raw.includes("Hello World"));
+            expect(written.match(/\.svg/g)).toHaveLength(1);
+            expect(written).toContain(".jpg");
+            const original = createHash("sha256").update(written).digest("hex");
+            const boards = JSON.parse(fs.readFileSync(path.join(dir, ".scribli", "import.json"), "utf8")).layouts;
+            const boardID = Object.keys(boards).find(key => written.includes(key));
+            const canvas = await branchClient(page, {}, "canvas");
+            const snapshot = await canvas("get", {id: boardID});
+            const inkNode = snapshot.canvas.nodes.find(n => n.scribli?.kind === "ink");
+            const source = path.join(scribli.workspace, "data", inkNode.file);
+            const svg = fs.readFileSync(source);
+            const strokes = inkNode.scribli.ink.strokes;
+            expect(strokes.length).toBeGreaterThan(60);
+            const update = () => canvas("update", {id: boardID, revision: snapshot.revision, canvas: snapshot.canvas});
+            strokes.push(strokes[0]);
+            await expect(update()).rejects.toThrow(/stroke/);
+            strokes.pop();
+            strokes[0].color = "#164177";
+            await update();
+            const edited = await getCanvas(scribli, boardID);
+            expect(edited.nodes.find(n => n.id === inkNode.id).scribli.ink.strokes[0].color).toBe("#164177");
+            expect(fs.readFileSync(source).equals(svg)).toBe(true);
+            const saved = fs.readdirSync(dir, {recursive: true}).find(f => f.endsWith(`${JSON.parse(written).ID}.sy`));
+            expect(createHash("sha256").update(fs.readFileSync(path.join(dir, saved))).digest("hex")).toBe(original);
+            expect(pages.some(raw => JSON.parse(raw).Properties.title === "Test Page (2)")).toBe(true);
+        }
         const enex = path.join(artifactDir, "sample.enex");
         fs.writeFileSync(enex, "<en-export><note><title>Archive</title><content><![CDATA[<en-note><div>Saved note</div><en-media type=\"image/png\" hash=\"900150983cd24fb0d6963f7d28e17f72\"/></en-note>]]></content><resource><data>YWJj</data><mime>image/png</mime></resource></note></en-export>");
-        expect((await run(enex, "Evernote test")).importedAttachmentCount).toBe(1);
+        const guid = "12345678-1234-4321-a321-123456789abc";
+        fs.writeFileSync(enex, fs.readFileSync(enex, "utf8")
+            .replace("Saved note", `<a href="evernote:///view/37/s1/${guid}/${guid}/">Saved note</a>`)
+            .replace("<resource>", "<tag>Ideas</tag><tag>Draft</tag><note-attributes><author>Ada</author><reminder-time>20280203T120000Z</reminder-time></note-attributes><resource>")
+            .replace("</en-export>", `<note><title>Reference</title><guid>${guid}</guid><content><![CDATA[<en-note>Related page</en-note>]]></content></note></en-export>`));
+        const evernote = await run(enex, "Evernote test");
+        expect(evernote.importedAttachmentCount).toBe(1);
+        expect(evernote.convertedLinkCount).toBe(2);
+        const properties = async notebook => (await api("/api/knowledge/call", {notebook, action: "preview_kit", kit: {importHistory: true}})).kit.history;
+        const reminder = (await properties(evernote.notebookID))[0];
+        const reminderDB = (await api("/api/knowledge/call", {notebook: evernote.notebookID, action: "describe_database", object: `database:${reminder.database}`})).database;
+        expect(reminderDB.views.some(v => v.layout === "calendar")).toBe(true);
+        expect(reminderDB.fields.find(f => f.name === "Done").type).toBe("checkbox");
+        expect(reminderDB.fields.find(f => f.name === "Tags").type).toBe("mSelect");
+        const meetings = await api("/api/av/renderAttributeView", {id: reminder.database});
+        expect(meetings.view.rows.flatMap(row => row.cells).some(cell => cell.value?.date?.content === Date.parse("2028-02-03T12:00:00Z") && !cell.value.date.isNotTime)).toBe(true);
+        const work = path.join(artifactDir, "Work");
+        fs.mkdirSync(work);
+        const [projectNote, meetingNote] = fs.readFileSync(enex, "utf8").split("</note><note>");
+        fs.writeFileSync(path.join(work, "Projects.enex"), `${projectNote}</note></en-export>`);
+        const recognition = Buffer.from('<recoIndex><item><t w="10">Miss</t><t w="98">Legible</t></item></recoIndex>').toString("base64");
+        fs.writeFileSync(path.join(work, "Meetings.enex"), `<en-export><note>${meetingNote.replace("Reference", "Archive").replace("</note>",
+            `<resource><data>ZGVm</data><mime>image/png</mime><recognition>${recognition}</recognition></resource></note>`)}`);
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath Work -DestinationPath books.zip"], {cwd: artifactDir});
+        const books = await run(path.join(artifactDir, "books.zip"), "Evernote stack");
+        expect(books).toMatchObject({markdownCount: 2, importedAttachmentCount: 4, convertedLinkCount: 3});
+        const stackRoot = path.join(scribli.workspace, "data", books.notebookID);
+        const pages = fs.readdirSync(stackRoot, {recursive: true}).filter(f => f.endsWith(".sy"))
+            .map(f => JSON.parse(fs.readFileSync(path.join(stackRoot, f), "utf8")));
+        const notes = pages.filter(d => d.Properties.title === "Archive");
+        expect(notes).toHaveLength(2);
+        const related = notes.find(d => JSON.stringify(d).includes("Related page"));
+        expect(JSON.stringify(related)).toContain("Legible");
+        expect(JSON.stringify(related)).not.toContain("Miss");
+        const project = notes.find(d => d !== related);
+        expect(JSON.stringify(project)).toContain(related.ID);
+        expect(JSON.stringify(project)).not.toContain("evernote:///");
+        for (const doc of notes) {
+            const file = JSON.stringify(doc).match(/assets\/[^"\\]+\.png/)[0];
+            expect(fs.readFileSync(path.join(scribli.workspace, "data", file), "utf8")).toBe(doc === related ? "def" : "abc");
+        }
+        const [index] = await properties(books.notebookID);
+        const stackDB = (await api("/api/knowledge/call", {notebook: books.notebookID, action: "describe_database", object: `database:${index.database}`})).database;
+        expect(stackDB.fields.map(field => field.name)).toEqual(expect.arrayContaining(["Evernote stack", "Evernote notebook"]));
+        expect(stackDB.views.some(v => v.layout === "calendar")).toBe(true);
+        await api("/api/import/archiveNotebookImport", {notebook: books.notebookID});
         fs.mkdirSync(path.join(artifactDir, "Notes"));
-        fs.writeFileSync(path.join(artifactDir, "Notes", "Projects.csv"), "Title,Code\nNew,0003\nDone,0004");
+        fs.writeFileSync(path.join(artifactDir, "Notes", "Projects.csv"), "Title,Code,Cost,Assigned,Deadline\nNew,0003,3.75,true,2028-03-01\nDone,0004,0,false,2028-03-02");
         fs.writeFileSync(path.join(artifactDir, "Notes", "Index.md"), "[Projects](Projects.csv)");
         await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath Notes -DestinationPath notes.zip"], {cwd: artifactDir});
         const archive = await run(path.join(artifactDir, "notes.zip"), "Notion export");
@@ -2571,18 +2932,156 @@ test("Notebook migration publishes ENEX attachments and installs an Anki deck", 
         expect(ledger.kit.history[0]).toMatchObject({name: "Projects", rows: 2});
         const native = await api("/api/av/renderAttributeView", {id: ledger.kit.history[0].database});
         expect(JSON.stringify(native.view.rows)).toContain("0003");
+        const checkColumns = async (notebook, database) => {
+            const {fields} = (await api("/api/knowledge/call", {notebook, action: "describe_database", object: `database:${database}`})).database;
+            expect(Object.fromEntries(fields.map(f => [f.name, f.type]))).toMatchObject({
+                Code: "text", Cost: "number", Assigned: "checkbox", Deadline: "date",
+            });
+        };
+        await checkColumns(archive.notebookID, ledger.kit.history[0].database);
+        const team = "11111111111111111111111111111111";
+        fs.mkdirSync(path.join(artifactDir, "Notes", "Projects"));
+        fs.writeFileSync(path.join(artifactDir, "Notes", "Projects", `New ${team}.md`), "---\npriority: 3\npinned: false\ncode: '0001'\n---\n\nNew page");
+        fs.writeFileSync(path.join(artifactDir, "Notes", "Tasks.csv"), `Name,Project\nWrite,New (https://www.notion.so/New-${team})`);
+        const sourceView = path.join(artifactDir, "Notes", `Books ${"3".repeat(32)}`);
+        fs.writeFileSync(`${sourceView}_all.csv`, "Name,Code,Status\nAlpha,001,Read\nBeta,002,Waiting\nGamma,003,Waiting");
+        fs.writeFileSync(`${sourceView}.csv`, "Code,Name\n002,Beta");
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath Notes -DestinationPath linked.zip"], {cwd: artifactDir});
+        const linked = await run(path.join(artifactDir, "linked.zip"), "Linked export");
+        const history = await properties(linked.notebookID);
+        expect(history.filter(h => h.group)).toHaveLength(3);
+        const bookID = history.find(h => h.name === "Books").database;
+        const booksInfo = (await api("/api/knowledge/call", {notebook: linked.notebookID, action: "describe_database", object: `database:${bookID}`})).database;
+        const exportedView = booksInfo.views.find(view => view.name === "Exported view");
+        const visibleBooks = async () => (await api("/api/av/renderAttributeView", {id: bookID, viewID: exportedView.id})).view.rows;
+        const selectedBooks = await visibleBooks();
+        expect(selectedBooks).toHaveLength(1);
+        expect(JSON.stringify(selectedBooks)).toContain("002");
+        const allBooks = (await api("/api/av/renderAttributeView", {id: bookID})).view.rows;
+        expect(allBooks).toHaveLength(3);
+        const updateBook = await branchClient(page, {notebook: linked.notebookID}, "database");
+        const membership = booksInfo.fields.find(field => field.name === "In exported view");
+        const bookSchema = (await updateBook("describe", {id: bookID})).database;
+        const subset = bookSchema.views.find(view => view.id === exportedView.id);
+        expect(subset.hidden).toContain(booksInfo.fields.find(field => field.name === "Status").id);
+        expect(subset.hidden).not.toContain(booksInfo.fields.find(field => field.name === "Code").id);
+        await updateBook("item_update", {id: bookID, itemID: allBooks.find(row => JSON.stringify(row).includes("Gamma")).id,
+            keyID: membership.id, value: JSON.stringify({type: "checkbox", checkbox: {checked: true}})});
+        await expect.poll(async () => (await visibleBooks()).length).toBe(2);
+        await expect(api("/api/import/archiveNotebookImport", {notebook: linked.notebookID})).rejects.toThrow(/changed/);
+        const fields = history.find(h => h.name === "Note properties");
+        const catalog = (await api("/api/knowledge/call", {notebook: linked.notebookID, action: "describe_database", object: `database:${fields.database}`})).database;
+        expect(catalog.fields.find(f => f.name === "priority").type).toBe("number");
+        expect(catalog.fields.find(f => f.name === "pinned").type).toBe("checkbox");
+        expect(catalog.fields.find(f => f.name === "code").type).toBe("text");
+        const projects = history.find(h => h.name === "Projects");
+        await checkColumns(linked.notebookID, projects.database);
+        const projectRows = (await api("/api/av/renderAttributeView", {id: projects.database})).view.rows;
+        expect(JSON.stringify(projectRows)).toContain("scribli://blocks/");
+        const boardDir = path.join(artifactDir, "Board");
+        fs.mkdirSync(path.join(boardDir, "attachments", "photo"), {recursive: true});
+        fs.writeFileSync(path.join(boardDir, "attachments", "photo", "file.txt"), "Packaged attachment");
+        fs.writeFileSync(path.join(boardDir, "board.json"), JSON.stringify({name: "Local board", lists: [{id: "in", name: "Incoming"}],
+            cards: [{id: "test", idList: "in", name: "Read", attachments: [{id: "photo", name: "file.txt", url: "https://example.invalid/remote"}]}]}));
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath Board -DestinationPath board.zip"], {cwd: artifactDir});
+        const board = await run(path.join(artifactDir, "board.zip"), "Trello package");
+        expect(board.importedAttachmentCount).toBe(2);
+        const boardTable = (await properties(board.notebookID))[0];
+        expect(boardTable.name).toBe("Local board");
+        const boardRows = (await api("/api/av/renderAttributeView", {id: boardTable.database})).view.rows;
+        expect(JSON.stringify(boardRows)).toContain("scribli://blocks/");
+        const boardData = path.join(scribli.workspace, "data", board.notebookID);
+        expect(fs.readdirSync(boardData, {recursive: true}).filter(f => f.endsWith(".sy")).some(f =>
+            /assets\/file-[a-z0-9-]+\.txt/.test(fs.readFileSync(path.join(boardData, f), "utf8")))).toBe(true);
         const source = path.join(artifactDir, "collection.anki2");
         const {DatabaseSync} = require("node:sqlite");
         const database = new DatabaseSync(source);
         database.exec(`CREATE TABLE col(crt,decks);INSERT INTO col VALUES(1704067200,'{"1":{"name":"Course"}}');
-            CREATE TABLE cards(id,did,ord,queue,due,ivl,reps,lapses,nid);INSERT INTO cards VALUES(1,1,0,2,30,10,4,1,2);
+            CREATE TABLE cards(id,did,ord,queue,due,ivl,reps,lapses,nid,type,odid,odue,data);INSERT INTO cards VALUES(1,9,0,-1,-10,10,4,1,2,2,1,30,'{"s":7.8,"d":6.25}');
+            CREATE TABLE revlog(id,cid,ease,ivl,type);INSERT INTO revlog VALUES(1704100000000,1,1,-60,0),(1704200000000,1,3,2,1),(1704300000000,1,0,1,4),(1705800000000,1,4,10,1);
             CREATE TABLE notes(id,flds,tags);INSERT INTO notes VALUES(2,'Question'||char(31)||'Answer','quiz')`);
         database.close();
         const apkg = path.join(artifactDir, "course.apkg");
         await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath collection.anki2 -DestinationPath course.zip"], {cwd: artifactDir});
         fs.renameSync(path.join(artifactDir, "course.zip"), apkg);
         expect((await run(apkg, "Course notes")).markdownCount).toBe(1);
-        expect((await api("/api/riff/getRiffDecks")).find(d => d.name === "Course").size).toBe(1);
+        const course = (await api("/api/riff/getRiffDecks")).find(d => d.name === "Course");
+        expect(course.size).toBe(1);
+        const reviews = await api("/api/riff/study", {action: "history", deckID: course.id});
+        expect(reviews.reviews.map(r => r.rating)).toEqual([4, 3, 1]);
+        expect(reviews.reviews[0]).toMatchObject({reviewed: 1705800000, scheduledDays: 10});
+        const notebooks = await branchClient(page, {}, "notebook");
+        const imported = (await notebooks("imports")).imports;
+        const checkpoint = imported.find(r => r.cards === 1).studyBackup;
+        expect(checkpoint).toBeTruthy();
+        const snapshot = await api("/api/riff/study", {action: "preview_restore", backupID: checkpoint, revision: reviews.revision});
+        expect(snapshot.reviewDiff).toMatchObject({unchanged: 3, liveOnly: 0, backupOnly: 0});
+        const study = await branchClient(page, {deckID: course.id}, "study");
+        const paused = await study("cards");
+        expect(paused.cards[0].pausedUntil).toBe(-1);
+        expect(paused.decks.find(d => d.id === course.id).due).toBe(0);
+        const resume = {cardID: paused.cards[0].id, revision: paused.revision};
+        await expect(study("review", {cardID: resume.cardID, rating: 3, scheduleRevision: paused.cards[0].scheduleRevision})).rejects.toThrow(/paused/);
+        const resumePlan = await study("preview_resume", resume);
+        const resumed = await api("/api/riff/study", {action: "resume", deckID: course.id, ...resume, plan: resumePlan.plan});
+        expect(resumed.cards[0]).toMatchObject({due: paused.cards[0].due, reps: 4, reviews: 3});
+        expect(resumed.decks.find(d => d.id === course.id).due).toBe(1);
+        await expect(study("resume", {...resume, plan: resumePlan.plan})).rejects.toThrow(/changed/);
+        const pause = {...resume, revision: resumed.revision};
+        const pausedAgain = await study("pause", {...pause, plan: (await study("preview_pause", pause)).plan});
+        expect(pausedAgain.cards[0].pausedUntil).toBe(-1);
+        const recovery = await branchClient(page, {}, "study");
+        const scope = {importID: imported.find(r => r.cards === 1).notebook, backupID: checkpoint};
+        const otherDoc = await createDoc(scribli, "Later study", "Unrelated learning");
+        await openDoc(scribli, otherDoc, "Later study");
+        const otherBlock = await blockIDByText(page, "Unrelated learning");
+        await api("/api/riff/addRiffCards", {deckID: course.id, blockIDs: [otherBlock]});
+        const other = (await study("cards")).cards.find(c => c.blockID === otherBlock);
+        const rate = c => study("review", {cardID: c.id, rating: 3, scheduleRevision: c.scheduleRevision});
+        const reenable = {...resume, revision: (await study("cards")).revision};
+        const enabled = await study("resume", {...reenable, plan: (await study("preview_resume", reenable)).plan});
+        await rate(enabled.cards[0]);
+        const staleArgs = {...scope, revision: (await study("cards")).revision};
+        const staleScope = await recovery("preview_restore_import", staleArgs);
+        await rate(other);
+        await expect(recovery("restore_import", {...staleArgs, plan: staleScope.plan})).rejects.toThrow(/changed/);
+        const later = await study("cards", {cardID: other.id});
+        const args = {...scope, revision: later.revision};
+        await expect(recovery("preview_restore", {revision: args.revision, backupID: checkpoint})).rejects.toThrow(/membership/);
+        await expect(recovery("preview_restore_import", {...args, importID: archive.notebookID})).rejects.toThrow(/checkpoint/);
+        const scoped = await recovery("preview_restore_import", args);
+        expect(scoped.reviewDiff.liveOnly).toBe(1);
+        expect(scoped.reviewDiff.unchanged).toBe(3);
+        expect(scoped.changedSchedules).toBe(1);
+        const recovered = await api("/api/riff/study", {action: "restore_import", ...args, plan: scoped.plan});
+        expect(recovered.previous.revision).toBe(args.revision);
+        expect((await study("cards", {cardID: other.id})).cards).toEqual(later.cards);
+        expect((await study("history", {cardID: other.id})).reviews).toHaveLength(1);
+        expect((await study("cards", {cardID: resume.cardID})).cards[0]).toMatchObject({pausedUntil: -1, reviews: 3, reps: 4});
+        expect((await study("history", {cardID: resume.cardID})).reviews).toEqual(reviews.reviews);
+        const restoredScope = {...scope, revision: recovered.revision};
+        expect((await recovery("preview_restore_import", restoredScope)).reviewDiff).toEqual({liveOnly: 0, backupOnly: 0, changed: 0, unchanged: 3});
+        await api("/api/riff/removeRiffCards", {deckID: course.id, blockIDs: [paused.cards[0].blockID]});
+        await expect(recovery("preview_restore_import", {...scope, revision: (await study("cards")).revision})).rejects.toThrow(/membership/);
+        expect((await study("cards", {cardID: other.id})).cards).toEqual(later.cards);
+        expect(imported.find(r => r.notebook === archive.notebookID)).toMatchObject({format: "zip", tables: 1, incomplete: false});
+        await expect(notebooks("preview_import_archive", {id: imported.find(r => r.cards === 1).notebook})).rejects.toThrow(/study/);
+        const item = {id: books.notebookID};
+        const first = (await notebooks("preview_import_archive", item)).receipt;
+        const boardPreview = (await notebooks("preview_import_archive", {id: board.notebookID})).receipt;
+        const boardClient = await branchClient(page, {notebook: board.notebookID}, "database");
+        const details = (await boardClient("describe", {id: boardTable.database, includeItems: true})).database;
+        await boardClient("item_update", {id: boardTable.database, itemID: details.items[0].id,
+            keyID: details.fields.find(f => f.name === "Description").id, value: JSON.stringify({type: "text", text: {content: "Edited after review"}})});
+        await expect(notebooks("archive_import", {id: board.notebookID, plan: boardPreview.plan})).rejects.toThrow(/changed/);
+        await createDoc({...scribli, notebook: books.notebookID}, "Later work", "Do not archive this");
+        await expect(notebooks("archive_import", {...item, plan: first.plan})).rejects.toThrow();
+        const receipt = await api("/api/import/archiveNotebookImport", {notebook: archive.notebookID});
+        await notebooks("archive_import", {id: archive.notebookID, plan: receipt.plan});
+        const removed = (await notebooks("removed")).histories.flatMap(h => h.items).find(i => i.title === "Notion export");
+        const restore = (await notebooks("preview_restore", {historyPath: removed.path})).recovery;
+        expect(restore).toMatchObject({verified: true, occupied: false, notebook: archive.notebookID});
+        expect((await notebooks("imports")).imports.some(r => r.notebook === books.notebookID)).toBe(true);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -4383,7 +4882,7 @@ test("Notebook workspace opens the selected home, collection panels and private 
         await expect(workspace.getByLabel("Notebook home")).toHaveValue("dashboard");
         expect((await client("home")).workspace.home).toBe(other);
         await workspace.getByText("Save workspace", {exact: true}).click();
-        await expect(workspace.getByRole("status")).toHaveText("Workspace saved");
+        await expect(workspace.locator(':scope > [role="status"]')).toHaveText("Workspace saved");
         const restored = await client("workspace");
         expect(restored.history).toHaveLength(3);
         expect(restored.workspace.home).toBe("dashboard");
@@ -4790,6 +5289,105 @@ test("Knowledge type preview and assignment preserve explicit values and histori
     }
 });
 
+test("Anki collection prompts reveal hints and compare typed answers without rating", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {api, page, artifactDir} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        const {DatabaseSync} = require("node:sqlite");
+        const db = new DatabaseSync(path.join(artifactDir, "collection.anki2"));
+        db.exec(`CREATE TABLE col(crt,decks,models);
+            INSERT INTO col VALUES(1704067200,'{"1":{"name":"Places"}}','{"9":{"name":"Places","flds":[{"name":"City","ord":0},{"name":"Hint","ord":1}],"tmpls":[{"ord":0,"name":"Typing","qfmt":"Capital of Ireland? {{hint:Hint}} {{type:City}}","afmt":"{{FrontSide}}<br>{{type:City}}"}]}}');
+            CREATE TABLE cards(id,did,ord,queue,due,ivl,reps,lapses,nid);
+            INSERT INTO cards VALUES(1,1,0,0,1,0,0,0,2);
+            CREATE TABLE notes(id,mid,flds,tags);INSERT INTO notes VALUES(2,9,'<b>Dublin</b>'||char(31)||'River Liffey','places')`);
+        db.close();
+        const localPath = path.join(artifactDir, "places.colpkg");
+        await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Compress-Archive -LiteralPath collection.anki2 -DestinationPath places.zip"], {cwd: artifactDir});
+        fs.renameSync(path.join(artifactDir, "places.zip"), localPath);
+        const {taskID} = await api("/api/import/startObsidianVaultAnalysis", {localPath});
+        const task = () => api("/api/import/getObsidianVaultTask", {taskID});
+        await expect.poll(async () => (await task()).state).toBe("ready");
+        expect((await task()).analysis).toMatchObject({studyTyped: 1, studyHints: 1});
+        await api("/api/import/startObsidianVaultImport", {taskID, notebookName: "Study collection"});
+        await expect.poll(async () => (await task()).state).toBe("completed");
+        const deck = (await api("/api/riff/getRiffDecks")).find(d => d.name === "Places");
+        const study = await branchClient(page, {deckID: deck.id}, "study");
+        const initial = await study("cards");
+        const attrs = await api("/api/attr/getBlockAttrs", {id: initial.cards[0].blockID});
+        expect(JSON.parse(Buffer.from(attrs["custom-study-prompt"], "base64").toString())).toEqual({answer: "Dublin", hints: ["River Liffey"]});
+        const rpc = await mcpSession(page);
+        const readPrompt = async () => (await rpc("tools/call", {name: "attr", arguments: {action: "get", id: initial.cards[0].blockID}})).content[0].text;
+        await expect.poll(readPrompt).toContain(attrs["custom-study-prompt"]);
+        await page.keyboard.press("Escape");
+        await page.locator("#barWorkspace").click();
+        await page.locator(".b3-menu__item[data-id=riffCard]:visible").hover();
+        await page.locator(".b3-menu__item[data-id=spaceRepetition]:visible").click();
+        await page.locator('[data-key="dialog-opencard"] [data-type=filter]').click();
+        await page.locator(".b3-menu__item:visible").getByText("Places", {exact: true}).click();
+        const prompt = page.locator(".card__prompt:visible");
+        const input = prompt.getByLabel("Type your answer");
+        await expect(input).toBeVisible();
+        const cardID = initial.cards[0].id;
+        const read = () => study("prompt", {cardID});
+        const original = await read();
+        expect(original.prompt).toEqual({answer: "Dublin", hints: ["River Liffey"]});
+        const stale = {action: "clear_prompt", cardID, deckID: deck.id, promptRevision: original.promptRevision};
+        await api("/api/attr/setBlockAttrs", {id: initial.cards[0].blockID, attrs: {"custom-study-test": "preserve"}});
+        await expect(api("/api/riff/study", stale)).rejects.toThrow(/source changed/);
+        const fresh = await read();
+        await expect(study("set_prompt", {cardID, promptRevision: fresh.promptRevision, prompt: {hints: [" "]}})).rejects.toThrow(/hints must/);
+        await page.getByText("Edit answer and hints", {exact: true}).click();
+        const editor = page.locator("[data-study-editor]");
+        const expected = editor.getByLabel("Expected answer");
+        await expect(expected).toHaveValue("Dublin");
+        const changed = await study("set_prompt", {cardID, promptRevision: fresh.promptRevision, prompt: {answer: "Baile \u00c1tha Cliath"}});
+        await expected.fill("Old draft");
+        await page.locator('[data-prompt="save"]').click();
+        await expect(editor.getByRole("status")).toContainText("source changed");
+        await expect(expected).toHaveValue("Old draft");
+        await page.locator('[data-prompt="reload"]').click();
+        await expect(expected).toHaveValue(changed.prompt.answer);
+        await expected.fill("Dublin");
+        await editor.locator("textarea").fill("River Liffey\nLeinster");
+        await page.locator('[data-prompt="save"]').click();
+        await expect(editor).toHaveCount(0);
+        const saved = await read();
+        expect(saved.prompt).toEqual({answer: "Dublin", hints: ["River Liffey", "Leinster"]});
+        await expect(prompt.locator("details")).toHaveCount(2);
+        const cleared = await api("/api/riff/study", {action: "clear_prompt", cardID, deckID: deck.id, promptRevision: saved.promptRevision});
+        expect((await read()).prompt).toEqual({});
+        await expect(study("set_prompt", {cardID, promptRevision: saved.promptRevision, prompt: original.prompt})).rejects.toThrow(/source changed/);
+        await study("set_prompt", {cardID, promptRevision: cleared.promptRevision, prompt: original.prompt});
+        await page.locator('[data-key="dialog-opencard"] [data-type=filter]').click();
+        await page.locator(".b3-menu__item:visible").getByText("Places", {exact: true}).click();
+        await expect(prompt.locator("details")).toHaveCount(1);
+        await expect(prompt.locator("details")).not.toHaveAttribute("open");
+        await prompt.getByText("Show hint").click();
+        await expect(prompt.locator("details")).toHaveAttribute("open");
+        await input.pressSequentially("j 3 Cork");
+        await input.press("Enter");
+        await expect(prompt.getByRole("status")).toHaveText("Expected answer: Dublin");
+        expect((await study("cards")).revision).toBe(initial.revision);
+        await page.locator('[data-key="dialog-opencard"] [data-type=filter]').click();
+        await page.locator(".b3-menu__item:visible").getByText("Places", {exact: true}).click();
+        await expect(input).toHaveValue("");
+        await input.fill("Dublin");
+        await input.press("Enter");
+        await expect(prompt.getByRole("status")).toHaveText("Answer matches");
+        const rated = page.waitForResponse(response => response.url().endsWith("/api/riff/reviewRiffCard"));
+        await page.locator('.card__action:visible button[data-type="3"]').click();
+        expect((await (await rated).json()).code).toBe(0);
+        await expect(input).toHaveCount(0);
+        expect((await study("history")).reviews).toHaveLength(1);
+        expect((await read()).prompt).toEqual(original.prompt);
+        expect((await api("/api/attr/getBlockAttrs", {id: initial.cards[0].blockID}))["custom-study-test"]).toBe("preserve");
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
 test("Flashcard back-step corrects one rating and rejects a competing MCP review", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {workspaceArg: false});
@@ -4960,6 +5558,16 @@ test("Study history preserves FSRS schedules and rejects a stale review page", a
         expect(readSource().equals(original)).toBe(true);
         await expect(client("reset", {...resetArgs, plan: resetPreview.plan})).rejects.toThrow(/study data changed/);
         expect((await client("backups")).backups[0].revision).toBe(restored.revision);
+        const pauseCard = panel.getByRole("button", {name: "Pause card"});
+        await pauseCard.press("Enter");
+        await page.locator("#confirmDialogConfirmBtn").click();
+        const resumeCard = panel.getByRole("button", {name: "Resume card"});
+        await expect(resumeCard).toBeVisible();
+        expect((await client("cards")).cards[0].pausedUntil).toBe(-1);
+        await resumeCard.press("Enter");
+        await page.locator("#confirmDialogConfirmBtn").click();
+        await expect(pauseCard).toBeVisible();
+        expect((await client("history")).reviews).toEqual(saved.reviews);
         await panel.getByLabel("Study view").selectOption("activity");
         const activity = panel.locator("[data-activity]");
         await expect(activity).toContainText("Reviews: 1");
@@ -5751,6 +6359,156 @@ test("Document branches fork a Canvas, database and attachment without changing 
         expect(record.parent).toBe(parent);
         expect(record.properties[property.fields[0].id]).toBe("Research");
         expect(record.origins[property.fields[0].id]).toBe(parent);
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Obsidian Canvas imports native links, attachments, graph geometry and reviewed recovery", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {workspaceArg: false});
+    const {api, page, artifactDir} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        const vault = path.join(artifactDir, "Studio");
+        fs.mkdirSync(path.join(vault, ".obsidian"), {recursive: true});
+        fs.writeFileSync(path.join(vault, "Notes.md"), "# Context\n\n[[Plan.canvas]]");
+        fs.writeFileSync(path.join(vault, "brief.txt"), "Brief");
+        const graph = {nodes: [
+            {id: "doc", type: "file", file: "Notes.md", x: -90, y: 0, width: 270, height: 140},
+            {id: "asset", type: "file", file: "brief.txt", x: 300, y: 20, width: 200, height: 130},
+            {id: "heading", type: "file", file: "Notes.md", subpath: "#Context", x: 50, y: 190, width: 200, height: 140},
+            {id: "frame", type: "group", label: "References", x: -130, y: -65, width: 500, height: 450},
+            {id: "pen", type: "text", text: "Sketch", x: 440, y: 220, width: 250, height: 170, scribli: {kind: "ink",
+                ink: {width: 100, height: 60, strokes: [{id: "s1", color: "#172433", width: 5, opacity: 1,
+                    points: [10, 10, 30, 30, 70, 30], pressure: [0.1, 0.5, 1]}]}}},
+        ], edges: [{id: "edge", fromNode: "doc", toNode: "asset", label: "See brief", toEnd: "arrow"}]};
+        fs.writeFileSync(path.join(vault, "Plan.canvas"), JSON.stringify(graph));
+        const {taskID} = await api("/api/import/startObsidianVaultAnalysis", {localPath: vault});
+        const task = async () => api("/api/import/getObsidianVaultTask", {taskID});
+        await expect.poll(async () => (await task()).state).toBe("ready");
+        expect((await task()).analysis.canvasBoards).toBe(1);
+        await api("/api/import/startObsidianVaultImport", {taskID, notebookName: "Studio"});
+        await expect.poll(async () => (await task()).state).toBe("completed");
+        const {notebookID} = (await task()).result;
+        const root = path.join(scribli.workspace, "data", notebookID);
+        const [id] = Object.keys(JSON.parse(fs.readFileSync(path.join(root, ".scribli", "import.json"))).layouts);
+        const board = await getCanvas(scribli, id);
+        const docs = fs.readdirSync(root, {recursive: true}).filter(f => f.endsWith(".sy"))
+            .map(f => JSON.parse(fs.readFileSync(path.join(root, f), "utf8")));
+        const note = docs.find(d => d.Properties.title === "Notes");
+        const plan = docs.find(d => d.Properties.title === "Plan.canvas");
+        expect(JSON.stringify(note)).toContain(plan.ID);
+        expect(JSON.stringify(plan)).toContain(id);
+        expect(board.nodes[0]).toMatchObject({x: -90, id: "doc", scribli: {kind: "document", refID: note.ID}});
+        expect(board.nodes[2].scribli).toMatchObject({kind: "block", refID: note.Children.find(c => c.Type === "NodeHeading").ID});
+        expect(fs.readFileSync(path.join(scribli.workspace, "data", board.nodes[1].file), "utf8")).toBe("Brief");
+        expect(board.edges).toEqual(graph.edges);
+        await api("/api/import/archiveNotebookImport", {notebook: notebookID});
+        await openDoc(scribli, plan.ID, "Plan.canvas");
+        const surface = visibleCanvas(page);
+        const paths = surface.locator(".canvas-ink-sheet path");
+        await expect(paths).toHaveCount(2);
+        expect(Number(await paths.last().getAttribute("stroke-width"))).toBeGreaterThan(Number(await paths.first().getAttribute("stroke-width")));
+        const handle = surface.locator('[data-kind="group"] .scribli-canvas__drag-handle');
+        await handle.hover();
+        const box = await handle.boundingBox();
+        await page.mouse.down();
+        await page.mouse.move(box.x + 70, box.y + 45, {steps: 6});
+        await page.mouse.up();
+        await expect.poll(async () => (await getCanvas(scribli, id)).nodes[3].x).not.toBe(-130);
+        const moved = (await getCanvas(scribli, id)).nodes;
+        for (const i of [0, 2]) {
+            expect(moved[i].x - board.nodes[i].x).toBeCloseTo(moved[3].x + 130);
+            expect(moved[i].y - board.nodes[i].y).toBeCloseTo(moved[3].y + 65);
+        }
+        expect(moved[1]).toEqual(board.nodes[1]);
+        expect(moved[4]).toEqual(graph.nodes[4]);
+        await expect(api("/api/import/archiveNotebookImport", {notebook: notebookID})).rejects.toThrow(/Canvas changed/);
+        await surface.locator("[data-type=canvas-undo]").click();
+        await expect.poll(async () => (await getCanvas(scribli, id)).nodes).toEqual(board.nodes);
+        const single = await api("/api/import/startObsidianVaultAnalysis", {localPath: path.join(vault, "Plan.canvas")});
+        const preview = () => api("/api/import/getObsidianVaultTask", single);
+        await expect.poll(async () => (await preview()).state).toBe("ready");
+        expect((await preview()).analysis).toMatchObject({canvasBoards: 1, importableAssetCount: 1});
+        expect((await preview()).analysis.warnings.join(" ")).toContain("3 unresolved Canvas file references");
+        await api("/api/import/cancelObsidianVaultTask", {taskID: single.taskID});
+    } finally {
+        await scribli.close({preserveArtifacts: true});
+    }
+});
+
+test("Canvas handwriting supports drawing, moving, erasing, undo and stale edit refusal", async ({browserName: _browserName}, testInfo) => {
+    void _browserName;
+    const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
+    const {page} = scribli;
+    try {
+        await expect(visibleEditor(page)).toBeVisible({timeout: 45000});
+        await page.keyboard.press("Escape");
+        const client = await branchClient(page, {}, "canvas");
+        const {id} = await client("create", {title: "Drawing"});
+        const doc = await createDoc(scribli, "Ink test", `\`\`\`scribli-canvas\n${id}\n\`\`\``);
+        await openDoc(scribli, doc, "Ink test");
+        const board = visibleCanvas(page);
+        const dialog = page.locator(".canvas-ink");
+        const apply = () => page.locator(".canvas-ink + .b3-dialog__action").getByText("Apply").click();
+        const drag = async (x, y, dx, dy) => {
+            await page.mouse.move(x, y);
+            await page.mouse.down();
+            await page.mouse.move(x + dx, y + dy, {steps: 8});
+            await page.mouse.up();
+        };
+        await board.locator(".scribli-canvas__toolbar [data-type=canvas-ink]").click();
+        await expect(dialog).toBeVisible();
+        await dialog.locator(".canvas-ink-paper").hover();
+        const box = await dialog.locator("svg.canvas-ink-sheet").boundingBox();
+        await drag(box.x + box.width / 2, box.y + box.height / 2, 100, 0);
+        await apply();
+        await expect(dialog).toHaveCount(0);
+        const card = board.locator("[data-kind=ink]");
+        await expect(card.locator("polyline")).toHaveCount(1);
+        const before = (await getCanvas(scribli, id)).nodes[0].scribli.ink;
+        await card.locator("[data-type=canvas-ink]").click();
+        await dialog.locator(".canvas-ink-paper").hover();
+        const line = await dialog.locator("polyline").boundingBox();
+        await drag(line.x + line.width / 2, line.y + line.height / 2, 0, 35);
+        await dialog.locator("[data-ink=remove]").click();
+        await expect(dialog.locator("polyline")).toHaveCount(0);
+        await dialog.locator("[data-ink=undo]").click();
+        await dialog.locator("input[type=color]").evaluate(input => {
+            input.value = "#007744";
+            input.dispatchEvent(new Event("change", {bubbles: true}));
+        });
+        await apply();
+        await expect(dialog).toHaveCount(0);
+        await expect(card.locator("polyline")).toHaveAttribute("stroke", "#007744");
+        const moved = (await client("get", {id})).canvas.nodes[0].scribli.ink.strokes[0];
+        expect(moved.id).toBe(before.strokes[0].id);
+        expect(moved.points[1]).toBeGreaterThan(before.strokes[0].points[1]);
+        await board.locator("[data-type=canvas-undo]").click();
+        await expect.poll(async () => (await getCanvas(scribli, id)).nodes[0].scribli.ink).toEqual(before);
+        await card.locator("[data-type=canvas-ink]").click();
+        await dialog.getByLabel("Ink tool").selectOption("draw");
+        const pen = await page.context().newCDPSession(page);
+        for (const [type, force] of [["mousePressed", 0.1], ["mouseMoved", 0.4], ["mouseMoved", 0.9], ["mouseReleased", 0]]) {
+            await pen.send("Input.dispatchMouseEvent", {type, pointerType: "pen", x: box.x + box.width / 2 + force * 80,
+                y: box.y + box.height / 2 + 45, button: "left", buttons: force ? 1 : 0, force, clickCount: 1});
+        }
+        await pen.detach();
+        await expect.poll(() => dialog.locator("g[data-stroke] path").count()).toBeGreaterThan(1);
+        await apply();
+        await expect(dialog).toHaveCount(0);
+        const samples = (await getCanvas(scribli, id)).nodes[0].scribli.ink.strokes[1].pressure;
+        expect(samples[0]).toBeCloseTo(0.1);
+        expect(samples.at(-1)).toBeCloseTo(0.9);
+        await card.locator("[data-type=canvas-ink]").click();
+        await dialog.getByLabel("Ink tool").selectOption("draw");
+        await drag(box.x + box.width / 2, box.y + box.height / 2, 40, 40);
+        await client("add_node", {id, node: {type: "text", text: "New note"}});
+        await apply();
+        await expect(dialog.locator("[role=alert]")).toContainText("changed");
+        expect((await getCanvas(scribli, id)).nodes).toHaveLength(2);
+        await page.locator(".canvas-ink + .b3-dialog__action").getByText("Cancel").click();
     } finally {
         await scribli.close({preserveArtifacts: true});
     }

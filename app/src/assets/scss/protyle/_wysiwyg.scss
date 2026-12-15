@@ -1097,6 +1097,18 @@
 
       &--round { border-radius: 28px; }
 
+      &[data-kind="group"] {
+        background: color-mix(in srgb, var(--scribli-canvas-color, var(--b3-theme-primary)) 8%, transparent);
+        border-style: dashed;
+        box-shadow: none;
+        pointer-events: none;
+        z-index: 0;
+
+        .scribli-canvas__node-title, .scribli-canvas__resize { pointer-events: auto; }
+      }
+
+      &:not([data-kind="group"]) { z-index: 1; }
+
       &--ellipse, &--diamond {
         background: transparent;
         border-color: transparent;

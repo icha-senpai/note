@@ -76,13 +76,14 @@ type KitView struct {
 }
 
 type KitRequest struct {
-	ImportHistory bool         `json:"importHistory,omitempty"`
-	Import        *TableImport `json:"import,omitempty"`
-	ParentID      string       `json:"parentID,omitempty"`
-	NewDocument   string       `json:"newDocument,omitempty"`
-	Definition    string       `json:"definition,omitempty"`
-	Databases     []string     `json:"databases,omitempty"`
-	Starter       string       `json:"starter,omitempty"`
+	RollbackImport string       `json:"rollbackImport,omitempty"`
+	ImportHistory  bool         `json:"importHistory,omitempty"`
+	Import         *TableImport `json:"import,omitempty"`
+	ParentID       string       `json:"parentID,omitempty"`
+	NewDocument    string       `json:"newDocument,omitempty"`
+	Definition     string       `json:"definition,omitempty"`
+	Databases      []string     `json:"databases,omitempty"`
+	Starter        string       `json:"starter,omitempty"`
 }
 
 type KitResult struct {
@@ -823,6 +824,9 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		out.ParentID, out.ParentPath = parent.ID, parent.HPath
 	}
 	result := &KnowledgeResult{Notebook: req.Notebook, Revision: s.revision, Kit: out}
+	if q.RollbackImport != "" {
+		return s.rollbackGroup(req, source, path, j, result)
+	}
 	if q.ImportHistory {
 		if req.Action != "preview_kit" || q.Import != nil {
 			return nil, errors.New("read import history separately")
@@ -836,9 +840,13 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 	}
 	var kit WorkspaceKit
 	var seed *DatabaseTransfer
+	var group *importGroup
 	var err error
 	switch {
 	case q.Import != nil:
+		if p := q.Import.Stream; p != nil && (!p.valid() || q.Import.AllTables || q.Import.GenerateTitles || len(q.Import.Links) > 0 || p.Part != 1 || !slices.Contains([]string{"csv", "tsv", "pipe", "semicolon"}, q.Import.Format)) {
+			return nil, errors.New("start a streamed database with part 1, a title column and no relation mappings")
+		}
 		if q.Definition != "" || q.Starter != "" || len(q.Databases) > 0 || req.Action == "export_kit" ||
 			q.Import.Inspect && req.Action != "preview_kit" || !q.Import.Inspect && q.NewDocument == "" {
 			return nil, errors.New("import requires a new document and separate preview")
@@ -848,7 +856,14 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		qCopy := *q
 		qCopy.Import = &input
 		q = &qCopy
-		kit, seed, err = q.Import.prepare(q.NewDocument, out.Import)
+		if input.AllTables {
+			kit, group, err = input.prepareGroup(q.NewDocument, out.Import)
+		} else {
+			if len(input.Tables)+len(input.Relations) > 0 {
+				return nil, errors.New("select allTables to import related sources")
+			}
+			kit, seed, err = q.Import.prepare(q.NewDocument, out.Import)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -889,6 +904,23 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 	if kit.Version != 1 || len(kit.Databases) == 0 || len(kit.Databases) > 12 {
 		return nil, errors.New("expected version 1 and 1 to 12 databases")
 	}
+	if group != nil {
+		used := map[string]bool{}
+		for _, c := range s.collections {
+			used[strings.ToLower(c.Name)] = true
+		}
+		for i, d := range kit.Databases {
+			name := d.Name
+			for n := 2; used[strings.ToLower(name)]; n++ {
+				name = fmt.Sprintf("%s (%d)", d.Name, n)
+			}
+			if name != d.Name {
+				out.Warnings = append(out.Warnings, d.Name+" -> "+name)
+			}
+			kit.Databases[i].Name = name
+			used[strings.ToLower(name)] = true
+		}
+	}
 	out.Name = kit.Name
 	definition, err := json.Marshal(kit)
 	if err != nil || len(definition) > 2<<20 {
@@ -920,8 +952,12 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 		var t *kitTarget
 		if fresh {
 			t, err = newKitTarget(d.Name)
-			if err == nil && seed != nil {
-				for _, col := range out.Import.Columns {
+			if err == nil && (seed != nil || group != nil) {
+				columns := out.Import.Columns
+				if group != nil {
+					columns = group.tables[i].columns
+				}
+				for _, col := range columns {
 					if col.Type != "title" {
 						continue
 					}
@@ -971,7 +1007,7 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 	var linked []*kitTarget
 	if fresh {
 		plan := []any{"new-kit-v1", util.WorkspaceEpoch(), req.Notebook, s.revision, source, q.NewDocument, definition}
-		if seed != nil {
+		if seed != nil || group != nil {
 			plan = append(plan, q.Import)
 			for i, link := range q.Import.Links {
 				key := fmt.Sprintf("target%d", i)
@@ -1012,6 +1048,9 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 			return nil, err
 		}
 		var recovery *databaseRecovery
+		if group != nil {
+			seed = group.tables[i].seed
+		}
 		if seed != nil {
 			recovery = &databaseRecovery{Database: t.id, Original: next, OriginalRevision: resourceHash(next), Import: true}
 			for j, key := range seed.Fields {
@@ -1019,7 +1058,18 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 					seed.Fields[j] = t.ids[key]
 				}
 			}
-			next, recovery.Changes, err = prepareTransfer(next, t.db, seed, true)
+			recovery.Group = group != nil
+			if part := q.Import.Stream; part != nil {
+				seed.Stream = part
+				seed.AllowDuplicate = q.Import.AllowDuplicate
+				recovery.Progress = &streamProgress{Job: part.Job, Total: part.Total}
+				if err = recovery.Progress.advance(seed); err != nil {
+					return nil, err
+				}
+			}
+			if group == nil || len(group.tables[i].rows) > 0 {
+				next, recovery.Changes, err = prepareTransfer(next, t.db, seed, true)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1033,6 +1083,9 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 				return nil, err
 			}
 			out.Impact[i].Records = out.Import.Rows
+			if group != nil {
+				out.Impact[i].Records = len(group.tables[i].rows)
+			}
 			recovery.Revision = resourceHash(next)
 		}
 		intent.Files = append(intent.Files, kitFile{ID: t.id, Before: revisions[i], After: resourceHash(next), Data: next, Recovery: recovery})
@@ -1043,14 +1096,29 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 			return nil, err
 		}
 		if seed != nil {
-			r := &ImportReceipt{Document: intent.Document, Database: t.id, Name: q.NewDocument, Rows: out.Import.Rows, Revision: recovery.Revision, Time: time.Now().UTC(), Digest: importDigest(q.Import), Format: q.Import.Format}
+			r := &ImportReceipt{Document: intent.Document, Database: t.id, Name: d.Name, Rows: out.Impact[i].Records, Revision: recovery.Revision, Time: time.Now().UTC(), Digest: importDigest(q.Import), Format: q.Import.Format}
+			r.Stream = q.Import.Stream
+			if group != nil {
+				r.Group = true
+				group.tables[i].receipt = r
+			}
 			if q.Import.Profile != "" {
 				r.Profile = q.Import.Profile
 				r.Headers = out.Import.Headers
 				r.Columns = out.Import.Columns
 				r.GenerateTitles = q.Import.GenerateTitles
+				if group != nil {
+					r.Headers = out.Import.Tables[i].Headers
+					r.Columns = group.tables[i].columns
+					r.GenerateTitles = !slices.ContainsFunc(r.Columns, func(c ImportColumn) bool { return c.Type == "title" })
+				}
 			}
 			intent.Events[len(intent.Events)-1].ImportReceipt = r
+		}
+	}
+	if group != nil {
+		if err = group.connect(intent.Files, kit, targets); err != nil {
+			return nil, err
 		}
 	}
 	for _, d := range kit.Databases {

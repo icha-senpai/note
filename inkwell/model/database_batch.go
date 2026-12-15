@@ -37,6 +37,7 @@ type DatabaseBatch struct {
 	Revision       string               `json:"revision"`
 	Plan           string               `json:"plan,omitempty"`
 	Undo           bool                 `json:"undo,omitempty"`
+	UndoStream     string               `json:"undoStream,omitempty"`
 	Changes        []DatabaseCellChange `json:"changes,omitempty"`
 }
 
@@ -65,6 +66,8 @@ type DatabaseBatchResult struct {
 }
 
 type databaseRecovery struct {
+	Progress         *streamProgress    `json:"progress,omitempty"`
+	Group            bool               `json:"group,omitempty"`
 	Import           bool               `json:"import,omitempty"`
 	Execution        *DatabaseExecution `json:"execution,omitempty"`
 	FieldID          string             `json:"fieldID,omitempty"`
@@ -155,15 +158,52 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		return nil, err
 	}
 	var execution *DatabaseExecution
+	if b.UndoStream != "" && (!b.Undo || !validCheckpointHash(b.UndoStream)) {
+		return nil, errors.New("select a streamed job for undo")
+	}
+	var progress *streamProgress
 	if b.Transfer != nil {
 		if b.ActionID != "" || b.Undo || b.Schema != nil || len(b.Changes) != 0 || b.recordRevision != "" {
 			return nil, errors.New("review transfers separately")
+		}
+		if part := b.Transfer.Stream; part != nil {
+			if !part.valid() || b.Transfer.Mode != "inspect" && b.Transfer.Mode != "append" {
+				return nil, errors.New("invalid streamed append")
+			}
+			progress, err = loadStreamProgress(box, id, b.Revision, part)
+			if err != nil {
+				return nil, err
+			}
+			if b.Transfer.Mode == "append" {
+				if err = progress.advance(b.Transfer); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if b.Transfer.Mode == "export" || b.Transfer.Mode == "inspect" {
 			if apply {
 				return nil, errors.New("export and inspection are read only")
 			}
-			return inspectTransfer(db, b)
+			result, e := inspectTransfer(db, b)
+			if e == nil && progress != nil {
+				result.Transfer.Completed = progress.Completed
+				if b.Transfer.Stream.Part == progress.Completed+1 {
+					rows, err := b.Transfer.parse()
+					if err != nil {
+						return nil, err
+					}
+					result.Transfer.Duplicates, err = progress.indexRows(rows[1:], false)
+					if err != nil {
+						return nil, err
+					}
+					result.Transfer.PartialIndex = progress.PartialIndex
+				}
+				if progress.Completed > 0 {
+					result.Transfer.Fields = progress.Fields
+					result.Transfer.Encoded = progress.Encoded
+				}
+			}
+			return result, e
 		}
 	}
 	if b.ActionID != "" {
@@ -245,9 +285,25 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		if json.Unmarshal(data, &prior) != nil || prior.Database != id || prior.Revision != base || resourceHash(prior.Original) != prior.OriginalRevision {
 			return nil, errors.New("invalid database recovery data")
 		}
-		next = prior.Original
-		if prior.Import {
+		if b.UndoStream != "" {
 			if apply && !b.manage {
+				return nil, errors.New("stream rollback requires manage access")
+			}
+			prior, err = streamRollback(dir, box, id, b.UndoStream, prior, db.GetBlockKey().ID)
+			if err != nil {
+				return nil, err
+			}
+			planData, err = json.Marshal([]any{"undo-stream-v1", util.WorkspaceEpoch(), box, id, b.Revision, b.UndoStream, prior.OriginalRevision, prior.Changes})
+			if err != nil {
+				return nil, err
+			}
+		}
+		next = prior.Original
+		if prior.Group {
+			return nil, errors.New("review rollback for the entire related import")
+		}
+		if prior.Import || prior.Progress != nil {
+			if prior.Import && apply && !b.manage {
 				return nil, errors.New("import rollback requires manage access")
 			}
 			links, e := nativeDatabaseLinks(box)
@@ -255,8 +311,12 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 				return nil, e
 			}
 			prefix := "record:" + id + ":"
+			removed := map[string]bool{}
+			for _, d := range prior.Changes {
+				removed[prefix+d.ItemID] = true
+			}
 			for _, link := range links {
-				if strings.HasPrefix(link.To, prefix) && !strings.HasPrefix(link.From, prefix) {
+				if removed[link.To] && !removed[link.From] {
 					return nil, errors.New("another database references these imported rows; review its links first")
 				}
 			}
@@ -341,7 +401,7 @@ func editDatabaseCells(box, id string, b *DatabaseBatch, apply bool) (*DatabaseB
 		}
 	}
 	if !b.Undo && len(res.Changes) > 0 {
-		if err = saveDatabaseRecovery(box, &databaseRecovery{Execution: execution, FieldID: res.FieldID, OriginalRevision: b.Revision, Database: id, Revision: revision, Original: raw, Changes: res.Changes}); err != nil {
+		if err = saveDatabaseRecovery(box, &databaseRecovery{Progress: progress, Execution: execution, FieldID: res.FieldID, OriginalRevision: b.Revision, Database: id, Revision: revision, Original: raw, Changes: res.Changes}); err != nil {
 			return nil, err
 		}
 	}

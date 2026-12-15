@@ -86,6 +86,8 @@ export const genCardHTML = (options: {
         <div>🔮</div>
         ${options.cardsData.totalCards === 0 ? `${window.scribli.languages.flashcardsEmptyAction}<div class="fn__hr"></div><button type="button" data-type="choose-note" class="b3-button b3-button--outline">${window.scribli.languages.chooseNote}</button>` : window.scribli.languages.noDueCard}
     </div>
+    <div class="card__prompt"></div>
+    <button type="button" data-type="edit-prompt" class="b3-button b3-button--text fn__none">${window.scribli.languages.studyEditPrompt}</button>
     <div class="fn__flex card__action fn__none">
         <button class="b3-button b3-button--cancel" disabled="disabled" data-type="-2" style="width: 25%;">
             <svg><use xlink:href="#iconLeft"></use></svg>
@@ -142,23 +144,150 @@ export const genCardHTML = (options: {
 </div>`;
 };
 
+const promptReveal = new WeakMap<Element, () => void>();
+const cardRequests = new WeakMap<IProtyle, ICard>();
+
+const editPrompt = async (current: ICard, refresh: () => void) => {
+    const l = window.scribli.languages;
+    const ids = {deckID: current.deckID, cardID: current.cardID};
+    const load = () => fetchSyncPost("/api/riff/study", {...ids, action: "prompt"});
+    const initial = await load();
+    if (initial.code !== 0) {
+        showMessage(initial.msg);
+        return;
+    }
+    const dialog = new Dialog({
+        title: l.studyEditPrompt,
+        width: isMobile() ? "92vw" : "520px",
+        content: `<div class="b3-dialog__content" data-study-editor>
+            <div class="b3-label__text">${l.studyPromptNote}</div>
+            <label class="b3-label">${l.studyExpected}<input class="b3-text-field fn__block" autocomplete="off"></label>
+            <label class="b3-label">${l.studyHintLines}<textarea class="b3-text-field fn__block" rows="5"></textarea></label>
+            <div class="ft__error" role="status"></div>
+        </div><div class="b3-dialog__action">
+            <button class="b3-button b3-button--cancel" data-prompt="reload">${l.studyReloadPrompt}</button>
+            <div class="fn__flex-1"></div>
+            <button class="b3-button b3-button--cancel" data-prompt="cancel">${l.cancel}</button>
+            <button class="b3-button" data-prompt="save">${l.save}</button></div>`,
+    });
+    const root = dialog.element;
+    const answer = root.querySelector<HTMLInputElement>("[data-study-editor] input");
+    const hints = root.querySelector<HTMLTextAreaElement>("[data-study-editor] textarea");
+    const status = root.querySelector<HTMLElement>('[data-study-editor] [role="status"]');
+    const save = root.querySelector<HTMLButtonElement>('[data-prompt="save"]');
+    const reload = root.querySelector<HTMLButtonElement>('[data-prompt="reload"]');
+    let revision: string;
+    const populate = (data: {promptRevision: string, prompt: {answer?: string, hints?: string[]}}) => {
+        revision = data.promptRevision;
+        answer.value = data.prompt.answer || "";
+        hints.value = (data.prompt.hints || []).join("\n");
+        status.textContent = "";
+        answer.focus();
+    };
+    populate(initial.data);
+    root.querySelector<HTMLButtonElement>('[data-prompt="cancel"]').onclick = () => dialog.destroy();
+    const submit = async (read: boolean) => {
+        const prompt = {answer: answer.value.trim(), hints: hints.value.split("\n").map(line => line.trim()).filter(Boolean)};
+        const update = prompt.answer || prompt.hints.length ? {action: "set_prompt", prompt} : {action: "clear_prompt"};
+        save.disabled = reload.disabled = true;
+        try {
+            const result = read ? await load() : await fetchSyncPost("/api/riff/study", {...ids, ...update, promptRevision: revision});
+            if (result.code !== 0) {
+                status.textContent = result.msg;
+            } else if (read) {
+                populate(result.data);
+            } else {
+                dialog.destroy();
+                refresh();
+            }
+        } finally {
+            save.disabled = reload.disabled = false;
+        }
+    };
+    reload.onclick = () => submit(true);
+    save.onclick = () => submit(false);
+};
+
+const renderPrompt = (element: Element, heading: Element) => {
+    const panel = element.querySelector<HTMLElement>(".card__prompt");
+    const raw = heading?.getAttribute("custom-study-prompt");
+    if (!raw || !panel) return false;
+    let prompt: {answer?: string; hints?: string[]};
+    try {
+        prompt = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(raw), c => c.charCodeAt(0))));
+    } catch {
+        return false;
+    }
+    const hints = Array.isArray(prompt?.hints) ? prompt.hints.filter(h => typeof h === "string").slice(0, 32) : [];
+    const answer = typeof prompt?.answer === "string" ? prompt.answer : "";
+    if (!answer && !hints.length) return false;
+    const l = window.scribli.languages;
+    for (const hint of hints) {
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = l.studyHint;
+        details.append(summary, hint);
+        panel.append(details);
+    }
+    if (answer) {
+        const input = document.createElement("input");
+        input.className = "b3-text-field fn__block";
+        input.placeholder = l.studyTypeAnswer;
+        input.setAttribute("aria-label", l.studyTypeAnswer);
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.onkeydown = event => {
+            if (event.key !== "Enter" || event.isComposing || event.repeat) return;
+            event.preventDefault();
+            event.stopPropagation();
+            element.querySelector<HTMLButtonElement>('.card__action button[data-type="-1"]').click();
+        };
+        panel.append(input);
+        promptReveal.set(panel, () => {
+            input.readOnly = true;
+            input.blur();
+            const result = document.createElement("div");
+            result.setAttribute("role", "status");
+            const normalize = (value: string) => value.normalize("NFC").trim().replace(/\s+/g, " ");
+            const correct = normalize(input.value) === normalize(answer);
+            result.textContent = correct ? l.studyMatch : `${l.studyExpected}: ${answer}`;
+            result.className = correct ? "ft__primary" : "ft__error";
+            panel.append(result);
+        });
+    }
+    return true;
+};
+
+const clearPrompt = (element: Element) => {
+    element.querySelector('[data-type="edit-prompt"]')?.classList.add("fn__none");
+    const panel = element.querySelector(".card__prompt");
+    if (panel) {
+        panel.replaceChildren();
+        promptReveal.delete(panel);
+    }
+};
+
 const getEditor = (id: string, protyle: IProtyle, element: Element, currentCard: ICard) => {
+    cardRequests.set(protyle, currentCard);
+    clearPrompt(element);
     fetchPost("/api/block/getDocInfo", {
         id,
     }, (docResponse) => {
+        if (cardRequests.get(protyle) !== currentCard) return;
         protyle.wysiwyg.renderCustom(docResponse.data.ial);
         fetchPost("/api/filetree/getDoc", {
             id,
             mode: 0,
             size: Constants.SIZE_GET_MAX
         }, (response) => {
+            if (cardRequests.get(protyle) !== currentCard) return;
             onGet({
                 updateReadonly: true,
                 data: response,
                 protyle,
                 action: response.data.rootID === response.data.id ? [] : [Constants.CB_GET_ALL],
                 afterCB: () => {
-                    if (protyle.element.classList.contains("fn__none")) {
+                    if (protyle.element.classList.contains("fn__none") || cardRequests.get(protyle) !== currentCard) {
                         return;
                     }
                     let hasHide = false;
@@ -189,7 +318,11 @@ const getEditor = (id: string, protyle: IProtyle, element: Element, currentCard:
                             }
                         }
                     }
+                    const heading = protyle.wysiwyg.element.querySelector(`:scope > [data-type="NodeHeading"][data-node-id="${id}"][custom-riff-decks]`);
+                    element.querySelector('[data-type="edit-prompt"]')?.classList.toggle("fn__none", !heading);
+                    const interactive = renderPrompt(element, heading);
                     const actionElements = element.querySelectorAll(".card__action");
+                    if (interactive) hasHide = true;
                     if (!hasHide) {
                         protyle.element.classList.remove("card__block--hidemark", "card__block--hideli", "card__block--hidesb", "card__block--hideh");
                         actionElements[0].classList.add("fn__none");
@@ -204,7 +337,7 @@ const getEditor = (id: string, protyle: IProtyle, element: Element, currentCard:
                         if (window.scribli.config.flashcard.superBlock) {
                             protyle.element.classList.add("card__block--hidesb");
                         }
-                        if (window.scribli.config.flashcard.heading) {
+                        if (interactive || window.scribli.config.flashcard.heading) {
                             protyle.element.classList.add("card__block--hideh");
                         }
                         if (window.scribli.config.flashcard.list) {
@@ -668,10 +801,21 @@ export const bindCardEvent = async (options: {
         event.preventDefault();
         event.stopPropagation();
         hideElements(["toolbar", "hint", "util", "gutter"], editor.protyle);
+        if (type === "edit-prompt") {
+            void editPrompt(currentCard, () => {
+                if (options.cardsData.cards[index] === currentCard) {
+                    getEditor(currentCard.blockID, editor.protyle, options.element, currentCard);
+                }
+            });
+            return;
+        }
         if (type === "-1") {
             if (actionElements[0].classList.contains("fn__none")) {
                 type = "3";
             } else {
+                const prompt = options.element.querySelector(".card__prompt");
+                promptReveal.get(prompt)?.();
+                promptReveal.delete(prompt);
                 editor.protyle.element.classList.remove("card__block--hidemark", "card__block--hideli", "card__block--hidesb", "card__block--hideh");
                 actionElements[0].classList.add("fn__none");
                 actionElements[1].querySelectorAll("button.b3-button").forEach((element, btnIndex) => {
@@ -873,6 +1017,7 @@ const nextCard = (options: {
 };
 
 const allDone = (countElement: Element, editor: Protyle, actionElements: NodeListOf<Element>) => {
+    clearPrompt(editor.protyle.element.parentElement);
     countElement.classList.add("fn__none");
     editor.protyle.element.classList.add("fn__none");
     const emptyElement = editor.protyle.element.nextElementSibling;
@@ -886,6 +1031,7 @@ const allDone = (countElement: Element, editor: Protyle, actionElements: NodeLis
 };
 
 const newRound = (countElement: Element, editor: Protyle, actionElements: NodeListOf<Element>, unreviewedCount: number) => {
+    clearPrompt(editor.protyle.element.parentElement);
     countElement.classList.add("fn__none");
     editor.protyle.element.classList.add("fn__none");
     const emptyElement = editor.protyle.element.nextElementSibling;

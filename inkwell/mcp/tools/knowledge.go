@@ -56,11 +56,17 @@ func init() {
 			"verifyCopies":   {Type: "boolean", Description: "dashboard_copies: verify every saved dashboard body against its content ID and widget definitions. Returns verified entries and damagedCopyIDs without recalculating live data."},
 			"explain":        {Type: "boolean", Description: "provenance only: return calculation steps for one computed field at the specified revision instead of change history. Omit paging. Inputs are actual reads, including outgoing relation counts."},
 			"kit": {Type: "object", Description: "Export definitions only. Preview with ordered destination database IDs and starter or exported JSON. Apply with identical kit and returned revision and plan. Resume only a previously reviewed interrupted install.", Properties: map[string]Property{
-				"importHistory": {Type: "boolean", Description: "preview_kit: list this notebook's database import receipts and saved mappings."},
+				"importHistory":  {Type: "boolean", Description: "preview_kit: list this notebook's database import receipts and saved mappings."},
+				"rollbackImport": {Type: "string", Description: "Grouped import document ID. Preview then apply to clear all unchanged group records, keeping schemas."},
 				"import": {Type: "object", Description: "Instead of definition: inspect with preview_kit, then preview and apply with newDocument and optional ordered column overrides. XLSX data is base64.", Properties: map[string]Property{
 					"profile": {Type: "string"}, "allowDuplicate": {Type: "boolean"},
-					"links":  {Type: "array", Description: "Zero-based source column, existing notebook database ID and optional match field ID (default title)", Items: &Property{Type: "object", Properties: map[string]Property{"column": {Type: "integer"}, "database": {Type: "string"}, "field": {Type: "string"}}}},
-					"format": {Type: "string", Enum: []string{"csv", "tsv", "semicolon", "pipe", "json", "xlsx", "sqlite", "trello"}}, "data": {Type: "string"}, "sheet": {Type: "string"}, "noHeader": {Type: "boolean"}, "inspect": {Type: "boolean"},
+					"allTables":    {Type: "boolean", Description: "Import all workbook sheets, a SQLite snapshot with foreign keys or a set of named CSV tables with reciprocal relations."},
+					"stream":       importStreamProperty,
+					"liveFormulas": {Type: "boolean", Description: "XLSX: translate supported consistent same-row numeric formulas verified against every saved result. Check import.formulas before applying."},
+					"tables":       {Type: "array", Items: &Property{Type: "object", Required: []string{"name", "data"}, Properties: map[string]Property{"name": {Type: "string"}, "data": {Type: "string"}, "columns": {Type: "array", Description: "Ordered CSV overrides. No title generates numbered titles. Use original headers for joins.", Items: &Property{Type: "object", Required: []string{"name", "type"}, Properties: map[string]Property{"name": {Type: "string"}, "type": {Type: "string", Enum: []string{"title", "skip", "text", "number", "date", "checkbox", "url", "email", "phone", "select", "mSelect"}}}}}}}},
+					"relations":    {Type: "array", Items: &Property{Type: "object", Properties: map[string]Property{"from": {Type: "string"}, "to": {Type: "string"}, "columns": {Type: "array", Items: &Property{Type: "string"}}, "keys": {Type: "array", Items: &Property{Type: "string"}}, "multiple": {Type: "boolean"}}}},
+					"links":        {Type: "array", Description: "Zero-based source column, existing notebook database ID and optional match field ID (default title)", Items: &Property{Type: "object", Properties: map[string]Property{"column": {Type: "integer"}, "database": {Type: "string"}, "field": {Type: "string"}}}},
+					"format":       {Type: "string", Enum: []string{"csv", "tsv", "semicolon", "pipe", "json", "xlsx", "sqlite", "trello"}}, "data": {Type: "string"}, "sheet": {Type: "string"}, "noHeader": {Type: "boolean"}, "inspect": {Type: "boolean"},
 					"listSheets":     {Type: "boolean", Description: "With inspect and base64 xlsx or sqlite, list sheets or tables without reading rows."},
 					"generateTitles": {Type: "boolean", Description: "Generate numbered titles from newDocument instead of mapping a source column to title."},
 					"columns":        {Type: "array", Items: &Property{Type: "object", Properties: map[string]Property{"name": {Type: "string"}, "type": {Type: "string", Enum: []string{"title", "skip", "text", "number", "date", "checkbox", "url", "email", "phone", "select", "mSelect"}}}}},
@@ -297,6 +303,28 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 			}
 		}
 		if k.Import != nil {
+			for i := range k.Import.Tables {
+				t := &k.Import.Tables[i]
+				t.Name = redactSensitiveText(t.Name)
+				t.Sample = nil
+				for j := range t.Columns {
+					t.Columns[j].Name = redactSensitiveText(t.Columns[j].Name)
+				}
+				for n := range t.Headers {
+					t.Headers[n] = redactSensitiveText(t.Headers[n])
+				}
+			}
+			for i := range k.Import.Relations {
+				r := &k.Import.Relations[i]
+				r.From = redactSensitiveText(r.From)
+				r.To = redactSensitiveText(r.To)
+				for n := range r.Columns {
+					r.Columns[n] = redactSensitiveText(r.Columns[n])
+				}
+				for n := range r.Keys {
+					r.Keys[n] = redactSensitiveText(r.Keys[n])
+				}
+			}
 			k.Import.Headers = nil
 			k.Import.CSV = ""
 			k.Import.Sample = nil

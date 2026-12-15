@@ -67,6 +67,8 @@ func databaseLayouts() []string {
 	return names
 }
 
+var importStreamProperty = Property{Type: "object", Description: "Part of one delimited append job. Use a stable 64-character lowercase hex source digest, one-based part and total. Inspect returns completed progress at the current revision.", Required: []string{"job", "part", "total"}, Properties: map[string]Property{"job": {Type: "string"}, "part": {Type: "integer"}, "total": {Type: "integer"}}}
+
 var DatabaseTool = &Tool{
 	Name:        "database",
 	Description: "Attribute view (database) operations. Actions: create(name, id?, blockID?), search(keyword), get(id), render(id, viewID?, query?, page=1, pageSize=50), keys(id), key_add(id, name, type, icon?, prev?), key_remove(id, keyID, removeRelationDest?), item_add(id, blockID?, content?, viewID?, groupID?, previousID?, detached?, ignoreDefaultFill?), item_remove(id, itemIDs comma-separated), item_update(id, keyID, itemID, value as JSON string), view_list(id), view_add(id, name?, layout?), view_remove(id, viewID), view_update(id, viewID, name?, desc?, icon?, pageSize?, hideName?), view_layout(id, blockID, layout) changes a bound view's layout, view_group(id, blockID, keyID?, order?, hideEmpty?) sets grouping/group-by on a bound view (empty keyID clears), unused(), clean(id?).",
@@ -117,6 +119,8 @@ var DatabaseTool = &Tool{
 				"transfer": {Type: "object", Description: "Use preview_cells to export or inspect CSV/TSV. For update or append, map each column by field ID, itemID, title or empty string to ignore. Repeat with plan through apply_cells.", Required: []string{"mode", "format"}, Properties: map[string]Property{
 					"mode": {Type: "string", Enum: []string{"export", "inspect", "update", "append"}}, "format": {Type: "string", Enum: []string{"csv", "tsv"}}, "data": {Type: "string"},
 					"includeFormulas":  {Type: "boolean", Description: "Export only: add read-only formula results and separate error columns."},
+					"stream":           importStreamProperty,
+					"allowDuplicate":   {Type: "boolean", Description: "Confirm duplicate source rows reported by inspect for this sequential append."},
 					"includeRelations": {Type: "boolean", Description: "Export only: add JSON arrays of stored record:databaseID:itemID links, without resolving targets."},
 					"fields":           {Type: "array", Items: &Property{Type: "string"}}, "match": {Type: "string", Description: "Update only: itemID or distinct text, email or number field ID"}, "clearBlank": {Type: "boolean"}, "encoded": {Type: "boolean", Description: "Decode Scribli exported text escapes"},
 				}},
@@ -160,8 +164,9 @@ var DatabaseTool = &Tool{
 					}},
 					"options": {Type: "array", Description: "Required only for select or mSelect", Items: &Property{Type: "string"}},
 				}},
-				"plan": {Type: "string", Description: "Required for apply_cells; repeat preview input with its plan"},
-				"undo": {Type: "boolean", Description: "Restore the latest batch at this revision instead of supplying changes"},
+				"plan":       {Type: "string", Description: "Required for apply_cells; repeat preview input with its plan"},
+				"undo":       {Type: "boolean", Description: "Restore the latest batch at this revision instead of supplying changes"},
+				"undoStream": {Type: "string", Description: "With undo:true review all consecutive parts of this streamed job digest. Returns one title per removed row. Applying requires manage access."},
 				"changes": {Type: "array", Items: &Property{Type: "object", Required: []string{"itemID", "keyID"}, Properties: map[string]Property{
 					"itemID": {Type: "string"}, "keyID": {Type: "string"}, "clear": {Type: "boolean"}, "value": {Description: "Text, contact string, number, checkbox, existing option names (one for select), or a date range in Unix milliseconds.", OneOf: []Property{{Type: "number"}, {Type: "string"}, {Type: "boolean"}, {Type: "array", Items: &Property{Type: "string"}}, {Type: "object", Required: []string{"start"}, Properties: map[string]Property{"start": {Type: "number"}, "end": {Type: "number"}, "dateOnly": {Type: "boolean"}}}}},
 				}}},

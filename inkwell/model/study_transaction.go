@@ -63,11 +63,12 @@ func (tx *Transaction) beginStudy() error {
 	return nil
 }
 
-func studyReset(req StudyRequest) (*StudyResult, error) {
+func studyScheduleChange(req StudyRequest) (*StudyResult, error) {
 	if req.Revision == "" || !ast.IsNodeIDPattern(req.CardID) || !ast.IsNodeIDPattern(req.DeckID) {
 		return nil, errors.New("select one study card and its current revision")
 	}
-	if req.Action == "reset" {
+	action := strings.TrimPrefix(req.Action, "preview_")
+	if req.Writes() {
 		if util.ReadOnly {
 			return nil, errors.New("workspace is read-only")
 		}
@@ -98,17 +99,24 @@ func studyReset(req StudyRequest) (*StudyResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Cards) != 1 || res.Cards[0].Reps == 0 {
+	if len(res.Cards) != 1 {
+		return nil, errors.New("select an available study card")
+	}
+	paused := res.Cards[0].PausedUntil < 0 || res.Cards[0].PausedUntil > time.Now().Unix()
+	if action == "pause" && paused || action == "resume" && !paused {
+		return nil, errors.New("card availability changed; refresh before continuing")
+	}
+	if action == "reset" && res.Cards[0].Reps == 0 {
 		return nil, errors.New("select a reviewed study card")
 	}
-	raw, _ := json.Marshal([]string{"reset-study-v1", util.WorkspaceEpoch(), revision, req.DeckID, req.CardID})
+	raw, _ := json.Marshal([]string{action + "-study-v1", util.WorkspaceEpoch(), revision, req.DeckID, req.CardID})
 	res.Plan = resourceHash(raw)
 	res.ChangedSchedules = 1
-	if req.Action == "preview_reset" {
+	if !req.Writes() {
 		return res, nil
 	}
 	if req.Plan != res.Plan {
-		return nil, errors.New("preview this schedule before resetting it")
+		return nil, errors.New("preview this schedule before changing it")
 	}
 	deck, err := tx.study.deck(req.DeckID, false)
 	if err != nil {
@@ -118,11 +126,24 @@ func studyReset(req StudyRequest) (*StudyResult, error) {
 	if card == nil || card.BlockID() != res.Cards[0].BlockID {
 		return nil, errors.New("study card changed")
 	}
-	saved, err := studyBackupAction(StudyRequest{Action: "backup", Name: "Before schedule reset " + req.CardID, Revision: revision}, files, revision)
+	saved, err := studyBackupAction(StudyRequest{Action: "backup", Name: "Before schedule " + action + " " + req.CardID, Revision: revision}, files, revision)
 	if err != nil {
 		return nil, err
 	}
-	tx.study.reset(req.DeckID, card)
+	if action == "reset" {
+		tx.study.reset(req.DeckID, card)
+	} else {
+		c, ok := card.(*riff.FSRSCard)
+		if !ok {
+			return nil, errors.New("unsupported study schedule")
+		}
+		c.PausedUntil = 0
+		if action == "pause" {
+			c.PausedUntil = -1
+		}
+		c.SetNextDues(nil)
+		tx.study.dirty[req.DeckID] = true
+	}
 	if err = tx.study.install(); err != nil {
 		return nil, err
 	}
@@ -361,7 +382,12 @@ func (s *studyMutation) appendReview(log *riff.Log) error {
 	if log == nil {
 		return errors.New("missing review result")
 	}
-	rel := "storage/riff/logs/" + time.Unix(log.Reviewed, 0).Format("200601") + ".msgpack"
+	return s.appendMonth([]*riff.Log{log})
+}
+
+func (s *studyMutation) appendMonth(logs []*riff.Log) error {
+	month := time.Unix(logs[0].Reviewed, 0).Format("200601")
+	rel := "storage/riff/logs/" + month + ".msgpack"
 	path, err := studySourcePath(rel)
 	if err != nil {
 		return err
@@ -376,22 +402,31 @@ func (s *studyMutation) appendReview(log *riff.Log) error {
 	file := s.sources[rel]
 	// Carry existing entries through unchanged, including fields from other versions.
 	var entries []msgpack.RawMessage
+	seen := map[string]bool{}
 	if file.Before != nil {
 		if !studyDecode(file.Before, &entries) || entries == nil {
 			return errors.New("cannot append to unreadable study history")
 		}
 		for _, raw := range entries {
 			var entry riff.Log
-			if !studyDecode(raw, &entry) || entry.ID == "" || entry.ID == log.ID || entry.CardID == "" {
+			if !studyDecode(raw, &entry) || entry.ID == "" || seen[entry.ID] || entry.CardID == "" {
 				return errors.New("invalid study history entry")
 			}
+			seen[entry.ID] = true
 		}
 	}
-	raw, err := msgpack.Marshal(log)
-	if err != nil {
-		return err
+	for _, log := range logs {
+		if log == nil || log.ID == "" || log.CardID == "" || seen[log.ID] || time.Unix(log.Reviewed, 0).Format("200601") != month {
+			return errors.New("invalid or duplicate review")
+		}
+		seen[log.ID] = true
+		raw, e := msgpack.Marshal(log)
+		if e != nil {
+			return e
+		}
+		entries = append(entries, msgpack.RawMessage(raw))
 	}
-	file.after, err = msgpack.Marshal(append(entries, msgpack.RawMessage(raw)))
+	file.after, err = msgpack.Marshal(entries)
 	return err
 }
 

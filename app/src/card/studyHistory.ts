@@ -35,7 +35,7 @@ interface StudyResult {
     bytes: number;
     unavailableCards: number;
     unlinkedReviews: number;
-    cards: Array<{id: string; blockID: string; notebook: string; document: string; deckID: string; due: string; reps: number; lapses: number; reviews: number}>;
+    cards: Array<{id: string; blockID: string; notebook: string; document: string; deckID: string; due: string; reps: number; lapses: number; reviews: number; pausedUntil?: number}>;
     reviews: Array<{cardID: string; blockID: string; deckID: string; rating: number; reviewed: number; scheduledDays: number; elapsedDays: number}>;
     nextPage?: number;
     total: number;
@@ -205,7 +205,7 @@ export const openStudyHistory = () => {
             });
             return;
         } else if (action === "cards") {
-            row([l.flashcardDeck, l.agentCatBlock, l.flashcardDueCard, l.studyRepetitions, l.studyLapses, l.studyReviews, l.reset], true);
+            row([l.flashcardDeck, l.agentCatBlock, l.flashcardDueCard, l.studyRepetitions, l.studyLapses, l.studyReviews, l.studyAvailability, l.reset], true);
             for (const c of data.cards) {
                 const history = document.createElement("button");
                 history.className = "b3-button b3-button--text";
@@ -220,17 +220,22 @@ export const openStudyHistory = () => {
                 restart.className = "b3-button b3-button--text";
                 restart.textContent = l.studyReset;
                 restart.disabled = !c.reps || window.scribli.config.readonly;
-                restart.onclick = async () => {
+                const paused = c.pausedUntil < 0 || c.pausedUntil * 1000 > Date.now();
+                const toggle = document.createElement("button");
+                toggle.className = "b3-button b3-button--text";
+                toggle.textContent = paused ? l.studyResume : l.studyPause;
+                toggle.disabled = window.scribli.config.readonly;
+                const change = async (operation: string, title: string, tip: string) => {
                     const args = {deckID: c.deckID, cardID: c.id, revision};
-                    const preview = await fetchSyncPost("/api/riff/study", {action: "preview_reset", ...args});
+                    const preview = await fetchSyncPost("/api/riff/study", {action: `preview_${operation}`, ...args});
                     if (current !== seq) return;
                     if (preview.code !== 0) {
                         alert.textContent = preview.msg;
                         return;
                     }
-                    confirmDialog(l.studyReset, `${l.studyResetTip}<br>${c.blockID}<br>${l.studyRepetitions}: ${c.reps} → 0 / ${l.studyLapses}: ${c.lapses} → 0 / ${l.studyReviews}: ${c.reviews}`, async () => {
+                    confirmDialog(title, `${tip}<br>${c.blockID}<br>${l.studyReviews}: ${c.reviews}`, async () => {
                         if (current !== seq) return;
-                        const result = await fetchSyncPost("/api/riff/study", {action: "reset", ...args, plan: preview.data.plan});
+                        const result = await fetchSyncPost("/api/riff/study", {action: operation, ...args, plan: preview.data.plan});
                         if (result.code !== 0) {
                             alert.textContent = result.msg;
                             return;
@@ -240,6 +245,8 @@ export const openStudyHistory = () => {
                         if (backups.open) await manage("backups");
                     });
                 };
+                restart.onclick = () => change("reset", l.studyReset, `${l.studyResetTip}<br>${l.studyRepetitions}: ${c.reps} → 0 / ${l.studyLapses}: ${c.lapses} → 0`);
+                toggle.onclick = () => change(paused ? "resume" : "pause", toggle.textContent, l.studyPauseTip);
                 const origin = document.createElement("div");
                 origin.append(source(c.blockID));
                 for (const [label, id] of [[l.studySameNotebook, c.notebook], [l.studySameDocument, c.document]]) {
@@ -254,7 +261,8 @@ export const openStudyHistory = () => {
                     };
                     origin.append(bySource);
                 }
-                row([names.get(c.deckID), origin, new Date(c.due).toLocaleString(), String(c.reps), String(c.lapses), history, restart]);
+                const due = paused ? (c.pausedUntil < 0 ? l.studyPaused : `${l.studyBuried} ${new Date(c.pausedUntil * 1000).toLocaleString()}`) : new Date(c.due).toLocaleString();
+                row([names.get(c.deckID), origin, due, String(c.reps), String(c.lapses), history, toggle, restart]);
             }
         } else {
             row([l.flashcardDeck, l.agentCatBlock, l.studyReviewed, l.studyRating, l.studyScheduled, l.studyElapsed], true);

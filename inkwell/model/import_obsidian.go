@@ -19,6 +19,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,32 +68,43 @@ const (
 )
 
 type ObsidianVaultAnalysis struct {
-	Tables                  []string `json:"tables,omitempty"`
-	StudyCards              int      `json:"studyCards,omitempty"`
-	Export                  bool     `json:"export,omitempty"`
-	VaultName               string   `json:"vaultName"`
-	VaultPath               string   `json:"vaultPath"`
-	NotebookName            string   `json:"notebookName"`
-	MarkdownCount           int      `json:"markdownCount"`
-	SyntheticParentCount    int      `json:"syntheticParentCount"`
-	NameAdjustmentCount     int      `json:"nameAdjustmentCount"`
-	ImportableAssetCount    int      `json:"importableAssetCount"`
-	ImportableAssetSize     int64    `json:"importableAssetSize"`
-	UnreferencedFileCount   int      `json:"unreferencedFileCount"`
-	WikiLinkCount           int      `json:"wikiLinkCount"`
-	EmbedCount              int      `json:"embedCount"`
-	BlockIDCount            int      `json:"blockIDCount"`
-	FootnoteCount           int      `json:"footnoteCount"`
-	CommentCount            int      `json:"commentCount"`
-	MissingCount            int      `json:"missingCount"`
-	AmbiguousCount          int      `json:"ambiguousCount"`
-	UnsupportedCount        int      `json:"unsupportedCount"`
-	SkippedHiddenCount      int      `json:"skippedHiddenCount"`
-	SkippedLinkCount        int      `json:"skippedLinkCount"`
-	SkippedSpecialCount     int      `json:"skippedSpecialCount"`
-	SkippedNestedVaultCount int      `json:"skippedNestedVaultCount"`
-	BlockingErrors          []string `json:"blockingErrors"`
-	Warnings                []string `json:"warnings"`
+	StudyTyped              int            `json:"studyTyped,omitempty"`
+	StudyHints              int            `json:"studyHints,omitempty"`
+	EvernoteBooks           []string       `json:"evernoteBooks,omitempty"`
+	CanvasBoards            int            `json:"canvasBoards,omitempty"`
+	Layouts                 int            `json:"layouts,omitempty"`
+	PreviousImports         []string       `json:"previousImports,omitempty"`
+	StudyReviews            int            `json:"studyReviews,omitempty"`
+	StudyPaused             int            `json:"studyPaused,omitempty"`
+	StudyBuried             int            `json:"studyBuried,omitempty"`
+	Properties              []ImportColumn `json:"properties,omitempty"`
+	PropertyRows            int            `json:"propertyRows,omitempty"`
+	Tables                  []string       `json:"tables,omitempty"`
+	StudyCards              int            `json:"studyCards,omitempty"`
+	Export                  bool           `json:"export,omitempty"`
+	VaultName               string         `json:"vaultName"`
+	VaultPath               string         `json:"vaultPath"`
+	NotebookName            string         `json:"notebookName"`
+	MarkdownCount           int            `json:"markdownCount"`
+	SyntheticParentCount    int            `json:"syntheticParentCount"`
+	NameAdjustmentCount     int            `json:"nameAdjustmentCount"`
+	ImportableAssetCount    int            `json:"importableAssetCount"`
+	ImportableAssetSize     int64          `json:"importableAssetSize"`
+	UnreferencedFileCount   int            `json:"unreferencedFileCount"`
+	WikiLinkCount           int            `json:"wikiLinkCount"`
+	EmbedCount              int            `json:"embedCount"`
+	BlockIDCount            int            `json:"blockIDCount"`
+	FootnoteCount           int            `json:"footnoteCount"`
+	CommentCount            int            `json:"commentCount"`
+	MissingCount            int            `json:"missingCount"`
+	AmbiguousCount          int            `json:"ambiguousCount"`
+	UnsupportedCount        int            `json:"unsupportedCount"`
+	SkippedHiddenCount      int            `json:"skippedHiddenCount"`
+	SkippedLinkCount        int            `json:"skippedLinkCount"`
+	SkippedSpecialCount     int            `json:"skippedSpecialCount"`
+	SkippedNestedVaultCount int            `json:"skippedNestedVaultCount"`
+	BlockingErrors          []string       `json:"blockingErrors"`
+	Warnings                []string       `json:"warnings"`
 }
 
 type ObsidianVaultImportResult struct {
@@ -124,11 +136,13 @@ type ObsidianVaultTask struct {
 }
 
 type obsidianSourceFile struct {
-	RelPath string
-	AbsPath string
-	Size    int64
-	ModTime time.Time
-	IsMD    bool
+	canvasID string
+	digest   string
+	RelPath  string
+	AbsPath  string
+	Size     int64
+	ModTime  time.Time
+	IsMD     bool
 }
 
 type obsidianHeading struct {
@@ -159,6 +173,11 @@ type obsidianAssetPlan struct {
 }
 
 type obsidianVaultContext struct {
+	canvasDocs       map[string]*obsidianSourceFile
+	canvasData       map[string][]byte
+	properties       *TableImport
+	notionPages      map[string]*obsidianDocPlan
+	evernotePages    map[string]*obsidianDocPlan
 	Export           *notebookExport
 	Root             string
 	Files            map[string]*obsidianSourceFile
@@ -172,6 +191,7 @@ type obsidianVaultContext struct {
 }
 
 type obsidianTask struct {
+	Epoch     string
 	TaskID    string
 	State     string
 	Progress  int
@@ -242,7 +262,7 @@ func StartObsidianVaultAnalysis(localPath string) (*ObsidianVaultTask, error) {
 
 	taskID := ast.NewNodeID()
 	ctx, cancel := context.WithCancel(context.Background())
-	task := &obsidianTask{TaskID: taskID, State: ObsidianTaskStateQueued, Message: "Waiting to analyze", Cancel: cancel}
+	task := &obsidianTask{TaskID: taskID, Epoch: util.WorkspaceEpoch(), State: ObsidianTaskStateQueued, Message: "Waiting to analyze", Cancel: cancel}
 	obsidianTasks[taskID] = task
 	obsidianActive = taskID
 	ret := snapshotObsidianTask(task)
@@ -288,6 +308,10 @@ func CancelObsidianVaultTask(taskID string) (*ObsidianVaultTask, error) {
 }
 
 func StartObsidianVaultImport(taskID, notebookName string) (*ObsidianVaultTask, error) {
+	return StartReviewedNotebookImport(taskID, notebookName, false)
+}
+
+func StartReviewedNotebookImport(taskID, notebookName string, allowDuplicate bool) (*ObsidianVaultTask, error) {
 	release, err := util.TryWorkspaceWrite()
 	if err != nil {
 		return nil, err
@@ -299,13 +323,18 @@ func StartObsidianVaultImport(taskID, notebookName string) (*ObsidianVaultTask, 
 		release()
 		return nil, errors.New(Conf.Language(332))
 	}
-	if time.Now().After(task.ExpiresAt) {
+	if time.Now().After(task.ExpiresAt) || task.Epoch != util.WorkspaceEpoch() {
 		finishObsidianTaskLocked(task, ObsidianTaskStateCancelled, "Analysis expired", "")
 		obsidianTasksMu.Unlock()
 		release()
 		return nil, errors.New(Conf.Language(332))
 	}
 
+	if len(task.Analysis.PreviousImports) > 0 && !allowDuplicate {
+		obsidianTasksMu.Unlock()
+		release()
+		return nil, errors.New("confirm the repeated notebook import")
+	}
 	name := strings.TrimSpace(util.RemoveInvalid(notebookName))
 	if name == "" {
 		name = task.Analysis.NotebookName
@@ -455,7 +484,7 @@ func analyzeObsidianVaultTask(ctx context.Context, taskID, localPath string) {
 	analyze := analyzeObsidianVault
 	if export != nil {
 		// Only the engine's private staging directory may be under workspace/temp.
-		analyze = analyzeNotebookRoot
+		analyze = export.analyzeRoot
 	}
 	vaultContext, err := analyze(ctx, localPath, func(progress int, message string) {
 		updateObsidianTask(taskID, ObsidianTaskStateAnalyzing, progress, message)
@@ -475,6 +504,11 @@ func analyzeObsidianVaultTask(ctx context.Context, taskID, localPath string) {
 			return
 		}
 	}
+	vaultContext.Analysis.PreviousImports, err = vaultContext.previousImports()
+	if err != nil {
+		failObsidianTask(taskID, "analyzing", err, nil)
+		return
+	}
 	obsidianTasksMu.Lock()
 	task := obsidianTasks[taskID]
 	if task == nil || isObsidianTerminalState(task.State) {
@@ -486,6 +520,20 @@ func analyzeObsidianVaultTask(ctx context.Context, taskID, localPath string) {
 		vaultContext.Analysis.VaultName = export.name
 		vaultContext.Analysis.NotebookName = export.name
 		vaultContext.Analysis.StudyCards = len(export.cards)
+		for _, card := range export.cards {
+			if card.prompt.Answer != "" {
+				vaultContext.Analysis.StudyTyped++
+			}
+			if len(card.prompt.Hints) > 0 {
+				vaultContext.Analysis.StudyHints++
+			}
+			vaultContext.Analysis.StudyReviews += len(card.reviews)
+			if card.pausedUntil < 0 {
+				vaultContext.Analysis.StudyPaused++
+			} else if card.pausedUntil > 0 {
+				vaultContext.Analysis.StudyBuried++
+			}
+		}
 		handedOff = true
 	}
 	task.Context = vaultContext
@@ -515,6 +563,10 @@ func analyzeObsidianVault(ctx context.Context, localPath string, progress func(i
 }
 
 func analyzeNotebookRoot(ctx context.Context, root string, progress func(int, string)) (*obsidianVaultContext, error) {
+	return (&notebookExport{}).analyzeRoot(ctx, root, progress)
+}
+
+func (export *notebookExport) analyzeRoot(ctx context.Context, root string, progress func(int, string)) (*obsidianVaultContext, error) {
 	var err error
 	ret := &obsidianVaultContext{
 		Root: root, Files: map[string]*obsidianSourceFile{}, DocsByRel: map[string]*obsidianDocPlan{},
@@ -528,8 +580,45 @@ func analyzeNotebookRoot(ctx context.Context, root string, progress func(int, st
 		return nil, err
 	}
 	progress(20, "Planning documents")
+	if err = ret.planCanvasFiles(ctx); err != nil {
+		return nil, err
+	}
 	if err = planObsidianDocuments(ctx, ret); err != nil {
 		return nil, err
+	}
+	ret.indexNotionPages()
+	if len(export.onePages) > 0 {
+		ret.Export = export
+	}
+	ret.Analysis.Layouts = len(export.layouts)
+	if export.oneWarnings > 0 {
+		ret.Analysis.Warnings = append(ret.Analysis.Warnings, fmt.Sprintf("OneNote reported %d conversion warnings. Some objects may be missing or represented by placeholders. Keep the original export.", export.oneWarnings))
+	}
+	if export.protected > 0 {
+		ret.Analysis.Warnings = append(ret.Analysis.Warnings, fmt.Sprintf("%d notes contain encrypted sections preserved in original ENML attachments, not decrypted.", export.protected))
+	}
+	ret.Analysis.EvernoteBooks = export.evernoteBooks
+	for key, name := range export.resourceNames {
+		if asset := ret.Assets[key]; asset != nil {
+			asset.FinalName = util.AssetName(name, ast.NewNodeID())
+		}
+	}
+	if export.recognitionWarnings > 0 {
+		ret.Analysis.Warnings = append(ret.Analysis.Warnings, fmt.Sprintf("Could not read %d Evernote recognition indexes. Original attachments are preserved.", export.recognitionWarnings))
+	}
+	if len(export.evernote) > 0 {
+		ret.evernotePages = map[string]*obsidianDocPlan{}
+		duplicates := 0
+		for id, name := range export.evernote {
+			if name != "" {
+				ret.evernotePages[id] = ret.DocsByRel[obsidianPathKey(name)]
+			} else {
+				duplicates++
+			}
+		}
+		if duplicates > 0 {
+			ret.Analysis.Warnings = append(ret.Analysis.Warnings, fmt.Sprintf("%d duplicate Evernote note IDs; links to these notes remain external.", duplicates))
+		}
 	}
 	progress(35, "Analyzing Markdown syntax")
 	if err = analyzeObsidianDocuments(ctx, ret, progress); err != nil {
@@ -546,16 +635,27 @@ func analyzeNotebookRoot(ctx context.Context, root string, progress func(int, st
 			return nil, err
 		}
 		asset := ret.Assets[key]
-		if err = validateObsidianReadableFile(asset.Source); err != nil {
+		digest, readErr := migrationDigest(ctx, asset.Source.AbsPath, asset.Source.Size)
+		if asset.Source.digest != "" && digest != asset.Source.digest {
+			return nil, errors.New("Canvas source changed during review")
+		}
+		if err = readErr; err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if ret.ReferencedAssets[key] != nil {
 				return nil, fmt.Errorf("read referenced attachment [%s]: %w", asset.Source.RelPath, err)
 			}
 			ret.Analysis.Warnings = append(ret.Analysis.Warnings, asset.Source.RelPath)
 			continue
 		}
+		asset.Source.digest = digest
 		ret.ImportAssets[key] = asset
 		ret.Analysis.ImportableAssetCount++
 		ret.Analysis.ImportableAssetSize += asset.Source.Size
+	}
+	if err = ret.resolveCanvasFiles(ctx); err != nil {
+		return nil, err
 	}
 	ret.Analysis.UnreferencedFileCount = len(ret.ImportAssets) - len(ret.ReferencedAssets)
 	if ret.Analysis.UnreferencedFileCount < 0 {
@@ -709,6 +809,9 @@ func countObsidianSourceDocs(docs []*obsidianDocPlan) int {
 
 func planObsidianDocuments(ctx context.Context, vault *obsidianVaultContext) error {
 	var mdFiles []*obsidianSourceFile
+	for _, file := range vault.canvasDocs {
+		mdFiles = append(mdFiles, file)
+	}
 	for _, file := range vault.Files {
 		if file.IsMD {
 			mdFiles = append(mdFiles, file)
@@ -854,6 +957,7 @@ func uniqueObsidianTitle(parent, title string, uses map[string]map[string]int, a
 }
 
 func analyzeObsidianDocuments(ctx context.Context, vault *obsidianVaultContext, progress func(int, string)) error {
+	var properties propertyIndex
 	sourceCount := countObsidianSourceDocs(vault.Docs)
 	processed := 0
 	for _, doc := range vault.Docs {
@@ -870,6 +974,8 @@ func analyzeObsidianDocuments(ctx context.Context, vault *obsidianVaultContext, 
 		if !utf8.Valid(data) {
 			return fmt.Errorf("Markdown [%s] is not valid UTF-8", doc.Source.RelPath)
 		}
+		doc.Source.digest = resourceHash(data)
+		properties.add(doc, data)
 		scan := scanObsidianSource(data)
 		for _, blockID := range scan.BlockIDs {
 			if scan.Duplicates[blockID] {
@@ -893,6 +999,7 @@ func analyzeObsidianDocuments(ctx context.Context, vault *obsidianVaultContext, 
 		progress(35+processed*30/maxInt(sourceCount, 1), "Analyzing Markdown syntax")
 	}
 
+	properties.plan(vault)
 	for _, doc := range vault.Docs {
 		if doc.Synthetic {
 			continue
@@ -931,6 +1038,9 @@ func analyzeObsidianDocuments(ctx context.Context, vault *obsidianVaultContext, 
 }
 
 func readStableObsidianFile(file *obsidianSourceFile) ([]byte, error) {
+	if file.canvasID != "" {
+		return []byte("```scribli-canvas\n" + file.canvasID + "\n```\n"), nil
+	}
 	before, err := os.Stat(file.AbsPath)
 	if err != nil {
 		return nil, err
@@ -949,21 +1059,38 @@ func readStableObsidianFile(file *obsidianSourceFile) ([]byte, error) {
 	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return nil, errors.New("source file changed while reading")
 	}
+	if file.digest != "" && resourceHash(data) != file.digest {
+		return nil, errors.New("source contents changed after review")
+	}
 	return data, nil
 }
 
-func validateObsidianReadableFile(file *obsidianSourceFile) error {
-	opened, err := os.Open(file.AbsPath)
+func migrationDigest(ctx context.Context, file string, limit int64) (string, error) {
+	before, err := os.Lstat(file)
+	if err != nil || !before.Mode().IsRegular() || before.Size() > limit || util.IsSymlinkPath(file) || isObsidianResolvedLink(file) {
+		return "", errors.New("unsupported or changed import file")
+	}
+	opened, err := os.Open(file)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer opened.Close()
-	buffer := make([]byte, 1)
-	_, err = opened.Read(buffer)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
+	h := sha256.New()
+	for remaining := before.Size(); remaining > 0; {
+		if err = ctx.Err(); err != nil {
+			return "", err
+		}
+		n, e := io.CopyN(h, opened, min(remaining, 1<<20))
+		if e != nil {
+			return "", e
+		}
+		remaining -= n
 	}
-	return validateObsidianSourceMetadata(file)
+	after, err := opened.Stat()
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return "", errors.New("import file changed while reading")
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
 func buildObsidianHeadingIndex(doc *obsidianDocPlan, tree *parse.Tree) {
@@ -1060,6 +1187,11 @@ func resolveObsidianTarget(vault *obsidianVaultContext, current *obsidianDocPlan
 	}
 
 	ext := strings.ToLower(path.Ext(docPart))
+	if ext == ".canvas" {
+		if doc, status := resolveObsidianDocument(vault, current, docPart); status == "resolved" && doc.Source != nil && doc.Source.canvasID != "" {
+			return obsidianResolvedTarget{Status: "resolved", Doc: doc, ID: doc.ID}
+		}
+	}
 	if ext != "" && ext != ".md" {
 		if fragment != "" {
 			docPart = strings.TrimSuffix(docPart, "#"+fragment)
@@ -1249,6 +1381,27 @@ func resolveObsidianMarkdownDestination(vault *obsidianVaultContext, current *ob
 		return resolveObsidianDocumentFragment(current, strings.TrimPrefix(destination, "#"))
 	}
 	lowerDestination := strings.ToLower(destination)
+	if vault.Export != nil && len(vault.Export.onePages) > 0 {
+		if id := oneNoteLinkID(destination); id != "" {
+			if name, found := vault.Export.onePages[id]; found {
+				if name == "" {
+					return obsidianResolvedTarget{Status: "ambiguous"}
+				}
+				if doc := vault.DocsByRel[obsidianPathKey(name)]; doc != nil {
+					return obsidianResolvedTarget{Status: "resolved", Doc: doc, ID: doc.ID}
+				}
+			}
+			return obsidianResolvedTarget{Status: "missing"}
+		}
+	}
+	if len(vault.evernotePages) > 0 {
+		if doc := vault.evernotePages[evernoteLinkID(destination)]; doc != nil {
+			return obsidianResolvedTarget{Status: "resolved", Doc: doc, ID: doc.ID}
+		}
+	}
+	if doc := vault.notionPages[notionLinkID(destination)]; doc != nil {
+		return obsidianResolvedTarget{Status: "resolved", Doc: doc, ID: doc.ID}
+	}
 	if strings.HasPrefix(destination, "/") || strings.Contains(destination, "://") || strings.HasPrefix(lowerDestination, "data:") ||
 		strings.HasPrefix(lowerDestination, "mailto:") || strings.HasPrefix(lowerDestination, "file:") || strings.HasPrefix(lowerDestination, "obsidian:") {
 		return obsidianResolvedTarget{Status: "unsupported"}
@@ -1262,6 +1415,20 @@ func resolveObsidianMarkdownDestination(vault *obsidianVaultContext, current *ob
 	if index := strings.Index(decoded, "#"); index >= 0 {
 		fragment = decoded[index+1:]
 		decoded = decoded[:index]
+	}
+	if ext := strings.ToLower(path.Ext(decoded)); ext == ".html" || ext == ".htm" {
+		target := strings.TrimSuffix(decoded, path.Ext(decoded))
+		if doc := vault.DocsByRel[obsidianPathKey(path.Join(path.Dir(current.RelPath), target))]; doc != nil {
+			if fragment != "" {
+				return resolveObsidianDocumentFragment(doc, fragment)
+			}
+			return obsidianResolvedTarget{Status: "resolved", Doc: doc, ID: doc.ID}
+		}
+	}
+	if strings.EqualFold(path.Ext(decoded), ".canvas") {
+		if doc := vault.DocsByRel[obsidianPathKey(path.Join(path.Dir(current.RelPath), decoded))]; doc != nil && doc.Source != nil && doc.Source.canvasID != "" {
+			return obsidianResolvedTarget{Status: "resolved", Doc: doc, ID: doc.ID}
+		}
 	}
 	if strings.EqualFold(path.Ext(decoded), ".md") {
 		doc, status := resolveObsidianDocument(vault, current, strings.TrimSuffix(decoded, path.Ext(decoded)))
@@ -1677,7 +1844,7 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 		}
 		asset := vault.ImportAssets[key]
 		destination := filepath.Join(assetsTemp, asset.FinalName)
-		if err := copyStableObsidianFile(asset.Source, destination); err != nil {
+		if err := copyStableObsidianFile(ctx, asset.Source, destination); err != nil {
 			failObsidianTask(taskID, "staging", fmt.Errorf("copy attachment [%s]: %w", asset.Source.RelPath, err), nil)
 			removeObsidianTemp(taskID)
 			return
@@ -1708,6 +1875,14 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 	}
 	result.NotebookID = boxID
 	result.NotebookName = notebookName
+	receipt := vault.receipt(result)
+	if err = receipt.save(); err != nil {
+		result.Incomplete = true
+		markObsidianNotebookIncomplete(boxID, notebookName)
+		failObsidianTask(taskID, "receipt", err, result)
+		removeObsidianTemp(taskID)
+		return
+	}
 
 	if !updateObsidianTask(taskID, ObsidianTaskStateWriting, 86, "Writing notebook") {
 		markObsidianNotebookIncomplete(boxID, notebookName)
@@ -1763,6 +1938,15 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 		}
 	}
 
+	if len(vault.canvasData) > 0 || vault.Export != nil && len(vault.Export.layouts) > 0 {
+		if err = vault.installImportedLayouts(&receipt); err != nil {
+			result.Incomplete = true
+			markObsidianNotebookIncomplete(boxID, notebookName)
+			failObsidianTask(taskID, "layouts", err, result)
+			removeObsidianTemp(taskID)
+			return
+		}
+	}
 	updateObsidianTask(taskID, ObsidianTaskStateIndexing, 95, "Indexing notebook")
 	existed, err := Mount(boxID)
 	if err != nil {
@@ -1780,7 +1964,16 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 		removeObsidianTemp(taskID)
 		return
 	}
-	if vault.Export != nil && len(vault.Export.tables) > 0 {
+	if vault.properties != nil {
+		if err = installArchiveKit(boxID, &KitRequest{NewDocument: "Note properties", Import: vault.properties}); err != nil {
+			result.Incomplete = true
+			markObsidianNotebookIncomplete(boxID, notebookName)
+			failObsidianTask(taskID, "tables", err, result)
+			removeObsidianTemp(taskID)
+			return
+		}
+	}
+	if vault.Export != nil && len(vault.Export.tables)+len(vault.Export.boards) > 0 {
 		if err = vault.installTables(boxID); err != nil {
 			result.Incomplete = true
 			markObsidianNotebookIncomplete(boxID, notebookName)
@@ -1790,13 +1983,21 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 		}
 	}
 	if vault.Export != nil && len(vault.Export.cards) > 0 {
-		if err = installAnki(boxID, vault); err != nil {
+		if err = installAnki(boxID, vault, &receipt); err != nil {
 			result.Incomplete = true
 			markObsidianNotebookIncomplete(boxID, notebookName)
 			failObsidianTask(taskID, "study", err, result)
 			removeObsidianTemp(taskID)
 			return
 		}
+	}
+	receipt.Incomplete = false
+	if err = receipt.save(); err != nil {
+		result.Incomplete = true
+		markObsidianNotebookIncomplete(boxID, notebookName)
+		failObsidianTask(taskID, "receipt", err, result)
+		removeObsidianTemp(taskID)
+		return
 	}
 	event := util.NewCmdResult("createnotebook", 0, util.PushModeBroadcast)
 	event.Data = map[string]any{"box": box, "existed": existed}
@@ -1813,6 +2014,11 @@ func importObsidianVaultTask(ctx context.Context, taskID, notebookName string) {
 }
 
 func revalidateObsidianVault(ctx context.Context, vault *obsidianVaultContext) error {
+	if vault.Export != nil {
+		if err := vault.Export.validate(ctx); err != nil {
+			return err
+		}
+	}
 	fresh := &obsidianVaultContext{
 		Root: vault.Root, Files: map[string]*obsidianSourceFile{}, Assets: map[string]*obsidianAssetPlan{},
 		Analysis: &ObsidianVaultAnalysis{BlockingErrors: []string{}, Warnings: []string{}},
@@ -1822,7 +2028,7 @@ func revalidateObsidianVault(ctx context.Context, vault *obsidianVaultContext) e
 	}
 	originalMarkdown := map[string]bool{}
 	for _, doc := range vault.Docs {
-		if !doc.Synthetic {
+		if !doc.Synthetic && doc.Source.canvasID == "" {
 			originalMarkdown[obsidianPathKey(doc.Source.RelPath)] = true
 		}
 	}
@@ -2376,7 +2582,7 @@ func writeObsidianTempTree(docsTemp string, tree *parse.Tree) error {
 	return filelock.WriteFile(target, data)
 }
 
-func copyStableObsidianFile(source *obsidianSourceFile, destination string) error {
+func copyStableObsidianFile(ctx context.Context, source *obsidianSourceFile, destination string) error {
 	if err := validateObsidianSourceMetadata(source); err != nil {
 		return err
 	}
@@ -2385,6 +2591,9 @@ func copyStableObsidianFile(source *obsidianSourceFile, destination string) erro
 	}
 	if err := filelock.Copy(source.AbsPath, destination); err != nil {
 		return err
+	}
+	if digest, err := migrationDigest(ctx, destination, source.Size); err != nil || digest != source.digest {
+		return errors.New("attachment contents changed after review")
 	}
 	return validateObsidianSourceMetadata(source)
 }

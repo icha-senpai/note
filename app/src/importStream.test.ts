@@ -1,6 +1,13 @@
 import {strict as assert} from "node:assert";
 import {test} from "node:test";
-import {indexTable} from "./importStream";
+import {indexTable, streamIdentity} from "./importStream";
+
+test("resume identity binds later bytes and the selected delimiter", async () => {
+    const prefix = "a".repeat(1024 * 1024);
+    const digest = (tail: string, separator = 44) => streamIdentity(new Blob([prefix, tail]), separator, () => true);
+    assert.notEqual(await digest("b"), await digest("c"));
+    assert.notEqual(await digest("b"), await digest("b", 9));
+});
 
 test("streaming boundaries preserve quoted newlines, UTF-8 and the last unterminated line", async () => {
     const header = "title,note\r\n";

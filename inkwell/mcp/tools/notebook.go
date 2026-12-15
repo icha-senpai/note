@@ -32,7 +32,7 @@ var NotebookTool = &Tool{
 	InputSchema: ToolSchema{
 		Type: "object",
 		Properties: map[string]Property{
-			"action":      {Type: "string", Description: "Operation", Enum: []string{"list", "removed", "preview_restore", "restore", "recovery_status", "open", "close", "create", "rename", "remove", "set_icon", "random_icon"}},
+			"action":      {Type: "string", Description: "imports lists notebook migration receipts. preview_import_archive(id) reviews moving an unchanged import to history; archive_import(id, plan) applies.", Enum: []string{"list", "removed", "preview_restore", "restore", "recovery_status", "open", "close", "create", "rename", "remove", "set_icon", "random_icon", "imports", "preview_import_archive", "archive_import"}},
 			"historyPath": {Type: "string", Description: "Deleted notebook path from removed. Use preview_restore first. An occupied destination cannot be restored."},
 			"plan":        {Type: "string", Description: "For restore, repeat historyPath and plan from preview_restore. Restores original IDs. Open-state histories reload the workspace."},
 			"id":          {Type: "string", Description: "Notebook ID (for open, close, rename, remove, set_icon, random_icon)"},
@@ -44,9 +44,9 @@ var NotebookTool = &Tool{
 	OutputSchema: structuredOutputSchema(),
 	EffectScope:  EffectScopeLocal,
 	ActionEffects: mergeEffectMaps(
-		effectMap(ToolEffects{LocalRead: true}, "list", "recovery_status", "removed", "preview_restore"),
+		effectMap(ToolEffects{LocalRead: true}, "list", "recovery_status", "removed", "preview_restore", "imports", "preview_import_archive"),
 		effectMap(ToolEffects{LocalStateWrite: true}, "open", "close"),
-		effectMap(ToolEffects{LocalWrite: true}, "create", "rename", "remove", "set_icon", "random_icon", "restore"),
+		effectMap(ToolEffects{LocalWrite: true}, "create", "rename", "remove", "set_icon", "random_icon", "restore", "archive_import"),
 	),
 	Handler: notebookHandler,
 }
@@ -58,6 +58,27 @@ func init() {
 func notebookHandler(args map[string]any) (CallToolResult, error) {
 	action, _ := args["action"].(string)
 	switch action {
+	case "imports":
+		items, err := model.NotebookImports()
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		for i := range items {
+			items[i].Name = redactSensitiveText(items[i].Name)
+		}
+		return structuredTextResult("Notebook imports", map[string]any{"imports": items}), nil
+	case "preview_import_archive", "archive_import":
+		id, _ := args["id"].(string)
+		plan, _ := args["plan"].(string)
+		if (action == "archive_import") != (plan != "") {
+			return errorResult("supply the reviewed plan only when applying"), nil
+		}
+		r, err := model.ReviewNotebookImport(id, plan)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
+		r.Name = redactSensitiveText(r.Name)
+		return structuredTextResult("Notebook "+action, map[string]any{"receipt": r}), nil
 	case "removed":
 		items, err := model.GetNotebookHistory()
 		if err != nil {

@@ -122,6 +122,7 @@ Required tools:
 - Go matching the `go` directive in `inkwell/go.mod`.
 - Node.js and pnpm matching `app/package.json`.
 - On Windows, a C compiler is required for CGO Inkwell builds. The local setup has used `w64devkit`.
+- Native OneNote import uses a bundled offline reader. Build it with `scripts\build-onenote.bat` before packaging x64 (current stable Rust MSVC, Visual Studio C++ build tools and Node required). `scripts\win-build.bat` invokes it for each selected architecture. The installed app does not require Rust or Office. See [migration formats and limits](docs/IMPORT-MIGRATION.md).
 
 Install frontend dependencies:
 

@@ -1,0 +1,19 @@
+[package]
+name = "scribli-onenote"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "scribli-onenote"
+path = "main.rs"
+
+[dependencies]
+onenote_parser = "=2.1.1"
+typed-path = "0.12"
+cab = "0.6"
+serde_json = "1"
+
+[profile.release]
+strip = true

@@ -140,6 +140,14 @@ if defined BUILD_ARM64 (
     )
 )
 
+if defined BUILD_AMD64 (
+    call "%SCRIPT_DIR%\build-onenote.bat" x86_64-pc-windows-msvc inkwell
+    if errorlevel 1 exit /b 1
+)
+if defined BUILD_ARM64 (
+    call "%SCRIPT_DIR%\build-onenote.bat" aarch64-pc-windows-msvc inkwell-arm64
+    if errorlevel 1 exit /b 1
+)
 if defined BUILD_AMD64 goto electron
 if defined BUILD_ARM64 goto electron
 goto :skipelectron

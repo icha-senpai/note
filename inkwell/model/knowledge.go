@@ -501,6 +501,10 @@ func (s *knowledgeState) apply(e KnowledgeEvent) error {
 		if len(e.Runs) != 1 {
 			return errors.New("missing run record")
 		}
+	case "rollback_import":
+		if !ast.IsNodeIDPattern(e.Object) {
+			return errors.New("invalid import document")
+		}
 	case "collection":
 		if e.Collection == nil || !ast.IsNodeIDPattern(e.Collection.ID) {
 			return errors.New("invalid stored collection")

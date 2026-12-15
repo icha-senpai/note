@@ -101,7 +101,8 @@ const waitForMainPage = async (browser) => {
 };
 
 const waitForRenderer = async (page) => {
-    await page.waitForFunction(() => Boolean(window.scribli?.layout?.centerLayout?.children?.length && window.openFileByURL), null, {timeout: readyTimeout});
+    // Hidden Electron windows can suspend the default animation-frame polling.
+    await page.waitForFunction(() => Boolean(window.scribli?.layout?.centerLayout?.children?.length && window.openFileByURL), null, {timeout: readyTimeout, polling: 100});
 };
 
 const startSession = async (testInfo, options, shared) => {

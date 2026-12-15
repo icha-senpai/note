@@ -211,7 +211,7 @@ func (p *kitIntent) finish(path string, j *knowledgeJournal) error {
 	*j = *latest
 	for _, e := range p.Events {
 		switch e.Action {
-		case "save_project", "save_workspace", "collection", "save_database_action", "save_record_layout":
+		case "save_project", "save_workspace", "collection", "save_database_action", "save_record_layout", "rollback_import":
 		default:
 			return errors.New("unexpected kit metadata")
 		}

@@ -7,13 +7,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/icha-senpai/note/inkwell/treenode"
 	"github.com/icha-senpai/note/inkwell/util"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 	"github.com/icha-senpai/note/third_party/forks/riff"
@@ -21,14 +25,15 @@ import (
 )
 
 type StudyBackup struct {
-	Version  int       `json:"version"`
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Created  time.Time `json:"created"`
-	Revision string    `json:"revision"`
-	Cards    int       `json:"cards"`
-	Reviews  int       `json:"reviews"`
-	Bytes    int64     `json:"bytes"`
+	ImportDecks []string  `json:"importDecks,omitempty"`
+	Version     int       `json:"version"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Created     time.Time `json:"created"`
+	Revision    string    `json:"revision"`
+	Cards       int       `json:"cards"`
+	Reviews     int       `json:"reviews"`
+	Bytes       int64     `json:"bytes"`
 }
 
 // Keep recovery copies outside the synchronized data tree and on the same
@@ -105,6 +110,19 @@ func writeStudyManifest(dir string, b *StudyBackup) error {
 	return os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600)
 }
 
+// Windows may briefly deny a directory rename while a reader holds a child
+// open. Retry just that rename, never replay a reviewed restore.
+func renameStudyDirectory(from, to string) error {
+	for delay := 10 * time.Millisecond; ; delay *= 2 {
+		err := os.Rename(from, to)
+		if err == nil || runtime.GOOS != "windows" || delay > 400*time.Millisecond ||
+			(!errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.Errno(32))) {
+			return err
+		}
+		time.Sleep(delay)
+	}
+}
+
 // The old directory remains retrievable even if the process stops between
 // renames. If the second rename never happened, put the original back.
 func finishStudySwap() error {
@@ -120,18 +138,24 @@ func finishStudySwap() error {
 	old := filepath.Join(pending, "riff")
 	destination := filepath.Join(root, b.ID)
 	if _, err = os.Lstat(old); os.IsNotExist(err) {
-		return os.Rename(pending, filepath.Join(root, ".unused-"+b.ID))
+		return renameStudyDirectory(pending, filepath.Join(root, ".unused-"+b.ID))
+	} else if err != nil {
+		return err
 	}
-	if _, rev, e := readStudyFiles(old, true); e != nil || rev != b.Revision {
+	if _, rev, e := readStudyFiles(old, true); e != nil {
+		return fmt.Errorf("verify pending study backup: %w", e)
+	} else if rev != b.Revision {
 		return errors.New("interrupted study restore requires recovery")
 	}
 	if _, err = os.Lstat(getRiffDir()); os.IsNotExist(err) {
-		if err = os.Rename(old, getRiffDir()); err != nil {
+		if err = renameStudyDirectory(old, getRiffDir()); err != nil {
 			return err
 		}
 		destination = filepath.Join(root, ".unused-"+b.ID)
+	} else if err != nil {
+		return err
 	}
-	return os.Rename(pending, destination)
+	return renameStudyDirectory(pending, destination)
 }
 
 func studyScheduleDiff(live, target map[string][]byte) (int, error) {
@@ -161,7 +185,7 @@ func studyScheduleDiff(live, target map[string][]byte) (int, error) {
 			if other == nil || other.BlockID() != c.BlockID() {
 				return 0, mismatch
 			}
-			if *c.C != *other.C {
+			if *c.C != *other.C || c.PausedUntil != other.PausedUntil {
 				changed++
 			}
 		}
@@ -179,6 +203,10 @@ type StudyReviewDiff struct {
 // Equal review totals can hide divergent offline edits. Match by permanent
 // log identity, not by month file, schedule or timestamp.
 func compareStudyReviews(live, backup map[string][]byte) (*StudyReviewDiff, error) {
+	return compareSelectedReviews(live, backup, nil)
+}
+
+func compareSelectedReviews(live, backup map[string][]byte, selected map[string]bool) (*StudyReviewDiff, error) {
 	diff := &StudyReviewDiff{}
 	current := map[string]*riff.Log{}
 	for i, files := range []map[string][]byte{live, backup} {
@@ -193,6 +221,9 @@ func compareStudyReviews(live, backup map[string][]byte) (*StudyReviewDiff, erro
 			for _, entry := range logs {
 				if entry == nil {
 					return nil, errors.New("invalid study history entry")
+				}
+				if selected != nil && !selected[entry.CardID] {
+					continue
 				}
 				if i == 0 {
 					current[entry.ID] = entry
@@ -263,6 +294,122 @@ func mergeStudyFiles(live, backup map[string][]byte, schedules string) (map[stri
 	return out, nil
 }
 
+// Only the original cards from this notebook are eligible. Keep other
+// schedules opaque, even if their deck also contains imported cards.
+func restoreImportFiles(box string, b *StudyBackup, live, saved map[string][]byte, selected map[string]bool) (map[string][]byte, error) {
+	r, err := notebookReceipt(box)
+	if err != nil || r.Incomplete || r.Format != "apkg" || r.Cards < 1 || r.StudyBackup != b.ID || b.Name != "Anki / "+box {
+		return nil, errors.New("no matching Anki import checkpoint")
+	}
+	out := maps.Clone(live)
+	decks := map[string]bool{}
+	for _, id := range b.ImportDecks {
+		decks[id] = true
+	}
+	for name, data := range saved {
+		if !strings.HasSuffix(name, ".cards") {
+			continue
+		}
+		if len(decks) > 0 && !decks[strings.TrimSuffix(name, ".cards")] {
+			continue
+		}
+		var original, current map[string]msgpack.RawMessage
+		if !studyDecode(data, &original) {
+			return nil, errors.New("invalid checkpoint schedules")
+		}
+		changed := false
+		for id, raw := range original {
+			var c riff.FSRSCard
+			if !studyDecode(raw, &c) {
+				return nil, errors.New("invalid checkpoint card")
+			}
+			bt := treenode.GetBlockTree(c.BlockID())
+			if bt == nil || bt.BoxID != box {
+				continue
+			}
+			if current == nil && !studyDecode(live[name], &current) {
+				return nil, errors.New("imported deck unavailable")
+			}
+			var now riff.FSRSCard
+			if !studyDecode(current[id], &now) || now.BlockID() != c.BlockID() {
+				return nil, errors.New("imported card membership changed")
+			}
+			selected[id] = true
+			if *now.C != *c.C || now.PausedUntil != c.PausedUntil {
+				current[id] = raw
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		if err = enc.EncodeMapLen(len(current)); err != nil {
+			return nil, err
+		}
+		for _, id := range slices.Sorted(maps.Keys(current)) {
+			if err = enc.EncodeString(id); err != nil {
+				return nil, err
+			}
+			buf.Write(current[id])
+		}
+		out[name] = buf.Bytes()
+	}
+	if len(selected) != r.Cards {
+		return nil, errors.New("open the original notebook and check imported card membership")
+	}
+	// Monthly files mix unrelated cards. Preserve their raw entries and
+	// replace only the selected reviews, including months absent on one side.
+	months := map[string]bool{}
+	for _, files := range []map[string][]byte{live, saved} {
+		for name := range files {
+			if strings.HasPrefix(name, "logs/") {
+				months[name] = true
+			}
+		}
+	}
+	for name := range months {
+		var kept, old, replacement []msgpack.RawMessage
+		for i, data := range [][]byte{live[name], saved[name]} {
+			if data == nil {
+				continue
+			}
+			var entries []msgpack.RawMessage
+			if !studyDecode(data, &entries) {
+				return nil, errors.New("invalid review month")
+			}
+			for _, entry := range entries {
+				var log riff.Log
+				if !studyDecode(entry, &log) {
+					return nil, errors.New("invalid review entry")
+				}
+				if selected[log.CardID] {
+					if i == 0 {
+						old = append(old, entry)
+					} else {
+						replacement = append(replacement, entry)
+					}
+				} else if i == 0 {
+					kept = append(kept, entry)
+				}
+			}
+		}
+		if slices.EqualFunc(old, replacement, func(a, b msgpack.RawMessage) bool { return bytes.Equal(a, b) }) {
+			continue
+		}
+		if len(kept)+len(replacement) == 0 {
+			delete(out, name)
+			continue
+		}
+		out[name], err = msgpack.Marshal(append(kept, replacement...))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func studyBackupAction(req StudyRequest, files map[string][]byte, revision string) (*StudyResult, error) {
 	root := studyBackupDir()
 	if util.IsSymlinkPath(root) || util.IsSymlinkPath(util.DataDir) {
@@ -308,16 +455,32 @@ func studyBackupAction(req StudyRequest, files map[string][]byte, revision strin
 	if err != nil || b.Cards != check.StoredCards || b.Reviews != check.StoredReviews || b.Bytes != check.Bytes {
 		return nil, errors.New("inconsistent study backup")
 	}
+	var selected map[string]bool
+	if req.ImportID != "" {
+		selected = map[string]bool{}
+		target, err = restoreImportFiles(req.ImportID, b, files, target, selected)
+		if err != nil {
+			return nil, err
+		}
+		rev = studyRevision(target)
+		check, err = inspectStudy(StudyRequest{Action: "inventory"}, target, rev)
+		if err != nil {
+			return nil, err
+		}
+	}
 	res.ChangedSchedules, err = studyScheduleDiff(files, target)
 	if err != nil {
 		return nil, err
 	}
-	res.ReviewDiff, err = compareStudyReviews(files, target)
+	res.ReviewDiff, err = compareSelectedReviews(files, target, selected)
 	if err != nil {
 		return nil, err
 	}
 	res.Backup = b
 	raw, _ := json.Marshal([]any{"restore-study-v1", util.WorkspaceEpoch(), revision, b})
+	if req.ImportID != "" {
+		raw, _ = json.Marshal([]any{"restore-import-v1", util.WorkspaceEpoch(), revision, b, req.ImportID, rev})
+	}
 	merge := req.Action == "preview_merge" || req.Action == "merge"
 	if merge {
 		target, err = mergeStudyFiles(files, target, req.Schedules)
@@ -333,7 +496,7 @@ func studyBackupAction(req StudyRequest, files map[string][]byte, revision strin
 		raw, _ = json.Marshal([]any{"merge-study-v1", util.WorkspaceEpoch(), revision, b, req.Schedules, rev})
 	}
 	res.Plan = resourceHash(raw)
-	if req.Action == "preview_restore" || req.Action == "preview_merge" {
+	if req.Action == "preview_restore" || req.Action == "preview_restore_import" || req.Action == "preview_merge" {
 		return res, nil
 	}
 	if req.Plan != res.Plan || revision == rev {
@@ -355,17 +518,17 @@ func studyBackupAction(req StudyRequest, files map[string][]byte, revision strin
 		return nil, err
 	}
 	pending := filepath.Join(root, ".pending")
-	if err = os.Rename(journal, pending); err != nil {
+	if err = renameStudyDirectory(journal, pending); err != nil {
 		return nil, err
 	}
-	if err = os.Rename(getRiffDir(), filepath.Join(pending, "riff")); err == nil {
+	if err = renameStudyDirectory(getRiffDir(), filepath.Join(pending, "riff")); err == nil {
 		if _, got, e := readStudyFiles(filepath.Join(pending, "riff"), true); e != nil || got != revision {
-			if back := os.Rename(filepath.Join(pending, "riff"), getRiffDir()); back != nil {
+			if back := renameStudyDirectory(filepath.Join(pending, "riff"), getRiffDir()); back != nil {
 				return nil, back
 			}
 			err = errors.New("study data changed during restore")
 		} else {
-			err = os.Rename(filepath.Join(stage, "riff"), getRiffDir())
+			err = renameStudyDirectory(filepath.Join(stage, "riff"), getRiffDir())
 		}
 	}
 	if err != nil {
@@ -375,12 +538,14 @@ func studyBackupAction(req StudyRequest, files map[string][]byte, revision strin
 		return nil, err
 	}
 	_ = os.Remove(stage)
-	// Reload the active generation even if finalizing the backup name fails.
-	loadFlashcardsLocked()
-	if _, e := os.Lstat(pending); !os.IsNotExist(e) {
-		return nil, errors.New("study files switched; restart to finish recovery")
-	}
+	// The new generation is live even when the old one cannot yet be archived.
+	// Never leave the pre-restore decks in memory over the new files.
+	finalizeErr := finishStudySwap()
+	reloadErr := loadActiveFlashcardsLocked()
 	IncSync()
+	if err = errors.Join(finalizeErr, reloadErr); err != nil {
+		return nil, fmt.Errorf("study files switched; restart to finish recovery: %w", err)
+	}
 	check.Backup, check.Previous, check.ChangedSchedules = b, current, res.ChangedSchedules
 	check.ReviewDiff, check.MergedRevision, check.MergedReviews = res.ReviewDiff, res.MergedRevision, res.MergedReviews
 	return check, nil

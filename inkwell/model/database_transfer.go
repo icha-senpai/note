@@ -21,22 +21,28 @@ import (
 )
 
 type DatabaseTransfer struct {
-	IncludeFormulas  bool     `json:"includeFormulas,omitempty"`
-	IncludeRelations bool     `json:"includeRelations,omitempty"`
-	Mode             string   `json:"mode"`
-	Format           string   `json:"format"`
-	Data             string   `json:"data,omitempty"`
-	Match            string   `json:"match,omitempty"`
-	Fields           []string `json:"fields,omitempty"`
-	ClearBlank       bool     `json:"clearBlank,omitempty"`
-	Encoded          bool     `json:"encoded,omitempty"`
+	AllowDuplicate   bool        `json:"allowDuplicate,omitempty"`
+	Stream           *ImportPart `json:"stream,omitempty"`
+	IncludeFormulas  bool        `json:"includeFormulas,omitempty"`
+	IncludeRelations bool        `json:"includeRelations,omitempty"`
+	Mode             string      `json:"mode"`
+	Format           string      `json:"format"`
+	Data             string      `json:"data,omitempty"`
+	Match            string      `json:"match,omitempty"`
+	Fields           []string    `json:"fields,omitempty"`
+	ClearBlank       bool        `json:"clearBlank,omitempty"`
+	Encoded          bool        `json:"encoded,omitempty"`
 }
 
 type TransferResult struct {
-	Headers []string `json:"headers"`
-	Fields  []string `json:"fields"`
-	Rows    int      `json:"rows"`
-	Data    string   `json:"data,omitempty"`
+	Duplicates   int      `json:"duplicates,omitempty"`
+	PartialIndex bool     `json:"partialIndex,omitempty"`
+	Encoded      bool     `json:"encoded,omitempty"`
+	Completed    int      `json:"completed,omitempty"`
+	Headers      []string `json:"headers"`
+	Fields       []string `json:"fields"`
+	Rows         int      `json:"rows"`
+	Data         string   `json:"data,omitempty"`
 }
 
 const transferSize = 8 << 20
@@ -123,9 +129,15 @@ func transferValue(key *av.Key, text string, encoded bool) (any, error) {
 		if d, err := time.ParseInLocation(time.DateOnly, text, time.Local); err == nil && d.Format(time.DateOnly) == text {
 			return map[string]any{"start": float64(d.UnixMilli()), "dateOnly": true}, nil
 		}
+		for _, layout := range []string{time.DateTime, "2006-01-02T15:04:05", time.RFC3339} {
+			d, err := time.ParseInLocation(layout, text, time.Local)
+			if err == nil && len(text) >= 19 && d.Nanosecond()%1000000 == 0 && d.Format(time.DateTime) == strings.Replace(text[:19], "T", " ", 1) {
+				return map[string]any{"start": float64(d.UnixMilli()), "dateOnly": false}, nil
+			}
+		}
 		var date map[string]any
 		if json.Unmarshal([]byte(text), &date) != nil {
-			return nil, errors.New("expected YYYY-MM-DD or date JSON")
+			return nil, errors.New("expected YYYY-MM-DD, a date-time with seconds, or date JSON")
 		}
 		return date, nil
 	case av.KeyTypeSelect, av.KeyTypeMSelect:

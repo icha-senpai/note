@@ -652,6 +652,31 @@ func importZipMd(c *gin.Context) {
 	}
 }
 
+func notebookImportHistory(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	var err error
+	ret.Data, err = model.NotebookImports()
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+	}
+}
+
+func archiveNotebookImport(c *gin.Context) {
+	ret := gulu.Ret.NewResult()
+	defer c.JSON(http.StatusOK, ret)
+	var req struct{ Notebook, Plan string }
+	if err := c.ShouldBindJSON(&req); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	var err error
+	ret.Data, err = model.ReviewNotebookImport(req.Notebook, req.Plan)
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+	}
+}
+
 func startObsidianVaultAnalysis(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
@@ -708,7 +733,8 @@ func startObsidianVaultImport(c *gin.Context) {
 		util.BindJsonArg("notebookName", &notebookName, true, true)) || util.InvalidIDPattern(taskID, ret) {
 		return
 	}
-	task, err := model.StartObsidianVaultImport(taskID, notebookName)
+	allowDuplicate, _ := arg["allowDuplicate"].(bool)
+	task, err := model.StartReviewedNotebookImport(taskID, notebookName, allowDuplicate)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()

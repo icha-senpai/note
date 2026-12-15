@@ -131,7 +131,7 @@ func (store *FSRSStore) GetNewCardsByBlockIDs(blockIDs []string) (ret []Card) {
 	blockIDs = gulu.Str.RemoveDuplicatedElem(blockIDs)
 	for _, card := range store.cards {
 		c := card.Impl().(*fsrs.Card)
-		if !c.LastReview.IsZero() {
+		if card.Paused(time.Now()) || !c.LastReview.IsZero() {
 			continue
 		}
 
@@ -150,7 +150,7 @@ func (store *FSRSStore) GetDueCardsByBlockIDs(blockIDs []string) (ret []Card) {
 	now := time.Now()
 	for _, card := range store.cards {
 		c := card.Impl().(*fsrs.Card)
-		if now.Before(c.Due) {
+		if card.Paused(now) || now.Before(c.Due) {
 			continue
 		}
 
@@ -187,6 +187,9 @@ func (store *FSRSStore) Review(cardId string, rating Rating) (ret *Log) {
 
 	now := time.Now()
 	card := store.cards[cardId]
+	if card != nil && card.Paused(now) {
+		return nil
+	}
 	if nil == card {
 		logging.LogWarnf("not found card [id=%s] to review", cardId)
 		return
@@ -217,7 +220,7 @@ func (store *FSRSStore) Dues() (ret []Card) {
 	now := time.Now()
 	for _, card := range store.cards {
 		c := card.Impl().(*fsrs.Card)
-		if now.Before(c.Due) {
+		if card.Paused(now) || now.Before(c.Due) {
 			continue
 		}
 
@@ -321,6 +324,12 @@ func (store *FSRSStore) SaveLog(log *Log) (err error) {
 type FSRSCard struct {
 	*BaseCard
 	C *fsrs.Card
+	// Keep the scheduler's due date intact while withholding a card.
+	PausedUntil int64 `msgpack:",omitempty" json:",omitempty"`
+}
+
+func (card *FSRSCard) Paused(now time.Time) bool {
+	return card.PausedUntil < 0 || card.PausedUntil > now.Unix()
 }
 
 func (card *FSRSCard) Impl() interface{} {

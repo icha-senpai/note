@@ -497,7 +497,11 @@ func scheduleRevision(deckID string, card riff.Card) string {
 	schedule := *card.Impl().(*fsrs.Card)
 	schedule.Due = schedule.Due.UTC()
 	schedule.LastReview = schedule.LastReview.UTC()
-	data, err := json.Marshal([]any{deckID, card.ID(), card.BlockID(), schedule})
+	parts := []any{deckID, card.ID(), card.BlockID(), schedule}
+	if c, ok := card.(*riff.FSRSCard); ok && c.PausedUntil != 0 {
+		parts = append(parts, c.PausedUntil)
+	}
+	data, err := json.Marshal(parts)
 	if err != nil {
 		return ""
 	}
@@ -558,6 +562,9 @@ func reviewFlashcard(deckID, cardID string, rating riff.Rating, reviewedCardIDs 
 		return errors.New("study source unavailable")
 	}
 
+	if c, ok := card.(*riff.FSRSCard); ok && c.Paused(time.Now()) {
+		return errors.New("resume the paused card before rating")
+	}
 	current := scheduleRevision(deckID, card)
 	cached, _ := reviewCardCache[cardID].(*reviewedSchedule)
 	if current == "" || expected != "" && current != expected {
@@ -1050,9 +1057,6 @@ func LoadFlashcards() {
 }
 
 func loadFlashcardsLocked() {
-	reviewCardCache = map[string]riff.Card{}
-	skipCardCache = map[string]riff.Card{}
-	riffSavePath := getRiffDir()
 	if err := finishStudySwap(); err != nil {
 		logging.LogErrorf("study recovery pending: %s", err)
 		return
@@ -1061,17 +1065,25 @@ func loadFlashcardsLocked() {
 		logging.LogErrorf("study transaction recovery blocked: %s", err)
 		return
 	}
+	loadActiveFlashcardsLocked()
+}
+
+func loadActiveFlashcardsLocked() error {
+	reviewCardCache = map[string]riff.Card{}
+	skipCardCache = map[string]riff.Card{}
+	Decks = map[string]*riff.Deck{}
+	riffSavePath := getRiffDir()
 	if err := os.MkdirAll(riffSavePath, 0755); err != nil {
 		logging.LogErrorf("create riff dir [%s] failed: %s", riffSavePath, err)
-		return
+		return err
 	}
 
 	entries, err := os.ReadDir(riffSavePath)
 	if err != nil {
 		logging.LogErrorf("read riff dir failed: %s", err)
-		return
+		return err
 	}
-	Decks = map[string]*riff.Deck{}
+	var failed error
 	for _, entry := range entries {
 		name := entry.Name()
 		if before, ok := strings.CutSuffix(name, ".deck"); ok {
@@ -1079,6 +1091,7 @@ func loadFlashcardsLocked() {
 			deck, loadErr := riff.LoadDeck(riffSavePath, deckID, Conf.Flashcard.RequestRetention, Conf.Flashcard.MaximumInterval, Conf.Flashcard.Weights)
 			if nil != loadErr {
 				logging.LogErrorf("load deck [%s] failed: %s", name, loadErr)
+				failed = loadErr
 				continue
 			}
 
@@ -1092,6 +1105,7 @@ func loadFlashcardsLocked() {
 			Decks[deckID] = deck
 		}
 	}
+	return failed
 }
 
 const builtinDeckID = "20230218211946-2kw8jgx"

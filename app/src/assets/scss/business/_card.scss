@@ -32,6 +32,17 @@
     }
   }
 
+  &__prompt:not(:empty) {
+    display: grid;
+    gap: 8px;
+    max-height: 30vh;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: 10px 16px;
+    border-top: 1px solid var(--b3-border-color);
+    summary { cursor: pointer; color: var(--b3-theme-primary); }
+  }
+
   &__action {
     padding: 8px;
     user-select: none;
@@ -101,5 +112,4 @@
     }
   }
 }
-
 

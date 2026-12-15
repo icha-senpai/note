@@ -939,7 +939,10 @@ export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = tru
     if ("template" === cellValue.type) {
         text = `<span class="av__celltext">${cellValue ? getAVTemplateHTML(cellValue.template.content || "") : ""}</span>`;
     } else if ("text" === cellValue.type) {
-        text = `<span class="av__celltext">${cellValue ? Lute.EscapeHTMLStr(cellValue.text.content || "") : ""}</span>`;
+        const content = cellValue?.text?.content || "";
+        const page = /^scribli:\/\/blocks\/(\d{14}-[a-z0-9]{7})$/.exec(content);
+        text = page ? `<span data-type="block-ref" data-id="${page[1]}" data-subtype="s" class="av__celltext av__celltext--ref">${Lute.EscapeHTMLStr(content)}</span>` :
+            `<span class="av__celltext">${Lute.EscapeHTMLStr(content)}</span>`;
     } else if (["email", "phone"].includes(cellValue.type)) {
         text = `<span class="av__celltext av__celltext--url" data-type="${cellValue.type}">${cellValue ? Lute.EscapeHTMLStr(cellValue[cellValue.type as "email"].content || "") : ""}</span>`;
     } else if ("url" === cellValue.type) {

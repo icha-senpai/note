@@ -18,6 +18,14 @@ import (
 )
 
 type TableImport struct {
+	notionView     *notionProjection
+	cardPages      map[string]string
+	Stream         *ImportPart `json:"stream,omitempty"`
+	LiveFormulas   bool        `json:"liveFormulas,omitempty"`
+	properties     bool
+	AllTables      bool           `json:"allTables,omitempty"`
+	Tables         []importSource `json:"tables,omitempty"`
+	Relations      []importJoin   `json:"relations,omitempty"`
 	Links          []ImportLink   `json:"links,omitempty"`
 	AllowDuplicate bool           `json:"allowDuplicate,omitempty"`
 	Profile        string         `json:"profile,omitempty"`
@@ -32,6 +40,8 @@ type TableImport struct {
 }
 
 type ImportReceipt struct {
+	Stream         *ImportPart    `json:"stream,omitempty"`
+	Group          bool           `json:"group,omitempty"`
 	Document       string         `json:"document"`
 	Database       string         `json:"database"`
 	Revision       string         `json:"revision"`
@@ -47,6 +57,14 @@ type ImportReceipt struct {
 }
 
 func importDigest(q *TableImport) string {
+	if q.AllTables {
+		tables := slices.Clone(q.Tables)
+		for i := range tables {
+			tables[i].Columns = nil
+		}
+		raw, _ := json.Marshal([]any{q.Format, tables, q.Data})
+		return resourceHash(raw)
+	}
 	raw, _ := json.Marshal([]any{q.Format, q.Sheet, q.NoHeader, resourceHash([]byte(q.Data))})
 	return resourceHash(raw)
 }
@@ -57,14 +75,24 @@ type ImportColumn struct {
 }
 
 type ImportSummary struct {
-	Links      []string       `json:"links,omitempty"`
-	Duplicates int            `json:"duplicates"`
-	Headers    []string       `json:"headers,omitempty"`
-	Sheets     []string       `json:"sheets,omitempty"`
-	Columns    []ImportColumn `json:"columns,omitempty"`
-	Rows       int            `json:"rows"`
-	Sample     [][]string     `json:"sample,omitempty"`
-	CSV        string         `json:"csv,omitempty"`
+	CachedColumns []int                   `json:"cachedColumns,omitempty"`
+	NumberFormats map[int]av.NumberFormat `json:"numberFormats,omitempty"`
+	sqlFields     []sqliteField
+	Formulas      []importFormula `json:"formulas,omitempty"`
+	formulaCells  map[int][]sheetFormula
+	Tables        []importTableInfo `json:"tables,omitempty"`
+	Relations     []importJoin      `json:"relations,omitempty"`
+	foreign       []importJoin
+	options       map[int][]string
+	kinds         []string
+	Links         []string       `json:"links,omitempty"`
+	Duplicates    int            `json:"duplicates"`
+	Headers       []string       `json:"headers,omitempty"`
+	Sheets        []string       `json:"sheets,omitempty"`
+	Columns       []ImportColumn `json:"columns,omitempty"`
+	Rows          int            `json:"rows"`
+	Sample        [][]string     `json:"sample,omitempty"`
+	CSV           string         `json:"csv,omitempty"`
 }
 
 // Keep JSON numbers as written, and use first-seen key order across records.
@@ -138,7 +166,20 @@ func (q *TableImport) read(out *ImportSummary) ([][]string, error) {
 		return nil, errors.New("expected UTF-8 input up to 8 MiB")
 	}
 	if q.Format == "trello" {
-		return readTrello(data)
+		rows, err := readTrello(data, out)
+		if err == nil && len(q.cardPages) > 0 {
+			out.kinds = append(out.kinds, "text")
+			for i, row := range rows {
+				row = append(row, make([]string, len(out.kinds)-len(row))...)
+				if i == 0 {
+					row[len(row)-1] = "Card page"
+				} else {
+					row[len(row)-1] = q.cardPages[row[7]]
+				}
+				rows[i] = row
+			}
+		}
+		return rows, err
 	}
 	if q.Format == "json" {
 		if q.NoHeader {
@@ -180,7 +221,7 @@ func inferImportColumn(rows [][]string, i int) string {
 		switch {
 		case strings.EqualFold(v, "true") || strings.EqualFold(v, "false"):
 			next = "checkbox"
-		case len(v) == 10 && v[4] == '-' && v[7] == '-':
+		case len(v) >= 10 && v[4] == '-' && v[7] == '-':
 			next = "date"
 		case strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "http://"):
 			next = "url"
@@ -214,6 +255,12 @@ func (q *TableImport) prepare(name string, out *ImportSummary) (WorkspaceKit, *D
 	if err != nil || q.ListSheets {
 		return kit, nil, err
 	}
+	return q.prepareRows(name, out, rows)
+}
+
+func (q *TableImport) prepareRows(name string, out *ImportSummary, rows [][]string) (WorkspaceKit, *DatabaseTransfer, error) {
+	var kit WorkspaceKit
+	var err error
 	if q.NoHeader && q.Format == "sqlite" {
 		return kit, nil, errors.New("SQLite columns supply headers")
 	}
@@ -257,11 +304,14 @@ func (q *TableImport) prepare(name string, out *ImportSummary) (WorkspaceKit, *D
 	if title >= 0 && !q.GenerateTitles {
 		out.Columns[title].Type = "title"
 	}
+	if q.Format == "sqlite" {
+		out.mapSQLiteFields(rows, q.GenerateTitles)
+	}
 	if q.Format == "trello" {
 		if q.NoHeader || q.GenerateTitles {
 			return kit, nil, errors.New("Trello requires card titles and board headers")
 		}
-		for i, kind := range []string{"title", "select", "text", "date", "checkbox", "mSelect", "text", "text", "url", "checkbox", "text", "text", "text"} {
+		for i, kind := range out.kinds {
 			out.Columns[i].Type = kind
 		}
 	}
@@ -289,6 +339,7 @@ func (q *TableImport) prepare(name string, out *ImportSummary) (WorkspaceKit, *D
 		unique[string(key)] = true
 	}
 	if q.Inspect {
+		out.planCalculations(rows)
 		out.CSV = buf.String()
 		out.Sample = rows[1:min(len(rows), 6)]
 		return kit, nil, nil
@@ -298,6 +349,10 @@ func (q *TableImport) prepare(name string, out *ImportSummary) (WorkspaceKit, *D
 			return kit, nil, errors.New("map every column")
 		}
 		out.Columns = q.Columns
+	}
+	out.planCalculations(rows)
+	if q.LiveFormulas && (q.Format != "xlsx" || len(out.Formulas) == 0) {
+		return kit, nil, errors.New("no supported worksheet formulas to translate")
 	}
 	db := KitDatabase{ID: "import", Name: name, Views: []KitView{{Name: av.GetAttributeViewI18n("table"), Type: av.LayoutTypeTable}}}
 	transfer := &DatabaseTransfer{Mode: "append", Format: "csv", Data: buf.String(), Fields: make([]string, width)}
@@ -315,11 +370,31 @@ func (q *TableImport) prepare(name string, out *ImportSummary) (WorkspaceKit, *D
 			transfer.Fields[i] = "title"
 		default:
 			f := KitField{ID: "col" + strconv.Itoa(i), Name: strings.TrimSpace(c.Name), Type: av.KeyType(c.Type)}
+			if f.Type == av.KeyTypeNumber {
+				f.NumberFormat = out.NumberFormats[i]
+			}
+			if i < len(out.sqlFields) {
+				f.Validation = out.sqlFields[i].validation(c.Type)
+			}
+			if q.LiveFormulas {
+				for _, formula := range out.Formulas {
+					if formula.Column == i {
+						f.Formula = formula.Expression
+					}
+				}
+			}
 			if !recordScalar(&av.Key{Type: f.Type}) {
 				return kit, nil, errors.New("unsupported import field type")
 			}
 			if c.Type == "select" || c.Type == "mSelect" {
 				options := map[string]bool{}
+				if len(out.options[i]) > 256 {
+					return kit, nil, errors.New("more than 256 options; use text")
+				}
+				for _, name := range out.options[i] {
+					options[name] = true
+					f.Options = append(f.Options, &av.SelectOption{Name: name, Color: strconv.Itoa(len(options)%12 + 1)})
+				}
 				for j, row := range rows[1:] {
 					if row[i] == "" {
 						continue
@@ -345,14 +420,36 @@ func (q *TableImport) prepare(name string, out *ImportSummary) (WorkspaceKit, *D
 				}
 			}
 			db.Fields = append(db.Fields, f)
-			transfer.Fields[i] = f.ID
+			if f.Formula == "" {
+				transfer.Fields[i] = f.ID
+			}
+		}
+	}
+	if view := q.notionView; view != nil {
+		member := &av.ViewFilter{Column: view.field, Operator: av.FilterOperatorIsTrue, Value: &av.Value{Type: av.KeyTypeCheckbox, Checkbox: &av.ValueCheckbox{Checked: true}}}
+		exported := KitView{Name: "Exported view", Type: av.LayoutTypeTable, Columns: append([]string{"primary"}, view.columns...), Filters: []*av.ViewFilter{{Combination: av.FilterCombinationAnd, Filters: []*av.ViewFilter{member}}}}
+		for _, f := range db.Fields {
+			if !slices.Contains(exported.Columns, f.ID) {
+				exported.Hidden = append(exported.Hidden, f.ID)
+			}
+		}
+		db.Views = append(db.Views, exported)
+	}
+	if q.properties {
+		for i, c := range out.Columns {
+			if c.Name == "Reminder date" && c.Type == "date" {
+				db.Views = append(db.Views, KitView{Name: "Reminders", Type: av.LayoutTypeCalendar, Date: fmt.Sprintf("col%d", i)})
+			}
 		}
 	}
 	if q.Format == "trello" {
 		if out.Columns[1].Type != "select" || out.Columns[7].Type != "text" || out.Columns[10].Type != "text" {
 			return kit, nil, errors.New("keep List as select and Source ID and Parent as text")
 		}
-		db.Views = append(db.Views, KitView{Name: av.GetAttributeViewI18n("kanban"), Type: av.LayoutTypeKanban, Group: &av.ViewGroup{Field: "col1", Method: av.GroupMethodValue}})
+		db.Views = append(db.Views, KitView{Name: av.GetAttributeViewI18n("kanban"), Type: av.LayoutTypeKanban, Group: &av.ViewGroup{Field: "col1", Method: av.GroupMethodValue, Order: av.GroupOrderSelectOption}})
+		if out.Columns[3].Type == "date" {
+			db.Views = append(db.Views, KitView{Name: "Due", Type: av.LayoutTypeCalendar, Date: "col3"})
+		}
 		if slices.ContainsFunc(rows[1:], func(r []string) bool { return r[10] != "" }) {
 			q.Links = append(slices.Clone(q.Links), ImportLink{Column: 10, Field: "col7"})
 		}

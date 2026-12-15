@@ -4,9 +4,20 @@ import {escapeAttr, escapeHtml} from "../util/escape";
 import {fetchSyncPost} from "../util/fetch";
 
 interface IObsidianAnalysis {
+    layouts?: number;
+    canvasBoards?: number;
+    evernoteBooks?: string[];
+    previousImports?: string[];
     export?: boolean;
     studyCards?: number;
+    studyTyped?: number;
+    studyHints?: number;
+    studyReviews?: number;
+    studyPaused?: number;
+    studyBuried?: number;
     tables?: string[];
+    properties?: Array<{name: string; type: string}>;
+    propertyRows?: number;
     vaultName: string;
     notebookName: string;
     markdownCount: number;
@@ -189,7 +200,14 @@ const showConfirmation = (taskID: string, analysis: IObsidianAnalysis, onComplet
         title: window.scribli.languages.obsidianVaultImport,
         content: `<div class="b3-dialog__content">
     <div class="b3-label">${analysis.export ? window.scribli.languages.importNotebookHint : window.scribli.languages.obsidianCompatibilityTip}</div>
-    ${analysis.studyCards ? `<div class="b3-label">${window.scribli.languages.importAnkiHint} (${analysis.studyCards})</div>` : ""}
+    ${analysis.layouts ? `<div class="b3-label">${window.scribli.languages.importOneNoteLayouts}: ${analysis.layouts}</div>` : ""}
+    ${analysis.canvasBoards ? `<div class="b3-label">${window.scribli.languages.importCanvasBoards}: ${analysis.canvasBoards}</div>` : ""}
+    ${analysis.evernoteBooks?.length ? `<details class="b3-label"><summary>${window.scribli.languages.importEvernoteBooks}: ${analysis.evernoteBooks.length}</summary><div class="b3-label__text">${analysis.evernoteBooks.map(name => escapeHtml(name)).join("<br>")}</div></details>` : ""}
+    ${analysis.studyCards ? `<div class="b3-label">${window.scribli.languages.importAnkiHint} (${analysis.studyCards} / ${analysis.studyReviews || 0})</div>` : ""}
+    ${analysis.studyTyped || analysis.studyHints ? `<div class="b3-label">${window.scribli.languages.importAnkiPrompts} (${analysis.studyTyped || 0} / ${analysis.studyHints || 0})</div>` : ""}
+    ${analysis.studyPaused || analysis.studyBuried ? `<div class="b3-label">${window.scribli.languages.importAnkiPaused} (${analysis.studyPaused || 0} / ${analysis.studyBuried || 0})</div>` : ""}
+    ${analysis.previousImports?.length ? `<label class="b3-label"><input type="checkbox" data-type="repeat-import"> ${window.scribli.languages.importDuplicate}<div class="b3-label__text">${analysis.previousImports.map(name => escapeHtml(name)).join(", ")}</div></label>` : ""}
+    ${analysis.properties?.length ? `<div class="b3-label">${window.scribli.languages.importProperties} (${analysis.propertyRows})<div class="b3-label__text">${analysis.properties.map(p => escapeHtml(`${p.name} (${p.type})`)).join(", ")}</div></div>` : ""}
     ${analysis.tables?.length ? `<div class="b3-label">${window.scribli.languages.importZipTables}<div class="b3-label__text">${analysis.tables.map(s => escapeHtml(s)).join("<br>")}</div></div>` : ""}
     <div class="b3-label">${escapeHtml(analysis.vaultName)}${basicStats ? `<div>${escapeHtml(basicStats)}</div>` : ""}</div>
     ${syntaxStats ? `<div class="b3-label">${escapeHtml(syntaxStats)}</div>` : ""}
@@ -211,7 +229,13 @@ const showConfirmation = (taskID: string, analysis: IObsidianAnalysis, onComplet
         },
     });
     dialog.element.querySelector('[data-type="cancel"]').addEventListener("click", () => dialog.destroy());
-    dialog.element.querySelector('[data-type="confirm"]').addEventListener("click", async () => {
+    const repeat = dialog.element.querySelector<HTMLInputElement>('[data-type="repeat-import"]');
+    const confirm = dialog.element.querySelector<HTMLButtonElement>('[data-type="confirm"]');
+    if (repeat) {
+        confirm.disabled = true;
+        repeat.onchange = () => {confirm.disabled = !repeat.checked;};
+    }
+    confirm.addEventListener("click", async () => {
         const nameElement = dialog.element.querySelector('[data-type="notebook-name"]') as HTMLInputElement;
         const notebookName = nameElement.value.trim();
         if (!notebookName) {
@@ -223,6 +247,7 @@ const showConfirmation = (taskID: string, analysis: IObsidianAnalysis, onComplet
         const response = await fetchSyncPost("/api/import/startObsidianVaultImport", {
             taskID,
             notebookName,
+            allowDuplicate: Boolean(repeat?.checked),
         });
         if (response.code !== 0) {
             return;

@@ -14,7 +14,10 @@ type CanvasGraph struct {
 	Scribli struct{ ID, Title, Updated string }
 	Nodes   []struct {
 		ID, Text, Label, File, URL string
-		Scribli                    struct{ Label, Kind, RefID, Notebook, DatabaseID, ViewID, AssetPath, Query string }
+		Scribli                    struct {
+			Label, Kind, RefID, Notebook, DatabaseID, ViewID, AssetPath, Query string
+			Ink                                                                *CanvasInk
+		}
 	}
 	Edges []struct {
 		ID, FromNode, ToNode, Label string
@@ -32,6 +35,11 @@ func (g *CanvasGraph) Validate() error {
 			return errors.New("missing or duplicate Canvas node ID")
 		}
 		nodes[n.ID] = true
+		if n.Scribli.Kind == "ink" {
+			if err := n.Scribli.Ink.validate(); err != nil {
+				return err
+			}
+		}
 	}
 	for _, e := range g.Edges {
 		if strings.TrimSpace(e.ID) == "" || edges[e.ID] {

@@ -21,6 +21,38 @@ import (
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 )
 
+func TestObsidianCanvasOnly(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".obsidian"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "Board.canvas")
+	raw := `{"nodes":[{"id":"a","type":"file","file":"../private.md","scribli":{"refID":"external","kind":"document"}},{"id":"b","type":"text","text":"Note","extension":12345678901234567890}],"edges":[{"id":"e","fromNode":"a","toNode":"b"}]}`
+	if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := analyzeObsidianVault(context.Background(), root, func(int, string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Docs) != 1 || len(v.canvasData) != 1 || len(v.ImportAssets) != 1 || len(v.Analysis.Warnings) != 1 {
+		t.Fatal(v.Analysis)
+	}
+	data := string(v.canvasData[v.Docs[0].Source.canvasID])
+	if strings.Contains(data, "external") || !strings.Contains(data, `"text":"../private.md"`) || !strings.Contains(data, "12345678901234567890") {
+		t.Fatal(data)
+	}
+	if err = revalidateObsidianVault(context.Background(), v); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file, []byte(raw+" "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if revalidateObsidianVault(context.Background(), v) == nil {
+		t.Fatal("accepted modified board")
+	}
+}
+
 func TestAnalyzeObsidianVault(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, ".obsidian"), 0755); err != nil {

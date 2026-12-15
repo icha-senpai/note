@@ -22,20 +22,23 @@ import (
 )
 
 type StudyRequest struct {
-	Schedules        string `json:"schedules"`
-	SourceID         string `json:"sourceID"`
-	SourceScan       string `json:"sourceScan"`
-	ScheduleRevision string `json:"scheduleRevision"`
-	Rating           int    `json:"rating"`
-	Days             int    `json:"days"`
-	Name             string `json:"name"`
-	BackupID         string `json:"backupID"`
-	Plan             string `json:"plan"`
-	Action           string `json:"action"`
-	Revision         string `json:"revision"`
-	DeckID           string `json:"deckID"`
-	CardID           string `json:"cardID"`
-	Page             int    `json:"page"`
+	Prompt           *StudyPrompt `json:"prompt,omitempty"`
+	PromptRevision   string       `json:"promptRevision,omitempty"`
+	ImportID         string       `json:"importID"`
+	Schedules        string       `json:"schedules"`
+	SourceID         string       `json:"sourceID"`
+	SourceScan       string       `json:"sourceScan"`
+	ScheduleRevision string       `json:"scheduleRevision"`
+	Rating           int          `json:"rating"`
+	Days             int          `json:"days"`
+	Name             string       `json:"name"`
+	BackupID         string       `json:"backupID"`
+	Plan             string       `json:"plan"`
+	Action           string       `json:"action"`
+	Revision         string       `json:"revision"`
+	DeckID           string       `json:"deckID"`
+	CardID           string       `json:"cardID"`
+	Page             int          `json:"page"`
 }
 
 type StudyDeck struct {
@@ -47,6 +50,7 @@ type StudyDeck struct {
 }
 
 type StudyCard struct {
+	PausedUntil      int64      `json:"pausedUntil,omitempty" msgpack:",omitempty"`
 	Notebook         string     `json:"notebook,omitempty" msgpack:"-"`
 	Document         string     `json:"document,omitempty" msgpack:"-"`
 	ScheduleRevision string     `json:"scheduleRevision,omitempty" msgpack:"-"`
@@ -73,6 +77,8 @@ type StudyReview struct {
 }
 
 type StudyResult struct {
+	Prompt           *StudyPrompt      `json:"prompt,omitempty"`
+	PromptRevision   string            `json:"promptRevision,omitempty"`
 	MergedReviews    int               `json:"mergedReviews,omitempty"`
 	MergedRevision   string            `json:"mergedRevision,omitempty"`
 	ReviewDiff       *StudyReviewDiff  `json:"reviewDiff,omitempty"`
@@ -169,10 +175,14 @@ func studyDecode(data []byte, target any) bool {
 }
 
 func (req StudyRequest) Writes() bool {
-	return slices.Contains([]string{"review", "backup", "restore", "merge", "reset", "migrate", "rollback_migration", "refresh_index"}, req.Action)
+	return slices.Contains([]string{"set_prompt", "clear_prompt", "review", "backup", "restore", "restore_import", "merge", "reset", "pause", "resume", "migrate", "rollback_migration", "refresh_index"}, req.Action)
 }
 
 func Study(req StudyRequest) (*StudyResult, error) {
+	scoped := req.Action == "preview_restore_import" || req.Action == "restore_import"
+	if scoped && (!ast.IsNodeIDPattern(req.ImportID) || req.CardID != "" || req.DeckID != "") || !scoped && req.ImportID != "" {
+		return nil, errors.New("use importID only for an imported notebook checkpoint")
+	}
 	if req.Action == "preview_merge" || req.Action == "merge" {
 		if req.Schedules != "live" && req.Schedules != "backup" {
 			return nil, errors.New("choose live or backup schedules for the merged history")
@@ -188,6 +198,12 @@ func Study(req StudyRequest) (*StudyResult, error) {
 			return nil, errors.New("continue with the study source scan")
 		}
 	}
+	if req.Action == "prompt" || req.Action == "set_prompt" || req.Action == "clear_prompt" {
+		return studyPromptAction(req)
+	}
+	if req.Prompt != nil || req.PromptRevision != "" {
+		return nil, errors.New("prompt fields require a study prompt action")
+	}
 	if req.Action == "review" {
 		if req.Rating < 1 || req.Rating > 4 || req.Revision != "" || !ast.IsNodeIDPattern(req.DeckID) || !ast.IsNodeIDPattern(req.CardID) {
 			return nil, errors.New("supply deckID, cardID, scheduleRevision and rating 1-4; omit collection revision")
@@ -198,10 +214,10 @@ func Study(req StudyRequest) (*StudyResult, error) {
 		}
 		return &StudyResult{ChangedSchedules: 1, ScheduleRevision: after}, nil
 	}
-	if req.Action == "preview_reset" || req.Action == "reset" {
-		return studyReset(req)
+	if slices.Contains([]string{"preview_reset", "reset", "preview_pause", "pause", "preview_resume", "resume"}, req.Action) {
+		return studyScheduleChange(req)
 	}
-	backupAction := slices.Contains([]string{"backups", "backup", "preview_restore", "restore", "preview_merge", "merge"}, req.Action)
+	backupAction := scoped || slices.Contains([]string{"backups", "backup", "preview_restore", "restore", "preview_merge", "merge"}, req.Action)
 	indexAction := slices.Contains([]string{"preview_migration", "migrate", "preview_rollback", "rollback_migration", "refresh_index", "activity"}, req.Action)
 	if !indexAction && !backupAction && req.Action != "inventory" && req.Action != "cards" && req.Action != "history" {
 		return nil, errors.New("unknown study action")
@@ -281,6 +297,7 @@ func inspectStudyInto(req StudyRequest, files map[string][]byte, revision string
 					return nil, errors.New("invalid or ambiguous study card")
 				}
 				cards[key] = &StudyCard{ID: key, DeckID: id, BlockID: c.BlockID(), Due: c.C.Due, Reps: c.GetReps(), Lapses: c.GetLapses(), State: c.GetState()}
+				cards[key].PausedUntil = c.PausedUntil
 				if req.Action == "cards" {
 					cards[key].ScheduleRevision = scheduleRevision(id, c)
 				}
@@ -363,13 +380,14 @@ func projectStudy(req StudyRequest, res *StudyResult, cards map[string]*StudyCar
 		c.Notebook, c.Document = bt.BoxID, bt.RootID
 		d := decks[c.DeckID]
 		d.Cards++
-		if !c.Due.After(now) {
+		paused := c.PausedUntil < 0 || c.PausedUntil > now.Unix()
+		if !paused && !c.Due.After(now) {
 			d.Due++
 		}
 		if req.Action == "cards" && matches(c) {
 			res.Cards = append(res.Cards, c)
 		}
-		if req.Action == "activity" && matches(c) {
+		if req.Action == "activity" && !paused && matches(c) {
 			res.Activity.recordCard(c)
 		}
 	}

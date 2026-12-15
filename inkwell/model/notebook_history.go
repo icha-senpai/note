@@ -71,6 +71,10 @@ func archivedDocID(rel string) string {
 // Hash paths, directory entries and file bytes in lexical order, independent
 // of timestamps. Copy into a private staging directory only on application.
 func scanNotebookCopy(root, dest string, report *NotebookRestore) (string, error) {
+	return scanNotebookContents(root, dest, report, false)
+}
+
+func scanNotebookContents(root, dest string, report *NotebookRestore, migration bool) (string, error) {
 	digest := sha256.New()
 	seen := map[string]bool{}
 	err := filepath.WalkDir(root, func(p string, entry fs.DirEntry, err error) error {
@@ -90,6 +94,9 @@ func scanNotebookCopy(root, dest string, report *NotebookRestore) (string, error
 		if err != nil {
 			return err
 		}
+		if migration && filepath.ToSlash(rel) == ".scribli/import.json" {
+			return nil
+		}
 		fmt.Fprintf(digest, "%q:%t:", filepath.ToSlash(rel), entry.IsDir())
 		if entry.IsDir() {
 			if dest != "" {
@@ -103,6 +110,24 @@ func scanNotebookCopy(root, dest string, report *NotebookRestore) (string, error
 		}
 		if !info.Mode().IsRegular() {
 			return errors.New("unexpected notebook file type")
+		}
+		if migration && filepath.ToSlash(rel) == ".scribli/conf.json" {
+			// Creating another notebook renumbers every existing sidebar entry.
+			// Ignore only lifecycle state here; the actual archive plan hashes all bytes.
+			var cfg map[string]json.RawMessage
+			raw, e := os.ReadFile(p)
+			if e != nil || json.Unmarshal(raw, &cfg) != nil || cfg == nil {
+				return errors.New("invalid notebook settings")
+			}
+			delete(cfg, "sort")
+			delete(cfg, "closed")
+			raw, e = json.Marshal(cfg)
+			if e != nil {
+				return e
+			}
+			sum := sha256.Sum256(raw)
+			digest.Write(sum[:])
+			return nil
 		}
 		f, err := os.Open(p)
 		if err != nil {
@@ -179,6 +204,10 @@ func scanNotebookCopy(root, dest string, report *NotebookRestore) (string, error
 func notebookDigestPath(root string) string { return root + ".sha256" }
 
 func archiveNotebook(root, history string) error {
+	return archiveReviewedNotebook(root, history, "")
+}
+
+func archiveReviewedNotebook(root, history, expected string) error {
 	if _, err := os.Lstat(history); !os.IsNotExist(err) {
 		return errors.New("notebook history already exists")
 	}
@@ -188,6 +217,9 @@ func archiveNotebook(root, history string) error {
 	hash, err := scanNotebookCopy(root, "", nil)
 	if err != nil {
 		return err
+	}
+	if expected != "" && expected != hash {
+		return errors.New("notebook changed before archival")
 	}
 	f, err := os.OpenFile(notebookDigestPath(history), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {

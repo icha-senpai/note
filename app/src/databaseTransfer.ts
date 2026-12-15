@@ -1,6 +1,10 @@
 import {tableSource} from "./databaseImport";
 
 export interface TransferResult {
+    completed?: number;
+    duplicates?: number;
+    partialIndex?: boolean;
+    encoded?: boolean;
     headers: string[];
     fields: string[];
     rows: number;
@@ -9,6 +13,7 @@ export interface TransferResult {
 
 interface Result {
     batch: {
+        revision: string;
         transfer?: TransferResult;
         plan: string;
         changes: Array<{itemID: string; keyID: string; before: unknown; after: unknown}>;
@@ -51,7 +56,8 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
     };
     const fields = db.fields.filter(f => !f.scribliFormula && ["text", "number", "checkbox", "date", "select", "mSelect", "url", "email", "phone"].includes(f.type));
     const object = `database:${db.id}`;
-    const preview = async (transfer: object) => (await request("preview_cells", {object, batch: {revision: db.revision, transfer}})).batch;
+    let revision = db.revision;
+    const preview = async (transfer: object) => (await request("preview_cells", {object, batch: {revision, transfer}})).batch;
     add(root, "p", lang.transferScope);
     const controls = add(root, "div");
     controls.className = "database-report__controls";
@@ -78,22 +84,55 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
     const mapping = add(root, "div");
     const review = add(root, "div");
     const reset = () => {
+        encoded.disabled = false;
         mapping.replaceChildren();
         review.replaceChildren();
         status.textContent = "";
     };
     mode.onchange = reset;
     encoded.onchange = () => review.replaceChildren();
-    button(root, lang.transferMap, async () => {
+    const mapPart = async () => {
         reset();
-        const {summary} = await source.inspect();
-        if (!active()) return;
-        const input = {format: "csv", data: summary.csv};
-        const {transfer} = await preview({...input, mode: "inspect"});
+        const {summary, stream} = await source.inspect();
         if (!active()) return;
         const append = mode.value === "append";
+        const input = {format: "csv", data: summary.csv, stream: append ? stream : undefined};
+        const {transfer} = await preview({...input, mode: "inspect"});
+        if (!active()) return;
+        if (input.stream) {
+            const completed = transfer.completed || 0;
+            if (completed) {
+                encoded.checked = !!transfer.encoded;
+                encoded.disabled = true;
+            }
+            if (transfer.partialIndex) add(mapping, "p", lang.importPartialIndex);
+            add(mapping, "p", `${lang.importProgress}: ${completed} / ${stream.total}`);
+            if (completed && !window.scribli.config.readonly) button(mapping, lang.importUndoStream, async () => {
+                review.replaceChildren();
+                const batch = {revision, undo: true, undoStream: stream.job};
+                const result = (await request("preview_cells", {object, batch})).batch;
+                if (!active()) return;
+                add(review, "p", `${lang.importUndoStreamHint} ${result.changes.length}`);
+                for (const change of result.changes.slice(0, 10)) add(review, "div", String(change.before));
+                button(review, lang.apply, async () => {
+                    await request("apply_cells", {object, batch: {...batch, plan: result.plan}});
+                    if (active()) back();
+                });
+                button(review, lang.cancel, async () => review.replaceChildren());
+                review.scrollIntoView({block: "nearest"});
+            });
+            if (completed === stream.total) return;
+            if (stream.part !== completed + 1) {
+                button(mapping, `${lang.importPart} ${completed + 1}`, async () => {
+                    await source.selectPart(completed);
+                    await mapPart();
+                });
+                return;
+            }
+        }
         add(mapping, "h3", `${lang.databaseRecords}: ${transfer.rows}`);
-        const duplicate = append && summary.duplicates > 0 ? check(mapping, `${lang.importDuplicate} (${summary.duplicates})`) : null;
+        const duplicates = input.stream ? transfer.duplicates : summary.duplicates;
+        const duplicate = append && duplicates > 0 ? check(mapping, `${lang.importDuplicate} (${duplicates})`) : null;
         const match = append ? null : select(mapping, lang.transferMatch, [["itemID", lang.transferID],
             ...fields.filter(f => ["text", "email", "number"].includes(f.type)).map(f => [f.id, f.name])]);
         const clear = append ? null : check(mapping, lang.transferClear);
@@ -104,6 +143,7 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
             const el = select(add(row, "td"), `${lang.transferColumn} ${index + 1}`, [["", lang.transferIgnore],
                 append ? ["title", lang.transferTitle] : ["itemID", lang.transferID], ...fields.map(f => [f.id, `${f.name} (${f.type})`])]);
             el.value = transfer.fields[index];
+            if (input.stream && transfer.completed) el.disabled = true;
             if (el.selectedIndex < 0) el.selectedIndex = 0;
             if (append && summary.columns[index].type === "title" && !el.value && !transfer.fields.includes("title")) el.value = "title";
             add(row, "td", summary.sample.map(r => r[index].slice(0, 80)).filter(Boolean).join(" / "));
@@ -114,7 +154,7 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
         button(mapping, lang.databaseBatchPreview, async () => {
             review.replaceChildren();
             if (duplicate && !duplicate.checked) throw new Error(lang.importDuplicate);
-            const transfer = {...input, mode: mode.value, fields: selectors.map(el => el.value), match: match?.value, clearBlank: clear?.checked, encoded: encoded.checked};
+            const transfer = {...input, mode: mode.value, fields: selectors.map(el => el.value), match: match?.value, clearBlank: clear?.checked, encoded: encoded.checked, allowDuplicate: duplicate?.checked};
             const result = await preview(transfer);
             if (!active()) return;
             if (!result.changes.length) {
@@ -130,10 +170,17 @@ export const databaseTransfer = (root: HTMLElement, db: {id: string; name: strin
                 add(row, "td", JSON.stringify(change.after));
             }
             if (!window.scribli.config.readonly) button(review, `${lang.import} (${result.changes.length})`, async () => {
-                await request("apply_cells", {object, batch: {revision: db.revision, transfer, plan: result.plan}});
+                const applied = await request("apply_cells", {object, batch: {revision, transfer, plan: result.plan}});
+                if (active() && input.stream && stream.part < stream.total) {
+                    revision = applied.batch.revision;
+                    await source.selectPart(stream.part);
+                    await mapPart();
+                    return;
+                }
                 if (active()) back();
             });
         });
-    });
+    };
+    button(root, lang.transferMap, mapPart);
     root.append(mapping, review);
 };

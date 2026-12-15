@@ -12,18 +12,22 @@ import {canvasColor} from "../../util/color";
 import {openColorPicker} from "../../util/colorPicker";
 import {getAllEditor} from "../../layout/getAll";
 import {openRecordPage} from "../../databaseRecord";
+import {CanvasInk, editInk, inkPreview} from "./canvasInk";
 
 interface ICanvasNode {
     id: string;
     color?: string;
     type?: string;
     text?: string;
+    url?: string;
+    label?: string;
     file?: string;
     x?: number;
     y?: number;
     width?: number;
     height?: number;
     scribli?: {
+        ink?: CanvasInk;
         shape?: string;
         kind?: string;
         label?: string;
@@ -283,6 +287,7 @@ const editCanvasColor = (surfaceElement: HTMLElement, id: string, blockElement: 
 
 const canvasToolbarHTML = (state: ICanvasViewState, records: boolean) => `<div class="scribli-canvas__toolbar" contenteditable="false">
     ${iconButton("canvas-add-text", "iconAdd", lang("text", "Text"))}
+    ${iconButton("canvas-ink", "iconEdit", window.scribli.languages.canvasInk)}
     ${iconButton("canvas-add-document", "iconFile", lang("document", "Document"))}
     ${iconButton("canvas-add-block", "iconFiles", lang("block", "Block"))}
     ${iconButton("canvas-add-asset", "iconImage", lang("assets", "Assets"))}
@@ -536,6 +541,25 @@ const handleCanvasCommand = async (surfaceElement: HTMLElement, canvas: ICanvasP
         return;
     }
     switch (type) {
+        case "canvas-ink": {
+            if (!canEditCanvasColors(blockElement)) return;
+            const nodeID = target.closest(".scribli-canvas__node")?.getAttribute("data-node-id");
+            const node = canvas.nodes.find(n => n.id === nodeID);
+            if (nodeID && !node?.scribli?.ink) return;
+            editInk(node?.scribli?.ink || {width: 960, height: 540, strokes: []}, async ink => {
+                if (!surfaceElement.isConnected || !canEditCanvasColors(blockElement) ||
+                    canvasRuntime.get(surfaceElement)?.id !== id || (!drafts.has(blockElement) && !canvasRevisions.get(canvas))) return false;
+                const next = cloneCanvas(canvas);
+                if (node) {
+                    next.nodes.find(n => n.id === nodeID).scribli.ink = ink;
+                } else {
+                    next.nodes.push({id: Lute.NewNodeID(), type: "text", text: window.scribli.languages.canvasInk,
+                        ...nextNodePosition(next.nodes), width: 420, height: 270, scribli: {kind: "ink", ink}});
+                }
+                return persistCanvas(surfaceElement, next, id, blockElement, canvas);
+            });
+            return;
+        }
         case "canvas-style":
             if (canEditCanvasColors(blockElement)) openCanvasStyle(surfaceElement, canvas, id, blockElement);
             return;
@@ -1264,39 +1288,52 @@ const openCanvasNode = async (buttonElement: HTMLElement) => {
 };
 
 const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement) => {
-    let active: { element: HTMLElement, node: ICanvasNode, startX: number, startY: number, x: number, y: number, previous: ICanvasPayload } | undefined;
+    const cards = new Map(Array.from(surfaceElement.querySelectorAll<HTMLElement>(".scribli-canvas__node"), el => [el.dataset.nodeId, el] as const));
+    const bounds = (n: ICanvasNode) => ({
+        x: numberValue(n.x, 0), y: numberValue(n.y, 0),
+        w: numberValue(n.width, DEFAULT_NODE_WIDTH), h: numberValue(n.height, DEFAULT_NODE_HEIGHT),
+    });
+    type Member = {element: HTMLElement; index: number; x: number; y: number};
+    let active: {members: Member[]; startX: number; startY: number; dx: number; dy: number} | undefined;
     const handleDragMove = (event: PointerEvent | MouseEvent) => {
         if (!active) {
             return;
         }
         const scale = canvasState(surfaceElement).scale;
-        const x = active.x + (event.clientX - active.startX) / scale;
-        const y = active.y + (event.clientY - active.startY) / scale;
-        active.node.x = x;
-        active.node.y = y;
-        active.element.style.left = `${x}px`;
-        active.element.style.top = `${y}px`;
+        active.dx = (event.clientX - active.startX) / scale;
+        active.dy = (event.clientY - active.startY) / scale;
+        for (const m of active.members) {
+            m.element.style.left = `${m.x + active.dx}px`;
+            m.element.style.top = `${m.y + active.dy}px`;
+        }
     };
-    const handleDragUp = async () => {
+    const handleDragUp = async (event: Event) => {
         if (!active) {
             return;
         }
-        const movedNodeID = active.node.id;
-        const nextX = active.node.x;
-        const nextY = active.node.y;
-        const previous = active.previous;
+        const {members, dx, dy} = active;
         active = undefined;
         document.removeEventListener("pointermove", handleDragMove, true);
         document.removeEventListener("pointerup", handleDragUp, true);
         document.removeEventListener("mousemove", handleDragMove, true);
         document.removeEventListener("mouseup", handleDragUp, true);
-        if (id) {
-            const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
-            const latestNode = (latestCanvas.nodes || []).find((node) => node.id === movedNodeID);
-            if (latestNode) {
-                latestNode.x = nextX;
-                latestNode.y = nextY;
-                await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
+        document.removeEventListener("pointercancel", handleDragUp, true);
+        if (!dx && !dy) return;
+        try {
+            if (id && event.type !== "pointercancel" && canvasRuntime.get(surfaceElement)?.canvas === canvas &&
+                canEditCanvasColors(blockElement) && (drafts.has(blockElement) || canvasRevisions.has(canvas))) {
+                const next = cloneCanvas(canvas);
+                for (const m of members) {
+                    next.nodes[m.index].x = m.x + dx;
+                    next.nodes[m.index].y = m.y + dy;
+                }
+                await persistCanvas(surfaceElement, next, id, blockElement, canvas);
+            }
+        } finally {
+            // Successful saves replace the surface. Cancelled or stale moves leave it mounted.
+            for (const m of members) {
+                m.element.style.left = `${m.x}px`;
+                m.element.style.top = `${m.y}px`;
             }
         }
     };
@@ -1306,7 +1343,7 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
             return;
         }
         const startDrag = (event: PointerEvent | MouseEvent) => {
-            if (active) {
+            if (active || event.button !== 0 || !canEditCanvasColors(blockElement)) {
                 return;
             }
             const node = (canvas.nodes || []).find((item) => item.id === nodeElement.dataset.nodeId);
@@ -1318,18 +1355,21 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
             if ("pointerId" in event) {
                 nodeElement.setPointerCapture(event.pointerId);
             }
-            active = {
-                element: nodeElement,
-                node,
-                startX: event.clientX,
-                startY: event.clientY,
-                x: numberValue(node.x, 0),
-                y: numberValue(node.y, 0),
-                previous: cloneCanvas(canvas),
-            };
+            // JSON Canvas groups have no membership list. Freeze containment at drag start.
+            const group = bounds(node);
+            const members: Member[] = [];
+            canvas.nodes.forEach((candidate, index) => {
+                const {x, y, w, h} = bounds(candidate);
+                if (candidate !== node && (node.type !== "group" || event.altKey || x < group.x || y < group.y ||
+                    x + w > group.x + group.w || y + h > group.y + group.h)) return;
+                const element = cards.get(candidate.id);
+                if (element) members.push({element, index, x, y});
+            });
+            active = {members, startX: event.clientX, startY: event.clientY, dx: 0, dy: 0};
             canvasState(surfaceElement).selectedNodeID = node.id;
             document.addEventListener("pointermove", handleDragMove, true);
             document.addEventListener("pointerup", handleDragUp, true);
+            document.addEventListener("pointercancel", handleDragUp, true);
             document.addEventListener("mousemove", handleDragMove, true);
             document.addEventListener("mouseup", handleDragUp, true);
         };
@@ -1585,7 +1625,7 @@ const exportCanvas = (id: string, canvas: ICanvasPayload) => {
 
 const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean, records: boolean) => {
     const kind = node.scribli?.kind || node.type || "text";
-    const title = node.scribli?.label || firstLine(node.text) || node.file || node.id;
+    const title = node.scribli?.label || (kind === "ink" ? window.scribli.languages.canvasInk : node.label || firstLine(node.text) || node.file || node.url || node.id);
     const body = nodeBody(node);
     const shape = node.scribli?.shape;
     const selectedClass = (state.selectedNodeID === node.id ? " scribli-canvas__node--selected" : "") +
@@ -1601,6 +1641,11 @@ const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean,
 
 const nodeBody = (node: ICanvasNode) => {
     const kind = node.scribli?.kind || node.type || "text";
+    if (kind === "ink") return inkPreview(node.scribli?.ink);
+    if (kind === "link" && typeof node.url === "string" && /^https?:\/\//i.test(node.url)) {
+        return `<a href="${escapeAttr(node.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(node.url)}</a>`;
+    }
+    if (kind === "group") return "";
     if (kind === "record") {
         return `<div class="scribli-canvas__node-kicker" data-record-box="${escapeAttr(node.scribli?.notebook || "")}">${escapeHtml(window.scribli.languages.recordPage)}</div><code>${escapeHtml(node.scribli?.refID || "")}</code>`;
     }
@@ -1625,6 +1670,7 @@ const nodeBody = (node: ICanvasNode) => {
 };
 
 const nodeActionHTML = (node: ICanvasNode, kind: string, records: boolean) => {
+    if (kind === "ink") return nodeButton("canvas-ink", "iconEdit", window.scribli.languages.canvasInk);
     if (!isActionableNode(node, kind)) {
         return "";
     }

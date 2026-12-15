@@ -1,0 +1,9 @@
+Scribli OneNote import helper - Scribli contributors, AGPL-3.0-or-later.
+This executable includes onenote_parser and onenote_parser-macros 2.1.1
+by Markus Siemens and contributors, used unmodified under MPL-2.0.
+Source: https://crates.io/crates/onenote_parser/2.1.1
+        https://crates.io/crates/onenote_parser-macros/2.1.1
+License: https://www.mozilla.org/MPL/2.0/
+Cabinet decoding uses the Rust cab crate (MIT).
+Source: https://crates.io/crates/cab/0.6.0
+The complete dependency versions are listed in scripts/onenote/Cargo.lock.

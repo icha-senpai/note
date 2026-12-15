@@ -55,6 +55,7 @@ interface Description {
 }
 
 interface BatchResult {
+    revision: string;
     transfer?: TransferResult;
     samples?: Array<{itemID: string; value: unknown; error?: string}>;
     fieldID?: string;
