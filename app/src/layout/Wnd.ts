@@ -45,7 +45,9 @@ import {focusByOffset, getSelectionOffset} from "../protyle/util/selection";
 import {Custom} from "./dock/Custom";
 import {App} from "../index";
 import {unicode2Emoji} from "../emoji";
-import {closeWindow} from "../window/closeWin";
+import {closeWindow, prepareWindowClose} from "../window/closeWin";
+import {hasPendingCanvasText} from "../protyle/render/canvasRender";
+import {hasPausedWrites, hasPendingStructure, recoveryOwner} from "../protyle/util/transactionQueue";
 import {newCenterEmptyTab, resizeTabs, setTabPosition} from "./tabUtil";
 import {fullscreen} from "../protyle/breadcrumb/action";
 import {setPadding} from "../protyle/ui/initUI";
@@ -723,6 +725,9 @@ export class Wnd {
             return;
         }
         if (model instanceof Editor && model.editor) {
+            if (model.editor.protyle.element.classList.contains("fullscreen")) {
+                fullscreen(model.editor.protyle.element);
+            }
             window.scribli.blockPanels.forEach((item) => {
                 if (item.element && model.editor.protyle.wysiwyg.element.contains(item.element)) {
                     item.destroy();
@@ -755,13 +760,12 @@ export class Wnd {
             if (item.id !== id) {
                 return;
             }
-            if (window.scribli.storage[Constants.LOCAL_CLOSED_TABS].length > Constants.SIZE_UNDO) {
-                window.scribli.storage[Constants.LOCAL_CLOSED_TABS].pop();
-            }
             if (item.headElement) {
                 const tabJSON = {};
                 layoutToJSON(item, tabJSON);
-                window.scribli.storage[Constants.LOCAL_CLOSED_TABS].push(tabJSON);
+                const closed = window.scribli.storage[Constants.LOCAL_CLOSED_TABS];
+                closed.push(tabJSON);
+                if (closed.length > Constants.SIZE_UNDO) closed.splice(0, closed.length - Constants.SIZE_UNDO);
                 setStorageVal(Constants.LOCAL_CLOSED_TABS, window.scribli.storage[Constants.LOCAL_CLOSED_TABS]);
             }
             if (item.model instanceof Custom && item.model.beforeDestroy) {
@@ -868,8 +872,31 @@ export class Wnd {
             const item = this.children[index];
             if (item.id === id) {
                 if ((item.model instanceof Editor) && item.model.editor?.protyle) {
+                    if (hasPausedWrites(item.model.editor.protyle)) {
+                        const owner = recoveryOwner(item.model.editor.protyle);
+                        const tab = owner.model?.parent;
+                        if (tab) tab.parent.switchTab(tab.headElement, true);
+                        owner.element.querySelector<HTMLButtonElement>(".protyle-save-error button:not([hidden])")?.focus();
+                        return;
+                    }
                     if (item.model.editor.protyle.upload.isUploading) {
                         showMessage(window.scribli.languages.uploading);
+                        return;
+                    }
+                    if (isWindow() && this.children.length === 1 && this.parent === window.scribli.layout.centerLayout &&
+                        this.parent.children.length === 1) {
+                        void closeWindow(this.app);
+                        return;
+                    }
+                    if ((isWindow() && !isBatchClose) || hasPendingStructure(item.model.editor.protyle) ||
+                        hasPendingCanvasText(item.model.editor.protyle.wysiwyg?.element)) {
+                        const editor = item.model.editor.protyle;
+                        if (editor.element.inert) return;
+                        editor.element.inert = true;
+                        void prepareWindowClose([editor]).then(saved => {
+                            editor.element.inert = false;
+                            if (saved && this.children.includes(item)) this.removeTabAction(id, false, animate, isSaveLayout);
+                        });
                         return;
                     }
                     this.removeTabAction(id, isBatchClose, animate, isSaveLayout);

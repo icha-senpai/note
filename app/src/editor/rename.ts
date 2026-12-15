@@ -5,7 +5,7 @@ import {hasClosestBlock} from "../protyle/util/hasClosest";
 import {removeEmbed} from "../protyle/wysiwyg/removeEmbed";
 import {isMobile} from "../util/functions";
 import {getAssetName, getDisplayName, pathPosix, setNotebookName} from "../util/pathName";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchPostStrict} from "../util/fetch";
 import {Constants} from "../constants";
 import {showTooltip} from "../dialog/tooltip";
 import {getAllModels} from "../layout/getAll";
@@ -57,7 +57,7 @@ export const rename = (options: {
     const initialName = options.empty ? "" : options.name;
     const dialog = new Dialog({
         title: window.scribli.languages.rename,
-        content: `<div class="b3-dialog__content"><input class="b3-text-field fn__block" value=""></div>
+        content: `<div class="b3-dialog__content"><input class="b3-text-field fn__block" aria-label="${window.scribli.languages.rename}" value=""><div role="status" class="ft__smaller"></div></div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
     <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
@@ -71,7 +71,8 @@ export const rename = (options: {
     });
     dialog.element.setAttribute("data-key", Constants.DIALOG_RENAME);
     const inputElement = dialog.element.querySelector("input") as HTMLInputElement;
-    const btnsElement = dialog.element.querySelectorAll(".b3-button");
+    const btnsElement = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-button");
+    const status = dialog.element.querySelector('[role="status"]');
     dialog.bindInput(inputElement, () => {
         (btnsElement[1] as HTMLButtonElement).click();
     });
@@ -81,7 +82,7 @@ export const rename = (options: {
     btnsElement[0].addEventListener("click", () => {
         dialog.destroy();
     });
-    btnsElement[1].addEventListener("click", () => {
+    btnsElement[1].addEventListener("click", async () => {
         if (!validateName(inputElement.value)) {
             return false;
         }
@@ -91,22 +92,28 @@ export const rename = (options: {
             return false;
         }
         name = replaceFileName(name);
-        if (options.type === "notebook") {
-            if (!name) {
-                name = window.scribli.languages.untitled;
-            }
-            fetchPost("/api/notebook/renameNotebook", {
-                notebook: options.notebookId,
-                name,
-            }, () => {
+        inputElement.readOnly = true;
+        btnsElement.forEach(button => button.disabled = true);
+        status.textContent = window.scribli.languages.settingsSaving;
+        try {
+            if (options.type === "notebook") {
+                name ||= window.scribli.languages.untitled;
+                await fetchPostStrict("/api/notebook/renameNotebook", {notebook: options.notebookId, name});
                 setNotebookName(options.notebookId, name);
-            });
-        } else {
-            fetchPost("/api/filetree/renameDoc", {
-                notebook: options.notebookId,
-                path: options.path,
-                title: name,
-            });
+            } else {
+                await fetchPostStrict("/api/filetree/renameDoc", {
+                    notebook: options.notebookId,
+                    path: options.path,
+                    title: name,
+                });
+            }
+        } catch {
+            inputElement.readOnly = false;
+            btnsElement.forEach(button => button.disabled = false);
+            status.textContent = window.scribli.languages.settingsSaveFailed;
+            btnsElement[1].textContent = window.scribli.languages.retry;
+            if (window.scribli.dialogs.at(-1) === dialog) inputElement.focus();
+            return;
         }
         dialog.destroy();
     });

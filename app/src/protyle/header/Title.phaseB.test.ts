@@ -58,16 +58,20 @@ test("an invalid title vetoes preparation until corrected without poisoning pers
 test("locking waits for the title and cannot lock another document or a failed rename", async () => {
     const exports: any = {};
     const locked: string[] = [];
+    const surface = new EventTarget();
+    let canceledResizes = 0;
+    surface.addEventListener("cancel-media-resize", () => canceledResizes++);
     let errors = 0;
     const js = transpileModule(readFileSync("src/protyle/breadcrumb/action.ts", "utf8"), {
         compilerOptions: {module: ModuleKind.CommonJS, target: ScriptTarget.ES2020},
     }).outputText;
     runInNewContext(js, {
         exports,
+        Event,
         window: {scribli: {config: {editor: {readOnly: false}}, languages: {}}},
         require: () => ({
             Constants: {CUSTOM_SY_READONLY: "readonly"},
-            fetchPost: (_url: string, data: {id: string}) => locked.push(data.id),
+            fetchPostStrict: (_url: string, data: {id: string}) => locked.push(data.id),
             showMessage: () => errors++,
         }),
     });
@@ -76,21 +80,23 @@ test("locking waits for the title and cannot lock another document or a failed r
     const pending = new Promise<void>((resolve) => { finish = resolve; });
     const editor = {
         block: {rootID: "first"},
+        wysiwyg: {element: surface},
         element: {isConnected: true, getAttribute: () => ""},
-        title: {flushPendingRename: () => pending},
+        title: {prepareLock: () => pending},
     };
     const request = exports.updateReadonly(target, editor);
     await exports.updateReadonly(target, editor);
+    assert.equal(canceledResizes, 1, "cancel a pending resize immediately, without repeating it while the title is saving");
     assert.deepEqual(locked, []);
     editor.block.rootID = "second";
     finish();
     await request;
     assert.deepEqual(locked, []);
-    editor.title.flushPendingRename = () => Promise.reject(new Error("failed"));
-    await exports.updateReadonly(target, editor);
+    editor.title.prepareLock = () => Promise.reject(new Error("failed"));
+    await exports.updateReadonly(target, editor, true);
     assert.equal(errors, 1);
     assert.deepEqual(locked, []);
-    editor.title.flushPendingRename = () => Promise.resolve();
+    editor.title.prepareLock = () => Promise.resolve();
     await exports.updateReadonly(target, editor);
     assert.deepEqual(locked, ["second"]);
 });

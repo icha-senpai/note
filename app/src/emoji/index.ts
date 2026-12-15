@@ -1,5 +1,5 @@
 import {getRandom, isMobile} from "../util/functions";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {Constants} from "../constants";
 import {Files} from "../layout/dock/Files";
 import {getDockByType} from "../layout/tabUtil";
@@ -222,7 +222,7 @@ export const openEmojiPanel = (
     hide?: {
         dynamic: boolean,
         custom: boolean
-    }) => {
+    }, canSave?: () => boolean) => {
     if (type !== "av") {
         window.scribli.menus.menu.remove();
     } else {
@@ -232,21 +232,24 @@ export const openEmojiPanel = (
     const dynamicURL = "api/icon/getDynamicIcon?";
     const dynamicCurrentObj: Record<string, any> = {
         color: "#d23f31",
-        lang: "",
+        lang: "en",
         date: dayjs().format("YYYY-MM-DD"),
         weekdayType: "1",
         type: "1",
         content: "Scribli",
     };
-    if (dynamicImgElement && dynamicImgElement.getAttribute("src").startsWith(dynamicURL)) {
+    const validColor = /^#(?:[a-f\d]{3}|[a-f\d]{6})$/i;
+    if (dynamicImgElement?.getAttribute("src")?.startsWith(dynamicURL)) {
         const dynamicCurrentUrl = new URLSearchParams(dynamicImgElement.getAttribute("src").replace(dynamicURL, ""));
         dynamicCurrentObj.color = dynamicCurrentUrl.get("color") || "#d23f31";
         if (!dynamicCurrentObj.color.startsWith("#")) {
             dynamicCurrentObj.color = "#" + dynamicCurrentObj.color;
         }
-        dynamicCurrentObj.lang = "en";
-        dynamicCurrentObj.date = dynamicCurrentUrl.get("date") || "";
-        dynamicCurrentObj.weekdayType = dynamicCurrentUrl.get("weekdayType") || "1";
+        if (!validColor.test(dynamicCurrentObj.color)) dynamicCurrentObj.color = "#d23f31";
+        const date = dynamicCurrentUrl.get("date") || "";
+        dynamicCurrentObj.date = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : "";
+        const format = dynamicCurrentUrl.get("weekdayType") || "";
+        dynamicCurrentObj.weekdayType = /^[1-4]$/.test(format) ? format : "1";
         dynamicCurrentObj.type = dynamicCurrentUrl.get("type") || "1";
         dynamicCurrentObj.content = dynamicCurrentUrl.get("content") || "Scribli";
     }
@@ -265,6 +268,7 @@ export const openEmojiPanel = (
         <div class="fn__flex-1"></div>
         <span class="block__icon block__icon--show fn__flex-center ariaLabel" data-action="remove" aria-label="${window.scribli.languages.remove}"><svg><use xlink:href="#iconTrashcan"></use></svg></span>
     </div>
+    <div role="alert" class="ft__error ft__breakword"></div>
     <div class="emojis__tabbody">
         <div class="fn__none" data-type="tab-emoji">
             <div class="fn__hr"></div>
@@ -272,7 +276,7 @@ export const openEmojiPanel = (
                 <span class="fn__space"></span>
                 <label class="b3-form__icon fn__flex-1" style="overflow:initial;">
                     <svg class="b3-form__icon-icon"><use xlink:href="#iconSearch"></use></svg>
-                    <input class="b3-form__icon-input b3-text-field fn__block" placeholder="${window.scribli.languages.search}">
+                    <input class="b3-form__icon-input b3-text-field fn__block" aria-label="${window.scribli.languages.search}" placeholder="${window.scribli.languages.search}">
                 </label>
                 <span class="fn__space"></span>
                 <span class="block__icon block__icon--show fn__flex-center ariaLabel" data-action="random" aria-label="${window.scribli.languages.random}"><svg><use xlink:href="#iconRefresh"></use></svg></span>
@@ -334,7 +338,7 @@ export const openEmojiPanel = (
             <div class="fn__hr"></div>
             <div class="fn__flex">
                 <span class="fn__space"></span>
-                <span class="fn__flex-center ft__on-surface" style="width: 89px">${window.scribli.languages.format}</span>
+                <span class="fn__flex-center ft__on-surface" style="width: 89px">${window.scribli.languages.weekdayFormat}</span>
                 <span class="fn__space--small"></span>
                 <select class="b3-select fn__flex-1">
                     ${genWeekdayOptions(dynamicCurrentObj.weekdayType)}
@@ -370,13 +374,54 @@ export const openEmojiPanel = (
     const dialogElement = dialog.element.querySelector(".b3-dialog") as HTMLElement;
     dialogElement.style.justifyContent = "inherit";
     dialogElement.style.alignItems = "inherit";
-    const currentTab = window.scribli.storage[Constants.LOCAL_EMOJIS].currentTab;
+    const currentTab = hide?.dynamic ? "emoji" : window.scribli.storage[Constants.LOCAL_EMOJIS].currentTab;
     dialog.element.querySelector(`.emojis__tabheader [data-type="tab-${currentTab}"]`).classList.add("block__icon--active");
     dialog.element.querySelector(`.emojis__tabbody [data-type="tab-${currentTab}"]`).classList.remove("fn__none");
     setPosition(dialog.element.querySelector(".b3-dialog__container"), position.x, position.y, position.h, position.w);
-    dialog.element.querySelector(".emojis__item").classList.add("emojis__item--current");
+    dialog.element.querySelector(".emojis__item")?.classList.add("emojis__item--current");
     const emojiSearchInputElement = dialog.element.querySelector('[data-type="tab-emoji"] .b3-text-field') as HTMLInputElement;
     const emojisContentElement = dialog.element.querySelector(".emojis__panel");
+    const error = dialog.element.querySelector('[role="alert"]');
+    const container = dialog.element.querySelector<HTMLElement>(".emojis");
+    const choose = async (unicode: string, close = true) => {
+        if (container.hasAttribute("aria-busy")) return;
+        if (type !== "av") {
+            if (canSave && !canSave()) {
+                error.textContent = window.scribli.languages.iconChanged;
+                return;
+            }
+            dialog.setCloseDisabled(true);
+            container.setAttribute("aria-busy", "true");
+            error.textContent = "";
+            try {
+                const result = type === "doc" ?
+                    await fetchSyncPost("/api/attr/setBlockAttrs", {id, attrs: {icon: unicode}}, undefined, true) :
+                    await fetchSyncPost("/api/notebook/setNotebookIcon", {notebook: id, icon: unicode}, undefined, true);
+                if (result.code) throw new Error(result.msg);
+            } catch {
+                error.textContent = window.scribli.languages.iconSaveFailed;
+                return;
+            } finally {
+                container.removeAttribute("aria-busy");
+                dialog.setCloseDisabled(false);
+            }
+            updateFileTreeEmoji(unicode, id, type === "doc" ? "iconFile" : "iconNewNoteBook");
+            if (type === "doc") updateOutlineEmoji(unicode, id);
+        }
+        if (close || canSave) dialog.destroy();
+        callback?.(unicode);
+        if (unicode) addEmoji(unicode);
+    };
+    dialog.element.querySelectorAll<HTMLElement>(".emojis__tabheader [data-type], [data-action], .color__square, .emoji__dynamic-item, .emojis__type").forEach(button => {
+        button.tabIndex = 0;
+        button.setAttribute("role", "button");
+        button.onkeydown = event => {
+            if (!["Enter", " "].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) button.click();
+        };
+    });
     emojiSearchInputElement.addEventListener("compositionend", () => {
         emojisContentElement.innerHTML = filterEmoji(emojiSearchInputElement.value, null, hide?.custom);
         if (emojiSearchInputElement.value) {
@@ -420,29 +465,7 @@ export const openEmojiPanel = (
             return;
         }
         if (event.key === "Enter") {
-            const unicode = currentElement.getAttribute("data-unicode");
-            if (type === "notebook") {
-                fetchPost("/api/notebook/setNotebookIcon", {
-                    notebook: id,
-                    icon: unicode
-                }, () => {
-                    dialog.destroy();
-                    updateFileTreeEmoji(unicode, id, "iconNewNoteBook");
-                });
-            } else if (type === "doc") {
-                fetchPost("/api/attr/setBlockAttrs", {
-                    id,
-                    attrs: {"icon": unicode}
-                }, () => {
-                    dialog.destroy();
-                    updateFileTreeEmoji(unicode, id);
-                    updateOutlineEmoji(unicode, id);
-                });
-            }
-            if (callback) {
-                callback(unicode);
-            }
-            addEmoji(unicode);
+            if (!event.repeat) void choose(currentElement.getAttribute("data-unicode"));
             event.preventDefault();
             event.stopPropagation();
             return;
@@ -541,58 +564,28 @@ export const openEmojiPanel = (
                 }
                 break;
             } else if (target.getAttribute("data-action") === "remove") {
-                if (type === "notebook") {
-                    fetchPost("/api/notebook/setNotebookIcon", {
-                        notebook: id,
-                        icon: ""
-                    }, () => {
-                        updateFileTreeEmoji("", id, "iconNewNoteBook");
-                    });
-                } else if (type === "doc") {
-                    fetchPost("/api/attr/setBlockAttrs", {
-                        id: id,
-                        attrs: {"icon": ""}
-                    }, () => {
-                        updateFileTreeEmoji("", id);
-                        updateOutlineEmoji("", id);
-                    });
-                }
-                if (callback) {
-                    callback("");
-                }
-                dialog.destroy();
+                void choose("");
                 break;
             } else if (target.classList.contains("emojis__item") || target.getAttribute("data-action") === "random" || target.classList.contains("emoji__dynamic-item")) {
                 let unicode = "";
                 if (target.classList.contains("emojis__item")) {
                     unicode = target.getAttribute("data-unicode");
-                    dialog.destroy();
                 } else if (target.classList.contains("emoji__dynamic-item")) {
+                    if (!validColor.test(dynamicTextElements[0].value)) {
+                        error.textContent = window.scribli.languages.iconColorInvalid;
+                        dynamicTextElements[0].focus();
+                        return;
+                    }
+                    if (target === dynamicTextImgElement && !dynamicTextElements[1].value.trim()) {
+                        error.textContent = window.scribli.languages.iconTextRequired;
+                        dynamicTextElements[1].focus();
+                        return;
+                    }
                     unicode = target.getAttribute("src");
-                    dialog.destroy();
                 } else {
                     unicode = getRandomEmoji();
                 }
-                if (type === "notebook") {
-                    fetchPost("/api/notebook/setNotebookIcon", {
-                        notebook: id,
-                        icon: unicode
-                    }, () => {
-                        updateFileTreeEmoji(unicode, id, "iconNewNoteBook");
-                    });
-                } else if (type === "doc") {
-                    fetchPost("/api/attr/setBlockAttrs", {
-                        id,
-                        attrs: {"icon": unicode}
-                    }, () => {
-                        updateFileTreeEmoji(unicode, id);
-                        updateOutlineEmoji(unicode, id);
-                    });
-                }
-                if (callback) {
-                    callback(unicode);
-                }
-                addEmoji(unicode);
+                void choose(unicode, target.getAttribute("data-action") !== "random");
                 break;
             } else if (target.getAttribute("data-type")?.startsWith("tab-")) {
                 dialogElement.querySelectorAll('.emojis__tabheader [data-type|="tab"]').forEach((item: HTMLElement) => {
@@ -610,10 +603,12 @@ export const openEmojiPanel = (
                     }
                 });
                 window.scribli.storage[Constants.LOCAL_EMOJIS].currentTab = target.dataset.type.replace("tab-", "");
+                error.textContent = "";
+                if (!isMobile()) (target.dataset.type === "tab-emoji" ? emojiSearchInputElement : dynamicTextElements[0]).focus();
                 setStorageVal(Constants.LOCAL_EMOJIS, window.scribli.storage[Constants.LOCAL_EMOJIS]);
                 break;
             } else if (target.classList.contains("color__square")) {
-                dynamicTextElements[0].value = target.getAttribute("style").replace("background-color:", "");
+                dynamicTextElements[0].value = target.dataset.color;
                 dynamicTextElements[0].dispatchEvent(new CustomEvent("input"));
                 break;
             } else if ("clearDate" === target.dataset.action) {
@@ -625,6 +620,9 @@ export const openEmojiPanel = (
         }
     });
     const dynamicLangElements: NodeListOf<HTMLSelectElement> = dialog.element.querySelectorAll('[data-type="tab-dynamic"] .b3-select');
+    const lang = window.scribli.languages;
+    dynamicLangElements[0].setAttribute("aria-label", lang.language);
+    dynamicLangElements[1].setAttribute("aria-label", lang.weekdayFormat);
     dynamicLangElements[0].addEventListener("change", () => {
         dialog.element.querySelectorAll(".fn__flex-wrap .emoji__dynamic-item").forEach(item => {
             const url = new URLSearchParams(item.getAttribute("src").replace(dynamicURL, ""));
@@ -634,7 +632,6 @@ export const openEmojiPanel = (
                 url.delete("lang");
             }
             item.setAttribute("src", dynamicURL + url.toString());
-            dynamicLangElements[1].innerHTML = genWeekdayOptions(dynamicLangElements[1].value);
         });
     });
     dynamicLangElements[1].addEventListener("change", () => {
@@ -645,34 +642,52 @@ export const openEmojiPanel = (
         });
     });
     const dynamicDateElement = dialog.element.querySelector('[data-type="tab-dynamic"] [type="date"]') as HTMLInputElement;
+    dynamicDateElement.setAttribute("aria-label", lang.date);
     dynamicDateElement.addEventListener("change", () => {
         dialog.element.querySelectorAll(".fn__flex-wrap .emoji__dynamic-item").forEach(item => {
             const url = new URLSearchParams(item.getAttribute("src").replace(dynamicURL, ""));
-            url.set("date", dynamicDateElement.value ? dayjs(dynamicDateElement.value).format("YYYY-MM-DD") : "");
+            url.set("date", dynamicDateElement.value);
             item.setAttribute("src", dynamicURL + url.toString());
         });
     });
     const dynamicTextElements: NodeListOf<HTMLInputElement> = dialog.element.querySelectorAll('[data-type="tab-dynamic"] [type="text"]');
     const dynamicTextImgElement = dialog.element.querySelector('.emoji__dynamic-item[data-type="text"]');
+    dynamicTextElements[0].setAttribute("aria-label", lang.color);
+    dynamicTextElements[1].setAttribute("aria-label", lang.custom);
+    if (!isMobile() && currentTab === "dynamic") dynamicTextElements[0].focus();
+    const squares = dialog.element.querySelectorAll<HTMLElement>(".color__square");
+    squares.forEach(square => {
+        square.dataset.color = square.getAttribute("style").split(":")[1].trim();
+        square.setAttribute("aria-label", `${lang.color} ${square.dataset.color}`);
+    });
+    const updateSelection = () => {
+        const color = dynamicTextElements[0].value.toLowerCase();
+        squares.forEach(square => {
+            const selected = square.dataset.color === color;
+            square.classList.toggle("color__square--current", selected);
+            square.setAttribute("aria-pressed", String(selected));
+        });
+    };
+    updateSelection();
+    dialog.element.querySelectorAll<HTMLElement>(".emoji__dynamic-item").forEach((item, index) => {
+        item.setAttribute("aria-label", `${lang.dynamicIcon} ${item === dynamicTextImgElement ? lang.custom : index + 1}`);
+    });
     dynamicTextElements[0].addEventListener("input", () => {
-        if (!dynamicTextElements[0].value.startsWith("#")) {
-            return;
-        }
+        updateSelection();
+        const valid = validColor.test(dynamicTextElements[0].value);
+        dynamicTextElements[0].setAttribute("aria-invalid", String(!valid));
+        error.textContent = valid ? "" : lang.iconColorInvalid;
+        if (!valid) return;
         dialog.element.querySelectorAll(".emoji__dynamic-item").forEach(item => {
             const url = new URLSearchParams(item.getAttribute("src").replace(dynamicURL, ""));
             url.set("color", dynamicTextElements[0].value);
             item.setAttribute("src", dynamicURL + url.toString());
         });
-        dialog.element.querySelectorAll(".color__square").forEach((item: HTMLElement) => {
-            if (item.style.backgroundColor === dynamicTextElements[0].value) {
-                item.classList.add("color__square--current");
-            } else {
-                item.classList.remove("color__square--current");
-            }
-        });
     });
     dynamicTextElements[1].value = dynamicCurrentObj.content;
     dynamicTextElements[1].addEventListener("input", () => {
+        if (validColor.test(dynamicTextElements[0].value)) error.textContent = "";
+        if (!dynamicTextElements[1].value.trim()) return;
         const url = new URLSearchParams(dynamicTextImgElement.getAttribute("src").replace(dynamicURL, ""));
         url.set("content", dynamicTextElements[1].value);
         dynamicTextImgElement.setAttribute("src", dynamicURL + url.toString());

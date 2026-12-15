@@ -149,6 +149,20 @@
         line-height: 32px;
         margin: 8px;
 
+        &:focus-visible {
+          outline: 2px solid var(--b3-theme-primary);
+          outline-offset: -2px;
+        }
+
+        &__text {
+          display: block;
+          word-break: normal;
+          white-space: normal;
+          overflow-wrap: anywhere;
+          line-height: 1.4;
+          padding: 6px 0;
+        }
+
         &__graphic {
           padding: 0 6px 0 4px;
         }
@@ -279,8 +293,41 @@
     }
   }
 
+  #variablesBlock, #secretsBlock {
+    button.b3-list-item__action {
+      border: none;
+      background-color: transparent;
+      cursor: pointer;
+      &:hover, &:focus-visible {
+        background-color: var(--b3-list-icon-hover);
+        color: var(--b3-theme-on-surface);
+      }
+    }
+  }
+
   &-keymap {
+    button.toggle,
+    button.b3-list-item__action {
+      background: transparent;
+      border: 0;
+      cursor: pointer;
+    }
+
+    button.toggle {
+      width: 100%;
+    }
+
+    .b3-list-item--hide-action:focus-within > .b3-list-item__action {
+      display: flex;
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--b3-theme-primary);
+      outline-offset: -2px;
+    }
+
     &__key {
+      box-sizing: content-box;
       padding: 2px 4px;
       font-family: var(--b3-font-family-kbd);
       font-variant-emoji: text;

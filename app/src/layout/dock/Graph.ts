@@ -5,6 +5,7 @@ import {Model} from "../Model";
 import {Constants} from "../../constants";
 import {addScript} from "../../protyle/util/addScript";
 import {BlockPanel} from "../../block/Panel";
+import {cancelPendingPopoverHide} from "../../block/popover";
 import {fullscreen} from "../../protyle/breadcrumb/action";
 import {fetchPost} from "../../util/fetch";
 import {openFileById} from "../../editor/util";
@@ -14,6 +15,7 @@ import {App} from "../../index";
 import {checkFold} from "../../util/noRelyPCFunction";
 import {Editor} from "../../editor";
 import {getDocDisplayName} from "../../util/pathName";
+import {refreshDock} from "./refreshTree";
 
 declare const vis: any;
 
@@ -23,6 +25,8 @@ export class Graph extends Model {
     private panelElement: HTMLElement;
     private element: HTMLElement;
     private network: any;
+    private renderVersion = 0;
+    private stopDrawing?: () => void;
     public blockId: string;
     public rootId: string;
     public graphData: {
@@ -233,7 +237,9 @@ export class Graph extends Model {
     <span class="fn__space"></span>
     <span data-type="refresh" class="block__icon ariaLabel" data-position="north" aria-label="${window.scribli.languages.refresh}"><svg><use xlink:href='#iconRefresh'></use></svg></span>
     <div class="fn__space"></div>
-    <div data-type="fullscreen" class="ariaLabel block__icon" data-position="north" aria-label="${window.scribli.languages.fullscreen}">
+    <button type="button" data-type="fit" disabled class="ariaLabel block__icon" data-position="north" aria-label="${window.scribli.languages.fitGraph}"><svg><use xlink:href="#iconFocus"></use></svg></button>
+    <div class="fn__space"></div>
+    <div data-type="fullscreen" class="ariaLabel block__icon" data-position="north" aria-pressed="false" aria-label="${window.scribli.languages.fullscreen}">
         <svg><use xlink:href="#iconFullscreen"></use></svg>
     </div>
     <div class="fn__space"></div>
@@ -250,6 +256,39 @@ export class Graph extends Model {
         this.graphElement = this.element.querySelector(".graph__svg");
         this.inputElement = this.element.querySelector("input");
         this.panelElement = this.element.querySelector(".graph__panel") as HTMLElement;
+        const menu = this.element.querySelector<HTMLElement>('[data-type="menu"]');
+        const setMenu = (open: boolean) => {
+            menu.classList.toggle("block__icon--active", open);
+            menu.setAttribute("aria-expanded", String(open));
+            this.panelElement.inert = !open;
+            this.panelElement.style.right = open ? "0" : "";
+        };
+        setMenu(false);
+        this.element.addEventListener("keydown", event => {
+            if (event.key !== "Escape" || event.isComposing) return;
+            if (window.scribli.blockPanels.some(panel => panel.element.dataset.pin === "false")) return;
+            if (!this.panelElement.inert) {
+                setMenu(false);
+                menu.focus();
+            } else if (this.element.classList.contains("fullscreen")) {
+                this.toggleFullscreen();
+            } else {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        this.inputElement.setAttribute("aria-label", window.scribli.languages.search);
+        this.inputElement.addEventListener("keydown", event => {
+            if (event.isComposing || !["Escape", "Enter"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.key === "Escape" && this.inputElement.value) {
+                this.inputElement.value = "";
+                this.searchGraph(false);
+            }
+            (this.inputElement.nextElementSibling as HTMLElement).focus();
+        });
         this.element.addEventListener("click", (event) => {
             if (this.type === "local") {
                 setPanelFocus(this.element.parentElement.parentElement);
@@ -258,7 +297,7 @@ export class Graph extends Model {
             }
             let target = event.target as HTMLElement;
             while (target && !target.isEqualNode(this.element)) {
-                if (target.classList.contains("b3-button")) {
+                if (target.classList.contains("b3-button") && this.panelElement.contains(target)) {
                     if (this.type === "global") {
                         fetchPost("/api/graph/resetGraph", {}, (data) => {
                             this.reset(data.data.conf);
@@ -274,37 +313,21 @@ export class Graph extends Model {
                     if (dataType === "min") {
                         getDockByType(this.type === "global" ? "globalGraph" : "graph").toggleModel(this.type === "global" ? "globalGraph" : "graph", false, true);
                     } else if (dataType === "menu") {
-                        if (target.classList.contains("block__icon--active")) {
-                            target.classList.remove("block__icon--active");
-                            this.panelElement.style.right = "";
-                        } else {
-                            target.classList.add("block__icon--active");
-                            this.panelElement.style.right = "0";
-                        }
+                        setMenu(this.panelElement.inert);
+                        if (!event.detail && !this.panelElement.inert) this.panelElement.querySelector("input").focus({preventScroll: true});
                     } else if (dataType === "search") {
                         target.previousElementSibling.classList.remove("fn__none");
                         (target.previousElementSibling as HTMLInputElement).select();
                     } else if (dataType === "refresh") {
                         this.searchGraph(false, undefined, true);
+                    } else if (dataType === "fit") {
+                        this.network?.fit({animation: false});
                     } else if (dataType === "fullscreen") {
-                        fullscreen(this.element, target);
-                        const minElement = this.element.querySelector('.block__icons .block__icon[data-type="min"]') as HTMLElement;
-                        if (this.element.className.includes("fullscreen")) {
-                            minElement.style.transition = "none";
-                            minElement.classList.add("fn__none");
-                            minElement.previousElementSibling.classList.add("fn__none");
-                        } else {
-                            minElement.style.transition = "";
-                            minElement.classList.remove("fn__none");
-                            minElement.previousElementSibling.classList.remove("fn__none");
-                        }
+                        this.toggleFullscreen();
                     }
                     break;
                 } else if (target.classList.contains("graph__svg")) {
-                    this.element.querySelectorAll(".block__icon.block__icon--active").forEach(item => {
-                        item.classList.remove("block__icon--active");
-                    });
-                    this.panelElement.style.right = "";
+                    setMenu(false);
                     break;
                 }
                 target = target.parentElement;
@@ -316,6 +339,7 @@ export class Graph extends Model {
         this.inputElement.addEventListener("blur", (event: InputEvent) => {
             const inputElement = event.target as HTMLInputElement;
             inputElement.classList.add("fn__none");
+            inputElement.nextElementSibling.classList.toggle("block__icon--active", Boolean(inputElement.value));
         });
         this.inputElement.addEventListener("input", (event: InputEvent) => {
             if (event.isComposing) {
@@ -324,6 +348,9 @@ export class Graph extends Model {
             this.searchGraph(false);
         });
         this.element.querySelectorAll(".b3-slider").forEach((item: HTMLInputElement) => {
+            const label = item.closest("label").querySelector("span");
+            label.id = `graph-${options.tab.id}-${item.dataset.type}`;
+            item.setAttribute("aria-labelledby", label.id);
             item.addEventListener("input", () => {
                 item.setAttribute("aria-label", item.value);
                 this.searchGraph(false);
@@ -391,6 +418,7 @@ export class Graph extends Model {
             window.scribli.config.graph.local = conf as IGraphCommon & { dailyNote: boolean };
         }
         this.inputElement.value = "";
+        this.inputElement.nextElementSibling.classList.remove("block__icon--active");
         this.panelElement.querySelector("[data-type='nodeSize']").setAttribute("aria-label", conf.d3.nodeSize.toString());
         this.panelElement.querySelector("[data-type='centerStrength']").setAttribute("aria-label", conf.d3.centerStrength.toString());
         this.panelElement.querySelector("[data-type='collideRadius']").setAttribute("aria-label", conf.d3.collideRadius.toString());
@@ -422,11 +450,8 @@ export class Graph extends Model {
     }
 
     public searchGraph(focus: boolean, id?: string, refresh = false) {
-        const element = this.element.querySelector('.block__icon[data-type="refresh"] svg');
-        if (element.classList.contains("fn__rotate") && !id) {
-            return;
-        }
-        element.classList.add("fn__rotate");
+        if (id !== undefined) this.blockId = id;
+        const retry = () => this.searchGraph(focus, undefined, true);
         const type = {
             list: (this.panelElement.querySelector("[data-type='list']") as HTMLInputElement).checked,
             listItem: (this.panelElement.querySelector("[data-type='listItem']") as HTMLInputElement).checked,
@@ -451,7 +476,7 @@ export class Graph extends Model {
             linkWidth: parseFloat((this.panelElement.querySelector("[data-type='linkWidth']") as HTMLInputElement).value),
         };
         if (this.type === "global") {
-            fetchPost("/api/graph/getGraph", {
+            refreshDock(this.element, "/api/graph/getGraph", {
                 k: this.inputElement.value,
                 conf: {
                     type,
@@ -463,10 +488,9 @@ export class Graph extends Model {
                 this.graphData = response.data;
                 window.scribli.config.graph.global = response.data.conf;
                 this.onGraph(false);
-                element.classList.remove("fn__rotate");
-            });
+            }, retry);
         } else {
-            fetchPost("/api/graph/getLocalGraph", {
+            refreshDock(this.element, "/api/graph/getLocalGraph", {
                 type: this.type,
                 k: this.inputElement.value,
                 id: id || this.blockId,
@@ -476,10 +500,6 @@ export class Graph extends Model {
                     dailyNote: (this.panelElement.querySelector("[data-type='dailyNote']") as HTMLInputElement).checked,
                 },
             }, response => {
-                element.classList.remove("fn__rotate");
-                if (id) {
-                    this.blockId = id;
-                }
                 if (!refresh && this.type === "pin" && this.blockId) {
                     const isActive = Array.from(document.querySelectorAll(".fn__flex > .layout-tab-bar > .item--focus")).find(activeElement => {
                         const tab = getInstanceById(activeElement.getAttribute("data-id"));
@@ -498,8 +518,23 @@ export class Graph extends Model {
                 this.graphData = response.data;
                 window.scribli.config.graph.local = response.data.conf;
                 this.onGraph(focus);
-            });
+            }, retry);
         }
+    }
+
+    private toggleFullscreen() {
+        const button = this.element.querySelector<HTMLElement>('[data-type="fullscreen"]');
+        fullscreen(this.element, button);
+        const active = this.element.classList.contains("fullscreen");
+        button.setAttribute("aria-pressed", String(active));
+        const min = this.element.querySelector<HTMLElement>('[data-type="min"]');
+        min.classList.toggle("fn__none", active || this.type === "local");
+        min.previousElementSibling.classList.toggle("fn__none", active || this.type === "local");
+        button.focus({preventScroll: true});
+        requestAnimationFrame(() => {
+            this.network?.redraw();
+            this.network?.fit({animation: false});
+        });
     }
 
     private hlNode(id: string) {
@@ -516,17 +551,25 @@ export class Graph extends Model {
     }
 
     public destroy() {
+        this.element.querySelector<HTMLButtonElement>('[data-type="fit"]').disabled = true;
+        this.renderVersion++;
+        this.stopDrawing?.();
+        this.stopDrawing = undefined;
         this.network?.destroy();
+        this.network = undefined;
     }
 
     public onGraph(hl: boolean) {
         if (this.graphElement.clientHeight === 0) {
             return;
         }
-        this.network?.destroy();
+        this.destroy();
+        const version = this.renderVersion;
         if (!this.graphData || !this.graphData.nodes || this.graphData.nodes.length === 0) {
+            this.graphElement.innerHTML = `<div class="b3-list--empty" role="status">${window.scribli.languages.emptyContent}</div>`;
             return;
         }
+        this.graphElement.replaceChildren();
         const rootStyle = getComputedStyle(document.body);
         this.graphData.nodes.forEach(item => {
             switch (item.type) {
@@ -580,7 +623,7 @@ export class Graph extends Model {
             }
         });
         addScript(`${Constants.PROTYLE_CDN}/js/vis/vis-network.min.js?v=9.1.13`, "protyleVisScript").then(() => {
-            this.network?.destroy();
+            if (this.renderVersion !== version) return;
             if (!this.graphData || !this.graphData.nodes || this.graphData.nodes.length === 0) {
                 return;
             }
@@ -681,21 +724,25 @@ export class Graph extends Model {
             }
             const time = 256;
             const intervalNodeTime = Math.max(Math.ceil(time / 8), 32);
-            let batch = this.graphData.nodes.length / time / 2;
-            if (batch < 64) {
-                batch = 64;
-            }
-            if (batch > 256) {
-                batch = 256;
-            }
+            const batch = Math.min(256, Math.max(64, Math.ceil(this.graphData.nodes.length / time / 2)));
+            let userPositioned = false;
+            let batchesPending = 2;
+            const fitWhenReady = () => {
+                if (--batchesPending === 0 && !userPositioned) {
+                    network.fit({animation: false});
+                }
+            };
+            network.on("zoom", () => userPositioned = true);
+            network.on("dragStart", () => userPositioned = true);
             const intervalNode = setInterval(() => {
                 if (!network.images) {
-                    clearInterval(intervalEdge);
+                    clearInterval(intervalNode);
                     return;
                 }
                 const nodesAdded = this.graphData.nodes.slice(i, i + batch);
                 if (nodesAdded.length === 0) {
                     clearInterval(intervalNode);
+                    fitWhenReady();
                     return;
                 }
                 network.body.data.nodes.add(nodesAdded);
@@ -709,23 +756,29 @@ export class Graph extends Model {
                 const edgesAdded = this.graphData.links.slice(j, j + batch);
                 if (edgesAdded.length === 0) {
                     clearInterval(intervalEdge);
-                    network.fit({
-                        animation: true
-                    });
+                    fitWhenReady();
                     return;
                 }
                 network.body.data.edges.add(edgesAdded);
                 j += batch;
             }, time);
             this.network = network;
+            this.element.querySelector<HTMLButtonElement>('[data-type="fit"]').disabled = false;
+            let dragTimer: number;
+            this.stopDrawing = () => {
+                clearInterval(intervalNode);
+                clearInterval(intervalEdge);
+                window.clearTimeout(dragTimer);
+            };
             network.on("stabilizationIterationsDone", () => {
                 network.physics.stopSimulation();
-                if (hl) {
+                if (hl && !userPositioned) {
                     this.hlNode(this.blockId);
                 }
             });
             network.on("dragEnd", () => {
-                setTimeout(() => {
+                window.clearTimeout(dragTimer);
+                dragTimer = window.setTimeout(() => {
                     network.physics.stopSimulation();
                 }, 3000);
             });
@@ -737,7 +790,12 @@ export class Graph extends Model {
                 if (!node) {
                     return;
                 }
-                if (-1 < node.type.indexOf("tag")) {
+                const tag = node.type.includes("tag");
+                const preview = !tag && window.scribli.ctrlIsPressed && !window.scribli.shiftIsPressed && !window.scribli.altIsPressed;
+                if (this.element.classList.contains("fullscreen") && !preview) {
+                    this.toggleFullscreen();
+                }
+                if (tag) {
                     openGlobalSearch(this.app, `#${node.id}#`, !window.scribli.ctrlIsPressed, {method: 0});
                     return;
                 }
@@ -761,7 +819,9 @@ export class Graph extends Model {
                             zoomIn
                         });
                     });
-                } else if (window.scribli.ctrlIsPressed) {
+                } else if (preview) {
+                    // The mouseover that preceded the click must not dismiss the new preview.
+                    cancelPendingPopoverHide();
                     window.scribli.blockPanels.push(new BlockPanel({
                         app: this.app,
                         isBacklink: false,

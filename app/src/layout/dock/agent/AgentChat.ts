@@ -660,7 +660,7 @@ export class AgentChat extends Model {
             if (t.closest(".agent-session-popup")) {
                 return;
             }
-            if (t.closest(".b3-select")) {
+            if (t.closest(".b3-select, button, input, textarea, a, [role=button]")) {
                 return;
             }
             if (this.composer) {

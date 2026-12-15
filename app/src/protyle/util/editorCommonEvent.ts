@@ -51,6 +51,8 @@ import {insertGalleryItemAnimation} from "../render/av/gallery/item";
 import {clearSelect} from "./clear";
 import {dragoverTab} from "../render/av/view";
 import {setFold} from "./blockFold";
+import {showMessage} from "../../dialog/message";
+import {waitForEditorSave} from "./transactionQueue";
 import {isEncryptedBox} from "../../util/pathName";
 
 const convertListItemSubtype = (listItem: Element, subtype: string) => {
@@ -87,11 +89,42 @@ const getTargetListItem = (targetElement: Element, isBottom: boolean) => {
     return targetElement.closest(".li") as HTMLElement;
 };
 
+const orderedStart = (list: Element) => parseInt(list.firstElementChild?.getAttribute("data-marker"), 10) || 1;
+
+type DragCopies = Map<Element, {doOperations: IOperation[], undoOperations: IOperation[]}>;
+
+const prepareFoldedCopies = async (copies: DragCopies, sources: Element[], target: Element, protyle: IProtyle) => {
+    const parent = target.parentElement;
+    const sourceParents = sources.map(source => source.parentElement);
+    try {
+        for (const source of sources) {
+            if (!source.matches('[data-type="NodeHeading"][fold="1"]')) continue;
+            const id = source.getAttribute("data-node-id");
+            const response = await fetchSyncPost("/api/block/getHeadingInsertTransaction", {id});
+            const {doOperations, undoOperations} = response.data || {};
+            if (response.code !== 0 || !Array.isArray(doOperations) || !doOperations.length ||
+                !Array.isArray(undoOperations) || doOperations.length !== undoOperations.length ||
+                doOperations.some((op, i) => !op.id || !op.data || op.action !== "insert" ||
+                    undoOperations[i]?.id !== op.id || undoOperations[i].action !== "delete")) {
+                throw new Error("Incomplete folded section");
+            }
+            copies.set(source, {doOperations: doOperations.slice(1), undoOperations: undoOperations.slice(1)});
+        }
+        if (!protyle.disabled && target.parentElement === parent && protyle.element.contains(target) && target.isConnected &&
+            sources.every((source, index) => source.parentElement === sourceParents[index] &&
+                copies.has(source) === source.matches('[data-type="NodeHeading"][fold="1"]'))) return true;
+    } catch {
+        // No visible block or column has been inserted yet.
+    }
+    showMessage(window.scribli.languages.dragSectionFailed, 6000, "error");
+    return false;
+};
+
 const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElement: Element,
-                      isSameDoc: boolean, position: InsertPosition, isCopy: boolean) => {
+                      isSameDoc: boolean, position: InsertPosition, copies?: DragCopies) => {
+    const isCopy = !!copies;
     const doOperations: IOperation[] = [];
     const undoOperations: IOperation[] = [];
-    const copyFoldHeadingIds: { newId: string, oldId: string }[] = [];
     const targetId = targetElement.getAttribute("data-node-id");
     const newSourceElements: Element[] = [];
     let tempTargetElement = targetElement;
@@ -104,7 +137,7 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
     });
     let newListElement: Element;
     let newListId: string;
-    const orderListElements: { [key: string]: Element } = {};
+    const orderedSources = new Map<Element, number>();
     const sourcePositions = new Map<string, { previousID: string, parentID: string }>();
     for (const item of sourceElements) {
         const id = item.getAttribute("data-node-id");
@@ -156,12 +189,6 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
             newSourceElements.push(newListElement);
         }
         const copyNewId = Lute.NewNodeID();
-        if (isCopy && item.getAttribute("data-type") === "NodeHeading" && item.getAttribute("fold") === "1") {
-            copyFoldHeadingIds.push({
-                newId: copyNewId,
-                oldId: id
-            });
-        }
 
         let copyElement;
         if (isCopy) {
@@ -217,11 +244,22 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
                 });
                 newSourceElements.push(copyElement);
             }
+            const children = copies.get(item);
+            if (children) {
+                let previousID = copyNewId;
+                for (const child of children.doOperations) {
+                    doOperations.push({...child, previousID});
+                    previousID = child.id;
+                }
+                undoOperations.push(...children.undoOperations);
+            }
         } else {
             let topSourceElement = getTopAloneElement(item);
             const oldSourceParentElement = getParentBlock(item);
             if (item.classList.contains("li") && item.getAttribute("data-subtype") === "o") {
-                orderListElements[item.parentElement.getAttribute("data-node-id")] = item.parentElement;
+                if (!orderedSources.has(item.parentElement)) {
+                    orderedSources.set(item.parentElement, orderedStart(item.parentElement));
+                }
             }
             if (newListId) {
                 newListElement.insertAdjacentElement("afterbegin", item);
@@ -369,14 +407,13 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
                         data: listItem.outerHTML
                     });
                 });
-                updateListOrder(newListElement, 1);
             }
         } else if (position === "beforebegin") {
             tempTargetElement = isCopy ? copyElement : item;
         }
     }
-    Object.keys(orderListElements).forEach(key => {
-        Array.from(orderListElements[key].children).forEach((item) => {
+    orderedSources.forEach((start, list) => {
+        Array.from(list.children).forEach((item) => {
             if (item.classList.contains("protyle-attr")) {
                 return;
             }
@@ -386,8 +423,8 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
                 data: item.outerHTML
             });
         });
-        updateListOrder(orderListElements[key], 1);
-        Array.from(orderListElements[key].children).forEach((item) => {
+        updateListOrder(list, start);
+        Array.from(list.children).forEach((item) => {
             if (item.classList.contains("protyle-attr")) {
                 return;
             }
@@ -399,15 +436,6 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
         });
     });
     undoOperations.reverse();
-    for (let j = 0; j < copyFoldHeadingIds.length; j++) {
-        const childrenItem = copyFoldHeadingIds[j];
-        const responseTransaction = await fetchSyncPost("/api/block/getHeadingInsertTransaction", {id: childrenItem.oldId});
-        responseTransaction.data.doOperations.splice(0, 1);
-        responseTransaction.data.doOperations[0].previousID = childrenItem.newId;
-        responseTransaction.data.undoOperations.splice(0, 1);
-        doOperations.push(...responseTransaction.data.doOperations);
-        undoOperations.push(...responseTransaction.data.undoOperations);
-    }
     return {
         doOperations,
         undoOperations,
@@ -415,8 +443,14 @@ const moveTo = async (protyle: IProtyle, sourceElements: Element[], targetElemen
     };
 };
 
+const moveSourceEditor = (target: IProtyle, source: Element, copies?: DragCopies) => {
+    if (copies || target.element.contains(source)) return;
+    return getAllEditor().find(editor => editor.protyle.wysiwyg.element.contains(source))?.protyle;
+};
+
 const dragSb = async (protyle: IProtyle, sourceElements: Element[], targetElement: Element, isBottom: boolean,
-                      direct: "col" | "row", isCopy: boolean) => {
+                      direct: "col" | "row", copies?: DragCopies) => {
+    const moveSource = moveSourceEditor(protyle, sourceElements[0], copies);
     const isSameDoc = protyle.element.contains(sourceElements[0]);
     const originSbSet = new Set<Element>();
     sourceElements.forEach(el => {
@@ -457,7 +491,7 @@ const dragSb = async (protyle: IProtyle, sourceElements: Element[], targetElemen
         parentID: getParentBlock(sbElement)?.getAttribute("data-node-id") || protyle.block.parentID || protyle.block.rootID
     }];
     sbElement.lastElementChild.before(targetElement);
-    const moveToResult = await moveTo(protyle, sourceElements, sbElement, isSameDoc, "afterbegin", isCopy);
+    const moveToResult = await moveTo(protyle, sourceElements, sbElement, isSameDoc, "afterbegin", copies);
     doOperations.push(...moveToResult.doOperations);
     undoOperations.push(...moveToResult.undoOperations);
     const newSourceParentElement = moveToResult.newSourceElements;
@@ -523,7 +557,7 @@ const dragSb = async (protyle: IProtyle, sourceElements: Element[], targetElemen
     originSbSet.forEach(sb => {
         refreshSbAndPersistWidth(sb, doOperations, undoOperations);
     });
-    transaction(protyle, doOperations, undoOperations);
+    transaction(protyle, doOperations, undoOperations, {moveSource});
     if (document.contains(sourceElements[0])) {
         focusBlock(sourceElements[0]);
     } else {
@@ -531,7 +565,8 @@ const dragSb = async (protyle: IProtyle, sourceElements: Element[], targetElemen
     }
 };
 
-const dragSame = async (protyle: IProtyle, sourceElements: Element[], targetElement: Element, isBottom: boolean, isCopy: boolean) => {
+const dragSame = async (protyle: IProtyle, sourceElements: Element[], targetElement: Element, isBottom: boolean, copies?: DragCopies) => {
+    const moveSource = moveSourceEditor(protyle, sourceElements[0], copies);
     const isSameDoc = protyle.element.contains(sourceElements[0]);
     const doOperations: IOperation[] = [];
     const undoOperations: IOperation[] = [];
@@ -543,7 +578,9 @@ const dragSame = async (protyle: IProtyle, sourceElements: Element[], targetElem
         }
     });
 
-    const moveToResult = await moveTo(protyle, sourceElements, targetElement, isSameDoc, isBottom ? "afterend" : "beforebegin", isCopy);
+    const orderedTarget = targetElement.matches('[data-type="NodeListItem"][data-subtype="o"]');
+    const start = orderedTarget ? orderedStart(targetElement.parentElement) : 1;
+    const moveToResult = await moveTo(protyle, sourceElements, targetElement, isSameDoc, isBottom ? "afterend" : "beforebegin", copies);
     doOperations.push(...moveToResult.doOperations);
     undoOperations.push(...moveToResult.undoOperations);
     const newSourceParentElement = moveToResult.newSourceElements;
@@ -565,8 +602,7 @@ const dragSame = async (protyle: IProtyle, sourceElements: Element[], targetElem
         doOperations.push(...foldData.doOperations);
         undoOperations.push(...foldData.undoOperations);
     }
-    if (targetElement.getAttribute("data-type") === "NodeListItem" &&
-        targetElement.getAttribute("data-subtype") === "o") {
+    if (orderedTarget) {
         // 
         Array.from(targetElement.parentElement.children).forEach((item) => {
             if (item.classList.contains("protyle-attr")) {
@@ -578,7 +614,7 @@ const dragSame = async (protyle: IProtyle, sourceElements: Element[], targetElem
                 data: item.outerHTML
             });
         });
-        updateListOrder(targetElement.parentElement, 1);
+        updateListOrder(targetElement.parentElement, start);
         Array.from(targetElement.parentElement.children).forEach((item) => {
             if (item.classList.contains("protyle-attr")) {
                 return;
@@ -629,7 +665,7 @@ const dragSame = async (protyle: IProtyle, sourceElements: Element[], targetElem
         doOperations.push(...mergeOperations.doOperations);
         undoOperations.splice(0, 0, ...mergeOperations.undoOperations);
     }
-    transaction(protyle, doOperations, undoOperations);
+    transaction(protyle, doOperations, undoOperations, {moveSource});
     if (document.contains(sourceElements[0])) {
         focusBlock(sourceElements[0]);
     } else {
@@ -830,7 +866,7 @@ export const dropEvent = (protyle: IProtyle, editorElement: HTMLElement) => {
         event.preventDefault();
     };
     editorElement.addEventListener("drop", async (event: DragEvent & { target: HTMLElement }) => {
-        const isCopyDrag = protyle.lite || event.ctrlKey;
+        const isCopyDrag: DragCopies = protyle.lite || event.ctrlKey ? new Map() : undefined;
         counter = 0;
         hideDragTip();
         window.scribli.dragTitle = "";
@@ -1179,6 +1215,41 @@ export const dropEvent = (protyle: IProtyle, editorElement: HTMLElement) => {
                         }
                     }
                 } else if (sourceElements.length > 0) {
+                    const source = moveSourceEditor(protyle, sourceElements[0], isCopyDrag);
+                    if (source) {
+                        const sourceID = source.block.rootID;
+                        const targetID = protyle.block.rootID;
+                        source.wysiwyg.flushPendingInput();
+                        protyle.wysiwyg.flushPendingInput();
+                        try {
+                            await Promise.all([waitForEditorSave(source), waitForEditorSave(protyle)]);
+                        } catch {
+                            cleanupDragIndicators(document);
+                            dragoverElement = undefined;
+                            window.scribli.dragElement = undefined;
+                            showMessage(window.scribli.languages.moveSaveFailed, 6000, "error");
+                            return;
+                        }
+                        if (source.disabled || protyle.disabled || source.block.rootID !== sourceID || protyle.block.rootID !== targetID ||
+                            !editorElement.contains(targetElement) || !sourceElements.every(item => source.wysiwyg.element.contains(item))) {
+                            cleanupDragIndicators(document);
+                            dragoverElement = undefined;
+                            return;
+                        }
+                    }
+                    if (isCopyDrag && sourceElements.some(item => item.matches('[data-type="NodeHeading"][fold="1"]'))) {
+                        // The gutter is already hidden, so its dragend handler may never run.
+                        window.scribli.dragElement = undefined;
+                        dragoverElement = undefined;
+                        cleanupDragIndicators(document);
+                        if (!await prepareFoldedCopies(isCopyDrag, sourceElements, targetElement, protyle)) {
+                            const source = sourceElements[0];
+                            if (protyle.wysiwyg.element.contains(source) && source.classList.contains("protyle-wysiwyg--select")) {
+                                protyle.gutter.render(protyle, source);
+                            }
+                            return;
+                        }
+                    }
                     const isChild = targetClass.some((c: string) => c.indexOf("--child") > -1);
                     const isBottom = targetClass.some((c: string) => c.indexOf("dragover__bottom") === 0);
 
@@ -1996,6 +2067,14 @@ export const dropEvent = (protyle: IProtyle, editorElement: HTMLElement) => {
                 return;
             }
         }
+        // A quick drop can arrive after only one dragover in the destination pane.
+        if (targetElement !== dragoverElement && gutterTypes[0] === "nodeparagraph" &&
+            targetElement.getAttribute("data-type") === "NodeParagraph" && !liTarget) {
+            dragoverElement = targetElement;
+            disabledPosition = "";
+            cachedTargetText = getContenteditableElement(targetElement)?.textContent?.trim() || "";
+            cachedIsCol = !!hasClosestByAttribute(targetElement, "data-sb-layout", "col");
+        }
         if (targetElement && dragoverElement && targetElement === dragoverElement) {
             const nodeRect = targetElement.getBoundingClientRect();
             cleanupDragIndicators(editorElement);
@@ -2253,6 +2332,7 @@ export const dropEvent = (protyle: IProtyle, editorElement: HTMLElement) => {
         counter++;
     });
     editorElement.addEventListener("dragend", () => {
+        counter = 0;
         if (window.scribli.dragElement) {
             window.scribli.dragElement.style.opacity = "";
             window.scribli.dragElement = undefined;
@@ -2264,10 +2344,14 @@ export const dropEvent = (protyle: IProtyle, editorElement: HTMLElement) => {
         hideDragTip();
         window.scribli.dragTitle = "";
     });
-    // Fallback: document-level cleanup in case dragend doesn't bubble
-    document.addEventListener("dragend", () => {
-        cleanupDragIndicators(document);
-    }, {once: true});
+    document.addEventListener("dragend", clearEditorDrag, true);
+};
+
+// Dragend fires on the source, not the other pane that showed the drop target.
+const clearEditorDrag = () => {
+    cleanupDragIndicators(document);
+    hideDragTip();
+    hideCaretLine();
 };
 
 const cleanupDragIndicators = (scope: ParentNode) => {

@@ -3,7 +3,9 @@ import {Model} from "../Model";
 import {Tree} from "../../util/Tree";
 import {getInstanceById, setPanelFocus} from "../util";
 import {getDockByType} from "../tabUtil";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict} from "../../util/fetch";
+import {showMessage} from "../../dialog/message";
+import {failedBlockID, hasPausedWrites, queueTransaction} from "../../protyle/util/transactionQueue";
 import {getAllModels} from "../getAll";
 import {hasClosestBlock, hasClosestByClassName, hasTopClosestByClassName} from "../../protyle/util/hasClosest";
 import {
@@ -14,7 +16,7 @@ import {
 import {openFileById} from "../../editor/util";
 import {Constants} from "../../constants";
 import {MenuItem} from "../../menus/Menu";
-import {escapeAttr, escapeHtml} from "../../util/escape";
+import {escapeHtml} from "../../util/escape";
 import {unicode2Emoji} from "../../emoji";
 import {getPreviousBlock} from "../../protyle/wysiwyg/getBlock";
 import {App} from "../../index";
@@ -89,25 +91,33 @@ export class Outline extends Model {
         this.element = options.tab.panelElement.lastElementChild as HTMLElement;
         this.headerElement = options.tab.panelElement.firstElementChild as HTMLElement;
         const inputElement = this.headerElement.querySelector("input.b3-text-field.search__label") as HTMLInputElement;
+        inputElement.setAttribute("aria-label", window.scribli.languages.filter);
         inputElement.addEventListener("blur", () => {
             inputElement.classList.add("fn__none");
             const filterIconElement = inputElement.nextElementSibling as HTMLElement;
             const value = inputElement.value;
             if (value) {
                 filterIconElement.classList.add("block__icon--active");
-                filterIconElement.setAttribute("aria-label", window.scribli.languages.filter + " " + escapeAttr(value));
+                filterIconElement.setAttribute("aria-label", window.scribli.languages.filter + " " + value);
             } else {
                 filterIconElement.classList.remove("block__icon--active");
                 filterIconElement.setAttribute("aria-label", window.scribli.languages.filter);
             }
             if (inputElement.dataset.value !== value) {
+                inputElement.dataset.value = value;
                 this.setFilter();
             }
         });
         inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-            if (!event.isComposing && event.key === "Enter") {
+            if (event.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.key === "Enter") {
                 inputElement.dataset.value = inputElement.value;
                 this.setFilter();
+            } else {
+                inputElement.value = inputElement.dataset.value || "";
+                (inputElement.nextElementSibling as HTMLElement).focus();
             }
         });
         this.tree = new Tree({
@@ -361,25 +371,72 @@ export class Outline extends Model {
     }
 
     private bindSort() {
+        const previous = (row: Element) => {
+            const sibling = row.previousElementSibling;
+            return sibling?.tagName === "UL" ? sibling.previousElementSibling : sibling;
+        };
+        const parent = (row: Element) => row.parentElement.classList.contains("b3-list") ? null : row.parentElement.previousElementSibling;
+        const sourceEditor = () => getAllModels().editor.find(item => item.editor.protyle.block.rootID === this.blockId)?.editor.protyle;
+        const allowed = (editor: IProtyle) => editor && !editor.disabled && !window.scribli.config.readonly && !this.isPreview &&
+            !this.preFilterExpandIds && !this.element.hasAttribute("aria-busy") && !this.element.hasAttribute("data-loading") &&
+            !hasPausedWrites(editor) && !failedBlockID(editor);
+        const move = async (editor: IProtyle, row: HTMLElement, target: HTMLElement, placement: string, keyboard = false) => {
+            if (!allowed(editor) || row === target || !this.element.contains(row) || !this.element.contains(target) ||
+                (row.nextElementSibling?.tagName === "UL" && row.nextElementSibling.contains(target))) return;
+            const id = row.dataset.nodeId;
+            const rootID = this.blockId;
+            const oldPrevious = previous(row)?.getAttribute("data-node-id");
+            const oldParent = parent(row)?.getAttribute("data-node-id");
+            const previousID = (placement === "after" ? target : placement === "before" ? previous(target) : null)?.getAttribute("data-node-id");
+            const parentID = (placement === "inside" ? target : parent(target))?.getAttribute("data-node-id");
+            if (!id || previousID === id || parentID === id || (previousID === oldPrevious && parentID === oldParent)) return;
+            const outlineStructure = Array.from(this.element.querySelectorAll<HTMLElement>("li[data-node-id]"),
+                item => `${item.dataset.nodeId}:${item.dataset.subtype};`).join("");
+            const doOperations: IOperation[] = [{action: "moveOutlineHeading", id, previousID, parentID, context: {outlineStructure}}];
+            const undoOperations: IOperation[] = [{action: "moveOutlineHeading", id, previousID: oldPrevious, parentID: oldParent}];
+            this.element.setAttribute("aria-busy", "true");
+            try {
+                editor.wysiwyg.flushPendingInput();
+                await queueTransaction(editor, async () => {
+                    if (editor.disabled || editor.block.rootID !== rootID || !row.isConnected || !target.isConnected ||
+                        hasPausedWrites(editor) || failedBlockID(editor)) return;
+                    await fetchPostStrict("/api/transactions", {app: Constants.SCRIBLI_APPID, session: editor.id,
+                        transactions: [{doOperations, undoOperations}]});
+                    editor.undo.add(doOperations, undoOperations, editor);
+                });
+            } catch (error) {
+                showMessage(error.message || window.scribli.languages.settingsSaveFailed, 5000, "error");
+            } finally {
+                this.element.removeAttribute("aria-busy");
+                if (keyboard && this.blockId === rootID && (document.activeElement === row || document.activeElement === document.body)) {
+                    this.element.querySelector<HTMLElement>(`li[data-node-id="${id}"]`)?.focus();
+                }
+            }
+        };
+        this.element.addEventListener("keydown", event => {
+            const row = (event.target as HTMLElement).closest<HTMLElement>("li[data-node-id]");
+            if (!row || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const next = row.nextElementSibling;
+            const up = event.key === "ArrowUp";
+            const target = up ? previous(row) : next?.tagName === "UL" ? next.nextElementSibling : next;
+            if (target instanceof HTMLElement && target.dataset.nodeId) void move(sourceEditor(), row, target, up ? "before" : "after", true);
+        });
         this.element.addEventListener("mousedown", (event: MouseEvent) => {
             const item = hasClosestByClassName(event.target as HTMLElement, "b3-list-item");
-            if (!item || item.tagName !== "LI" || this.element.getAttribute("data-loading") === "true") {
+            const editor = sourceEditor();
+            if (event.button !== 0 || !item || item.tagName !== "LI" || !allowed(editor) ||
+                (event.target as HTMLElement).closest(".b3-list-item__toggle,button")) {
                 return;
             }
             const documentSelf = document;
             documentSelf.ondragstart = () => false;
             let ghostElement: HTMLElement;
             let selectItem: HTMLElement;
-            let editor: IProtyle;
-            getAllModels().editor.find(editItem => {
-                if (editItem.editor.protyle.block.rootID === this.blockId) {
-                    editor = editItem.editor.protyle;
-                    return true;
-                }
-            });
             const contentRect = this.element.getBoundingClientRect();
             documentSelf.onmousemove = (moveEvent: MouseEvent) => {
-                if (!editor || editor.disabled || Math.abs(moveEvent.clientY - event.clientY) < 3 &&
+                if (!editor || editor.disabled || !ghostElement && Math.abs(moveEvent.clientY - event.clientY) < 3 &&
                     Math.abs(moveEvent.clientX - event.clientX) < 3) {
                     return;
                 }
@@ -392,6 +449,8 @@ export class Outline extends Model {
                     ghostElement.setAttribute("id", "dragGhost");
                     ghostElement.firstElementChild.setAttribute("style", "padding-left:4px");
                     ghostElement.setAttribute("style", `border-radius: var(--b3-border-radius);background-color: var(--b3-list-hover);position: fixed; top: ${event.clientY}px; left: ${event.clientX}px; z-index:999997;`);
+                    ghostElement.style.pointerEvents = "none";
+                    ghostElement.removeAttribute("data-node-id");
                 }
                 ghostElement.style.top = moveEvent.clientY + "px";
                 ghostElement.style.left = moveEvent.clientX + "px";
@@ -403,12 +462,11 @@ export class Outline extends Model {
                     return;
                 }
                 selectItem = hasClosestByClassName(moveEvent.target as HTMLElement, "b3-list-item") as HTMLElement;
-                if (!selectItem || selectItem.tagName !== "LI" || selectItem.style.position === "fixed") {
-                    return;
-                }
                 this.element.querySelectorAll(".dragover__top, .dragover__bottom, .dragover, .dragover__current").forEach(item => {
                     item.classList.remove("dragover__top", "dragover__bottom", "dragover", "dragover__current");
                 });
+                if (!selectItem || selectItem.tagName !== "LI" || selectItem.style.position === "fixed" ||
+                    (item.nextElementSibling?.tagName === "UL" && item.nextElementSibling.contains(selectItem))) return;
                 if (selectItem === item) {
                     selectItem.classList.add("dragover__current");
                     return;
@@ -424,7 +482,16 @@ export class Outline extends Model {
                 }
             };
 
-            documentSelf.onmouseup = () => {
+            const cancel = (key: KeyboardEvent) => {
+                if (key.key !== "Escape") return;
+                key.preventDefault();
+                key.stopImmediatePropagation();
+                finish();
+            };
+            const blur = () => finish();
+            const finish = (release?: MouseEvent) => {
+                document.removeEventListener("keydown", cancel, true);
+                window.removeEventListener("blur", blur);
                 documentSelf.onmousemove = null;
                 documentSelf.onmouseup = null;
                 documentSelf.ondragstart = null;
@@ -433,70 +500,18 @@ export class Outline extends Model {
                 ghostElement?.remove();
                 item.style.opacity = "";
                 stopScrollAnimation();
-                if (!selectItem) {
-                    selectItem = this.element.querySelector(".dragover__top, .dragover__bottom, .dragover");
-                }
-                let hasChange = true;
-                if (selectItem && editor &&
-                    (selectItem.classList.contains("dragover__top") || selectItem.classList.contains("dragover__bottom") || selectItem.classList.contains("dragover"))) {
-                    let previousID;
-                    let parentID;
-                    const undoPreviousID = (item.previousElementSibling && item.previousElementSibling.tagName === "UL") ? item.previousElementSibling.previousElementSibling.getAttribute("data-node-id") : item.previousElementSibling?.getAttribute("data-node-id");
-                    const undoParentID = item.parentElement.previousElementSibling?.getAttribute("data-node-id");
-                    if (selectItem.classList.contains("dragover")) {
-                        parentID = selectItem.getAttribute("data-node-id");
-                        if (selectItem.nextElementSibling && selectItem.nextElementSibling.tagName === "UL") {
-                            selectItem.nextElementSibling.insertAdjacentElement("afterbegin", item);
-                        } else {
-                            selectItem.insertAdjacentHTML("afterend", `<ul>${item.outerHTML}</ul>`);
-                            item.remove();
-                        }
-                    } else if (selectItem.classList.contains("dragover__top")) {
-                        parentID = selectItem.parentElement.previousElementSibling?.getAttribute("data-node-id");
-                        if (selectItem.previousElementSibling && selectItem.previousElementSibling.tagName === "UL") {
-                            previousID = selectItem.previousElementSibling.previousElementSibling.getAttribute("data-node-id");
-                        } else {
-                            previousID = selectItem.previousElementSibling?.getAttribute("data-node-id");
-                        }
-                        if (previousID === item.dataset.nodeId || parentID === item.dataset.nodeId) {
-                            hasChange = false;
-                        } else {
-                            selectItem.before(item);
-                        }
-                    } else if (selectItem.classList.contains("dragover__bottom")) {
-                        previousID = selectItem.getAttribute("data-node-id");
-                        if (previousID === item.previousElementSibling?.getAttribute("data-node-id")) {
-                            hasChange = false;
-                        } else {
-                            selectItem.after(item);
-                        }
-                    }
-                    if (hasChange) {
-                        this.element.setAttribute("data-loading", "true");
-
-                        transaction(editor, [{
-                            action: "moveOutlineHeading",
-                            id: item.dataset.nodeId,
-                            previousID,
-                            parentID,
-                        }], [{
-                            action: "moveOutlineHeading",
-                            id: item.dataset.nodeId,
-                            previousID: undoPreviousID,
-                            parentID: undoParentID,
-                        }]);
-
-                        // 
-                        editor.wysiwyg.element.querySelectorAll('[data-type="NodeHeading"] [contenteditable="true"][spellcheck]').forEach(item => {
-                            item.setAttribute("contenteditable", "false");
-                        });
-                        return true;
-                    }
+                if (release && selectItem?.contains(release.target as Node)) {
+                    const placement = selectItem.classList.contains("dragover__top") ? "before" :
+                        selectItem.classList.contains("dragover__bottom") ? "after" : selectItem.classList.contains("dragover") ? "inside" : "";
+                    if (placement) void move(editor, item, selectItem, placement);
                 }
                 this.element.querySelectorAll(".dragover__top, .dragover__bottom, .dragover, .dragover__current").forEach(item => {
                     item.classList.remove("dragover__top", "dragover__bottom", "dragover", "dragover__current");
                 });
             };
+            document.addEventListener("keydown", cancel, true);
+            window.addEventListener("blur", blur);
+            documentSelf.onmouseup = finish;
         });
     }
 
@@ -696,9 +711,24 @@ export class Outline extends Model {
         }
         const scrollTop = this.element.scrollTop;
         if (typeof callbackId !== "undefined") {
+            if (this.blockId !== callbackId) this.preFilterExpandIds = null;
             this.blockId = callbackId;
         }
+        const focused = (document.activeElement as HTMLElement)?.closest<HTMLElement>(".sy__outline li[data-node-id]");
+        const focusID = this.element.contains(focused) && focused?.dataset.nodeId;
         this.tree.updateData(data.data);
+        this.element.querySelectorAll<HTMLElement>("li[data-node-id]").forEach(row => {
+            row.tabIndex = 0;
+            row.onkeydown = event => {
+                if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    row.querySelector<HTMLElement>(".b3-list-item__text")?.click();
+                }
+            };
+            row.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+            if (row.dataset.nodeId === focusID) row.focus({preventScroll: true});
+        });
 
         if (this.isPreview) {
             this.tree.element.querySelectorAll(".popover__block").forEach(item => {
@@ -721,7 +751,7 @@ export class Outline extends Model {
     }
 
     public saveExpendIds() {
-        if (window.scribli.config.readonly || window.scribli.isPublish) {
+        if (this.preFilterExpandIds || window.scribli.config.readonly || window.scribli.isPublish) {
             return;
         }
 
@@ -738,6 +768,7 @@ export class Outline extends Model {
     /**
      */
     private setFilter() {
+        this.element.querySelector("[data-filter-empty]")?.remove();
         this.element.querySelectorAll('li.b3-list-item[style$="display: none;"]').forEach((item: HTMLElement) => {
             item.style.display = "";
         });
@@ -796,7 +827,15 @@ export class Outline extends Model {
                 return {hasMatch, hasChildMatch};
             };
 
-            processUL(this.element.firstElementChild);
+            const result = processUL(this.element.firstElementChild);
+            if (!result.hasMatch && !result.hasChildMatch && this.element.querySelector("li.b3-list-item")) {
+                const empty = document.createElement("div");
+                empty.dataset.filterEmpty = "";
+                empty.className = "b3-list--empty";
+                empty.setAttribute("role", "status");
+                empty.textContent = window.scribli.languages.emptyContent;
+                this.element.append(empty);
+            }
             return;
         }
         this.tree.setExpandIds(this.preFilterExpandIds);

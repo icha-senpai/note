@@ -2,8 +2,8 @@ import {Dialog} from "../dialog";
 import {isMobile, objEquals} from "../util/functions";
 import {MenuItem} from "../menus/Menu";
 import {Constants} from "../constants";
-import {showMessage} from "../dialog/message";
-import {fetchPost} from "../util/fetch";
+import {fetchSyncPost} from "../util/fetch";
+import {showSearchRetry} from "./panel";
 import {escapeHtml} from "../util/escape";
 import {setStorageVal} from "../protyle/util/compatibility";
 import {confirmDialog} from "../dialog/confirmDialog";
@@ -387,129 +387,93 @@ export const queryMenu = (config: Config.IUILayoutTabSearchConfig, cb: () => voi
     }
 };
 
-const saveCriterionData = (config: Config.IUILayoutTabSearchConfig,
-                           criteriaData: Config.IUILayoutTabSearchConfig[],
-                           element: Element,
-                           value: string,
-                           saveDialog: Dialog) => {
-    config.removed = false;
-    const criterion = config;
-    criterion.name = value;
-    criteriaData.push(Object.assign({}, criterion));
-    window.scribli.storage[Constants.LOCAL_SEARCHDATA] = Object.assign({}, config);
-    setStorageVal(Constants.LOCAL_SEARCHDATA, window.scribli.storage[Constants.LOCAL_SEARCHDATA]);
-    fetchPost("/api/storage/setCriterion", {criterion}, () => {
-        saveDialog.destroy();
-        const criteriaElement = element.querySelector("#criteria").firstElementChild;
-        criteriaElement.classList.remove("fn__none");
-        criteriaElement.querySelector(".b3-chip--current")?.classList.remove("b3-chip--current");
-        criteriaElement.insertAdjacentHTML("beforeend", `<div data-type="set-criteria" class="b3-chip b3-chip--current b3-chip--middle b3-chip--pointer">${criterion.name}<svg class="b3-chip__close" data-type="remove-criteria"><use xlink:href="#iconClose"></use></svg></div>`);
-    });
-};
-
 export const saveCriterion = (config: Config.IUILayoutTabSearchConfig,
                               criteriaData: Config.IUILayoutTabSearchConfig[],
                               element: Element) => {
+    const panel = element.querySelector<HTMLElement>("#criteria");
+    if (!panel.querySelector(".b3-chips") || panel.hasAttribute("aria-busy")) return;
+    let saving = false;
     const saveDialog = new Dialog({
         title: window.scribli.languages.saveCriterion,
+        beforeDismiss: () => !saving,
         content: `<div class="b3-dialog__content">
-        <input class="b3-text-field fn__block" placeholder="${window.scribli.languages.memo}">
+        <input class="b3-text-field fn__block" aria-label="${window.scribli.languages.saveCriterion}" placeholder="${window.scribli.languages.memo}">
+        <div role="alert" class="ft__error ft__breakword"></div>
 </div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
     <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
 </div>`,
-        width: isMobile() ? "92vw" : "520px",
+        width: "min(520px, 92vw)",
     });
     saveDialog.element.setAttribute("data-key", Constants.DIALOG_SAVECRITERION);
-    const btnsElement = saveDialog.element.querySelectorAll(".b3-button");
-    saveDialog.bindInput(saveDialog.element.querySelector("input"), () => {
-        btnsElement[1].dispatchEvent(new CustomEvent("click"));
+    const btnsElement = saveDialog.element.querySelectorAll<HTMLButtonElement>(".b3-button");
+    const error = saveDialog.element.querySelector('[role="alert"]');
+    const inputElement = saveDialog.element.querySelector("input");
+    inputElement.focus();
+    inputElement.addEventListener("keydown", event => {
+        if (event.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+        event.stopPropagation();
+        event.preventDefault();
+        if (!event.repeat) btnsElement[event.key === "Enter" ? 1 : 0].click();
     });
     btnsElement[0].addEventListener("click", () => {
         saveDialog.destroy();
     });
     btnsElement[1].addEventListener("click", () => {
-        const inputElement = saveDialog.element.querySelector("input");
+        if (btnsElement[1].disabled) return;
+        error.textContent = "";
         const value = inputElement.value.trim();
         if (!value) {
-            showMessage(window.scribli.languages["_kernel"]["142"]);
+            error.textContent = window.scribli.languages["_kernel"]["142"];
+            inputElement.focus();
             return;
         }
-        if (isMobile()) {
-            config.k = (document.querySelector("#toolbarSearch") as HTMLInputElement).value;
-            config.r = (element.querySelector("#toolbarReplace") as HTMLInputElement).value;
-        } else {
-            config.k = (element.querySelector("#searchInput") as HTMLInputElement).value;
-            config.r = (element.querySelector("#replaceInput") as HTMLInputElement).value;
+        const criterion = JSON.parse(JSON.stringify(config)) as Config.IUILayoutTabSearchConfig;
+        criterion.name = value;
+        criterion.removed = false;
+        criterion.k = (isMobile() ? document.querySelector<HTMLInputElement>("#toolbarSearch") : element.querySelector<HTMLInputElement>("#searchInput")).value;
+        criterion.r = element.querySelector<HTMLInputElement>(isMobile() ? "#toolbarReplace" : "#replaceInput").value;
+        const named = criteriaData.find(item => item.name === value);
+        const previousName = criteriaData.find(item => configIsSame(item, criterion))?.name;
+        if (named && configIsSame(named, criterion)) {
+            saveDialog.destroy();
+            return;
         }
-        const criteriaElement = element.querySelector("#criteria").firstElementChild;
-        let hasSameName = "";
-        let hasSameConfig = "";
-        criteriaData.forEach(item => {
-            if (item.name === value) {
-                hasSameName = item.name;
+        const save = async () => {
+            if (btnsElement[1].disabled || !element.isConnected) return;
+            saving = true;
+            btnsElement.forEach(button => button.disabled = true);
+            inputElement.readOnly = true;
+            try {
+                const response = await fetchSyncPost("/api/storage/setCriterion", {
+                    criterion, previousName, expected: criteriaData,
+                }, undefined, true);
+                if (response.code !== 0) throw new Error(response.msg);
+                if (!element.isConnected) return;
+                if (previousName) criteriaData.splice(criteriaData.findIndex(item => item.name === previousName), 1);
+                if (named) criteriaData[criteriaData.indexOf(named)] = criterion;
+                else criteriaData.push(criterion);
+                Object.assign(config, {name: value, k: criterion.k, r: criterion.r, removed: false});
+                window.scribli.storage[Constants.LOCAL_SEARCHDATA] = JSON.parse(JSON.stringify(criterion));
+                setStorageVal(Constants.LOCAL_SEARCHDATA, window.scribli.storage[Constants.LOCAL_SEARCHDATA]);
+                renderCriteria(panel, criteriaData, config);
+                if (saveDialog.element.isConnected) saveDialog.destroy();
+            } catch (reason) {
+                saving = false;
+                error.textContent = reason instanceof Error && reason.message || window.scribli.languages.criterionSaveFailed;
+                btnsElement.forEach(button => button.disabled = false);
+                inputElement.readOnly = false;
+                inputElement.focus();
             }
-            if (configIsSame(item, config)) {
-                hasSameConfig = item.name;
-            }
-        });
-        inputElement.blur();
-        if (hasSameName && !hasSameConfig) {
-            confirmDialog(window.scribli.languages.confirm, window.scribli.languages.searchOverwrite, () => {
-                Array.from(criteriaElement.children).forEach(item => {
-                    if (item.textContent === value) {
-                        item.remove();
-                    }
-                });
-                criteriaData.find((item, index) => {
-                    if (item.name === value) {
-                        criteriaData.splice(index, 1);
-                        return true;
-                    }
-                });
-                saveCriterionData(config, criteriaData, element, value, saveDialog);
-            });
-        } else if (hasSameName && hasSameConfig) {
-            if (hasSameName === hasSameConfig) {
-                saveDialog.destroy();
-            } else {
-                const removeName = hasSameName === value ? hasSameConfig : hasSameName;
-                confirmDialog(window.scribli.languages.confirm, window.scribli.languages.searchRemoveName.replace("${x}", removeName).replace("${y}", value), () => {
-                    Array.from(criteriaElement.children).forEach(item => {
-                        if (item.textContent === hasSameConfig || item.textContent === hasSameName) {
-                            item.remove();
-                        }
-                    });
-                    criteriaData.find((item, index) => {
-                        if (item.name === removeName || item.name === hasSameName) {
-                            fetchPost("/api/storage/removeCriterion", {name: removeName});
-                            criteriaData.splice(index, 1);
-                            return true;
-                        }
-                    });
-                    saveCriterionData(config, criteriaData, element, value, saveDialog);
-                });
-            }
-        } else if (!hasSameName && hasSameConfig) {
-            confirmDialog(window.scribli.languages.confirm, window.scribli.languages.searchUpdateName.replace("${x}", hasSameConfig).replace("${y}", value), () => {
-                Array.from(criteriaElement.children).forEach(item => {
-                    if (item.textContent === hasSameConfig) {
-                        item.remove();
-                    }
-                });
-                criteriaData.find((item, index) => {
-                    if (item.name === hasSameConfig) {
-                        fetchPost("/api/storage/removeCriterion", {name: hasSameConfig});
-                        criteriaData.splice(index, 1);
-                        return true;
-                    }
-                });
-                saveCriterionData(config, criteriaData, element, value, saveDialog);
-            });
-        } else {
-            saveCriterionData(config, criteriaData, element, value, saveDialog);
+        };
+        if (!named && !previousName) {
+            void save();
+            return;
         }
+        const message = previousName ? (named ? window.scribli.languages.searchRemoveName : window.scribli.languages.searchUpdateName)
+            .replace("${x}", () => escapeHtml(previousName)).replace("${y}", () => escapeHtml(value)) : window.scribli.languages.searchOverwrite;
+        confirmDialog(window.scribli.languages.confirm, message, save);
     });
 };
 
@@ -661,6 +625,7 @@ const configIsSame = (config: Config.IUILayoutTabSearchConfig, config2: Config.I
     if (config2.group === config.group && config2.hPath === config.hPath && config2.hasReplace === config.hasReplace &&
         config2.k === config.k && config2.method === config.method && config2.r === config.r &&
         config2.sort === config.sort && objEquals(config2.types, config.types) &&
+        objEquals(config2.subTypes || getDefaultSubType(), config.subTypes || getDefaultSubType()) &&
         objEquals(config2.replaceTypes, config.replaceTypes) && objEquals(config2.idPath, config.idPath)) {
         return true;
     }
@@ -668,17 +633,19 @@ const configIsSame = (config: Config.IUILayoutTabSearchConfig, config2: Config.I
 };
 
 export const initCriteriaMenu = (element: HTMLElement, data: Config.IUILayoutTabSearchConfig[], config: Config.IUILayoutTabSearchConfig) => {
-    fetchPost("/api/storage/getCriteria", {}, (response) => {
-        let html = "";
-        response.data.forEach((item: Config.IUILayoutTabSearchConfig) => {
-            data.push(item);
-            let isSame = false;
-            if (configIsSame(item, config)) {
-                isSame = true;
-            }
-            html += `<div data-type="set-criteria" class="${isSame ? "b3-chip--current " : ""}b3-chip b3-chip--middle b3-chip--pointer">${escapeHtml(item.name)}<svg class="b3-chip__close" data-type="remove-criteria"><use xlink:href="#iconClose"></use></svg></div>`;
-        });
-        element.innerHTML = `<div class="b3-chips${html ? "" : " fn__none"}">
+    element.replaceChildren();
+    void fetchSyncPost("/api/storage/getCriteria", {}, undefined, true).then(response => {
+        if (!element.isConnected) return;
+        if (response.code || !Array.isArray(response.data)) throw new Error(response.msg);
+        data.splice(0, data.length, ...response.data);
+        renderCriteria(element, data, config);
+    }).catch(error => showSearchRetry(element, error.message, () => initCriteriaMenu(element, data, config)));
+};
+
+const renderCriteria = (element: HTMLElement, data: Config.IUILayoutTabSearchConfig[], config: Config.IUILayoutTabSearchConfig) => {
+    const html = data.map(item =>
+        `<div tabindex="0" role="button" aria-keyshortcuts="Delete" data-type="set-criteria" class="${configIsSame(item, config) ? "b3-chip--current " : ""}b3-chip b3-chip--middle b3-chip--pointer">${escapeHtml(item.name)}<svg class="b3-chip__close" data-type="remove-criteria"><use xlink:href="#iconClose"></use></svg></div>`).join("");
+    element.innerHTML = `<div class="b3-chips${html ? "" : " fn__none"}">
     ${html}
 </div>
 <span class="fn__flex-1"></span>
@@ -686,6 +653,15 @@ export const initCriteriaMenu = (element: HTMLElement, data: Config.IUILayoutTab
 <span class="fn__space"></span>
 <button data-type="removeCriterion" aria-label="${window.scribli.languages.useCriterion}" class="ariaLabel b3-button b3-button--small b3-button--outline fn__flex-center fn__flex-shrink" data-position="9south">${window.scribli.languages.removeCriterion}</button>
 <span class="fn__space"></span>`;
+    element.querySelectorAll<HTMLElement>('[data-type="set-criteria"]').forEach(chip => {
+        chip.onkeydown = event => {
+            if (!["Enter", " ", "Delete"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.repeat) return;
+            if (event.key === "Delete") chip.querySelector("svg").dispatchEvent(new MouseEvent("click", {bubbles: true}));
+            else chip.click();
+        };
     });
 };
 

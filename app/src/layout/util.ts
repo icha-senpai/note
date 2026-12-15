@@ -14,7 +14,7 @@ import {Search} from "../search";
 import {Dock} from "./dock";
 import {focusByRange} from "../protyle/util/selection";
 import {hideElements} from "../protyle/ui/hideElements";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchPostStrict} from "../util/fetch";
 import {hasClosestByClassName} from "../protyle/util/hasClosest";
 import {Constants} from "../constants";
 import {saveScroll} from "../protyle/scroll/saveScroll";
@@ -195,6 +195,7 @@ export const saveLayout = () => {
 
 export const exportLayout = async (options: {
     cb: () => void,
+    requireSave?: boolean,
     errorExit: boolean
 }) => {
     const editors = getAllEditor();
@@ -226,7 +227,8 @@ export const exportLayout = async (options: {
     if (window.scribli.config.readonly) {
         options.cb();
     } else {
-        fetchPost("/api/system/setUILayout", {
+        const save = options.requireSave ? fetchPostStrict : fetchPost;
+        await save("/api/system/setUILayout", {
             layout: layoutJSON,
             errorExit: options.errorExit
         }, () => {

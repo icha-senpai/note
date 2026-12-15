@@ -5,12 +5,13 @@ import {ipcRenderer} from "electron";
 import {openHistory} from "../history/history";
 import {getOpenNotebookCount, originalPath, pathPosix, useShell} from "../util/pathName";
 import {fetchNewDailyNote, newDailyNote} from "../util/mount";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {Constants} from "../constants";
 import {isIPad, setStorageVal, writeText} from "../protyle/util/compatibility";
 import {openCard} from "../card/openCard";
 import {openSetting} from "../config";
-import {getAllDocks} from "../layout/getAll";
+import {getAllDocks, getAllEditor} from "../layout/getAll";
+import {prepareWindowClose} from "../window/closeWin";
 import {exportLayout, getAllLayout} from "../layout/util";
 import {getDockByType} from "../layout/tabUtil";
 import {exitScribli, lockScreen} from "../dialog/processSystem";
@@ -23,19 +24,50 @@ import {Dialog} from "../dialog";
 import {hasClosestByClassName} from "../protyle/util/hasClosest";
 import {confirmDialog} from "../dialog/confirmDialog";
 import {App} from "../index";
-import {isBrowser} from "../util/functions";
+import {isBrowser, objEquals} from "../util/functions";
 import {openRecentDocs} from "../business/openRecentDocs";
 import * as dayjs from "dayjs";
 import {upDownHint} from "../util/upDownHint";
 import {openDataMigration} from "./dataMigration";
 import {openRecentExports} from "../protyle/export/recentExports";
 
+let restoringLayout = false;
+
+const restoreLayout = async (item: ISaveLayout) => {
+    if (restoringLayout || window.scribli.config.readonly) return;
+    restoringLayout = true;
+    const wasInert = document.body.inert;
+    window.scribli.menus.menu.remove();
+    document.body.inert = true;
+    try {
+        const editors = getAllEditor().map(editor => editor?.protyle).filter(Boolean);
+        if (!await prepareWindowClose(editors, true) || window.scribli.config.readonly) return;
+        const result = await fetchSyncPost("/api/system/setUILayout", {
+            layout: item.layout, filesPaths: item.filesPaths ?? undefined,
+        }, undefined, true);
+        if (result.code !== 0) throw new Error(result.msg);
+        window.location.reload();
+    } catch (reason) {
+        showMessage(escapeHtml(reason instanceof Error && reason.message || window.scribli.languages.layoutSaveFailed), 5000, "error");
+    } finally {
+        document.body.inert = wasInert;
+        restoringLayout = false;
+    }
+};
+
 const editLayout = (layoutName?: string) => {
+    const key = Constants.LOCAL_LAYOUTS;
+    const original: ISaveLayout[] = JSON.parse(JSON.stringify(window.scribli.storage[key]));
+    const lang = window.scribli.languages;
+    let busy = false;
+    let pending: ISaveLayout[];
     const dialog = new Dialog({
+        beforeDismiss: () => !busy,
         positionId: Constants.DIALOG_SAVEWORKSPACE,
         title: layoutName ? window.scribli.languages.edit : window.scribli.languages.save,
         content: `<div class="b3-dialog__content">
-        <input class="b3-text-field fn__block" value="${layoutName || ""}" placeholder="${window.scribli.languages.memo}">
+        <input class="b3-text-field fn__block" aria-label="${lang.layoutName}" placeholder="${lang.layoutName}">
+        <div role="alert" class="ft__error ft__breakword"></div>
 </div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--remove${layoutName ? "" : " fn__none"}">${window.scribli.languages.delete}</button><div class="fn__space"></div>
@@ -43,87 +75,81 @@ const editLayout = (layoutName?: string) => {
     <button class="b3-button b3-button--text${layoutName ? "" : " fn__none"}">${window.scribli.languages.rename}</button><div class="fn__space"></div>
     <button class="b3-button b3-button--text">${window.scribli.languages[layoutName ? "updateLayout" : "confirm"]}</button>
 </div>`,
-        width: "520px",
+        width: "min(520px, 94vw)",
     });
     dialog.element.setAttribute("data-key", Constants.DIALOG_SAVEWORKSPACE);
-    const btnsElement = dialog.element.querySelectorAll(".b3-button");
+    const btnsElement = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-button");
     const inputElement = dialog.element.querySelector("input");
+    const error = dialog.element.querySelector('[role="alert"]');
+    inputElement.value = layoutName || "";
     inputElement.select();
     inputElement.focus();
-    dialog.bindInput(inputElement, () => {
-        btnsElement[3].dispatchEvent(new CustomEvent("click"));
-    });
-    btnsElement[0].addEventListener("click", () => {
-        window.scribli.storage[Constants.LOCAL_LAYOUTS].find((layoutItem: ISaveLayout, index: number) => {
-            if (layoutItem.name === layoutName) {
-                window.scribli.storage[Constants.LOCAL_LAYOUTS].splice(index, 1);
-                setStorageVal(Constants.LOCAL_LAYOUTS, window.scribli.storage[Constants.LOCAL_LAYOUTS]);
-                return true;
-            }
-        });
-        dialog.destroy();
-    });
-    btnsElement[1].addEventListener("click", () => {
-        dialog.destroy();
-    });
-    btnsElement[2].addEventListener("click", () => {
-        const value = inputElement.value;
-        if (!value) {
-            showMessage(window.scribli.languages["_kernel"]["142"]);
-            return;
-        }
-        dialog.destroy();
-        window.scribli.storage[Constants.LOCAL_LAYOUTS].find((layoutItem: ISaveLayout) => {
-            if (layoutItem.name === layoutName) {
-                layoutItem.name = value;
-                layoutItem.time = Date.now();
-                setStorageVal(Constants.LOCAL_LAYOUTS, window.scribli.storage[Constants.LOCAL_LAYOUTS]);
-                return true;
-            }
-        });
-    });
-    btnsElement[3].addEventListener("click", () => {
-        const value = inputElement.value;
-        if (!value) {
-            showMessage(window.scribli.languages["_kernel"]["142"]);
-            return;
-        }
-        dialog.destroy();
-        if (layoutName) {
-            window.scribli.storage[Constants.LOCAL_LAYOUTS].find((layoutItem: ISaveLayout) => {
-                if (layoutItem.name === layoutName) {
-                    layoutItem.name = value;
-                    layoutItem.time = Date.now();
-                    layoutItem.layout = getAllLayout();
-                    layoutItem.filesPaths = window.scribli.storage[Constants.LOCAL_FILESPATHS];
-                    setStorageVal(Constants.LOCAL_LAYOUTS, window.scribli.storage[Constants.LOCAL_LAYOUTS]);
-                    return true;
+    const save = async (next: ISaveLayout[]) => {
+        if (busy || window.scribli.config.readonly) return;
+        busy = true;
+        error.textContent = "";
+        btnsElement.forEach(button => button.disabled = true);
+        inputElement.readOnly = true;
+        try {
+            const current = await fetchSyncPost("/api/storage/getLocalStorageVal", {key}, undefined, true);
+            if (current.code !== 0) throw new Error(current.msg);
+            const stored = current.data ?? [];
+            if (pending && objEquals(stored, pending) && !objEquals(stored, original)) {
+                window.scribli.storage[key] = stored;
+                if (!objEquals(stored.map((item: ISaveLayout) => item.name), next.map(item => item.name))) {
+                    throw new Error(lang.layoutChanged);
                 }
-            });
-            return;
-        }
-        const hadName = window.scribli.storage[Constants.LOCAL_LAYOUTS].find((item: ISaveLayout) => {
-            if (item.name === value) {
-                confirmDialog(window.scribli.languages.save, window.scribli.languages.exportTplTip, () => {
-                    item.layout = getAllLayout();
-                    item.time = Date.now();
-                    item.filesPaths = window.scribli.storage[Constants.LOCAL_FILESPATHS];
-                    setStorageVal(Constants.LOCAL_LAYOUTS, window.scribli.storage[Constants.LOCAL_LAYOUTS]);
-                });
-                return true;
+                dialog.destroy();
+                return;
             }
-        });
-        if (hadName) {
+            if (!objEquals(original, stored)) {
+                window.scribli.storage[key] = stored;
+                throw new Error(lang.layoutChanged);
+            }
+            pending = JSON.parse(JSON.stringify(next));
+            const result = await fetchSyncPost("/api/storage/setLocalStorageVal", {
+                app: Constants.SCRIBLI_APPID, key, val: pending, expected: current.data ?? null,
+            }, undefined, true);
+            if (result.code !== 0) throw new Error(result.msg);
+            window.scribli.storage[key] = pending;
+            dialog.destroy();
+        } catch (reason) {
+            busy = false;
+            inputElement.readOnly = false;
+            btnsElement.forEach(button => button.disabled = false);
+            error.textContent = reason instanceof Error && reason.message || lang.layoutSaveFailed;
+            inputElement.focus();
+        }
+    };
+    const submit = (rename: boolean) => {
+        const name = inputElement.value.trim();
+        const index = original.findIndex(item => item.name === (layoutName || name));
+        if (!name || (layoutName && original.some((item, i) => i !== index && item.name === name))) {
+            error.textContent = name ? lang.layoutDuplicate : lang._kernel[142];
+            inputElement.focus();
             return;
         }
-        window.scribli.storage[Constants.LOCAL_LAYOUTS].push({
-            name: value,
-            time: Date.now(),
-            layout: getAllLayout(),
-            filesPaths: window.scribli.storage[Constants.LOCAL_FILESPATHS]
-        });
-        setStorageVal(Constants.LOCAL_LAYOUTS, window.scribli.storage[Constants.LOCAL_LAYOUTS]);
+        const commit = () => {
+            const next = original.slice();
+            const entry = rename ? {...original[index], name} :
+                {name, time: Date.now(), layout: getAllLayout(), filesPaths: window.scribli.storage[Constants.LOCAL_FILESPATHS]};
+            next[index < 0 ? next.length : index] = entry;
+            void save(next);
+        };
+        if (!layoutName && index >= 0) confirmDialog(lang.save, lang.layoutOverwrite, commit);
+        else commit();
+    };
+    inputElement.addEventListener("keydown", event => {
+        if (event.isComposing || event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!busy && !event.repeat) submit(!!layoutName && inputElement.value.trim() !== layoutName);
     });
+    btnsElement[0].onclick = () => confirmDialog(lang.delete, lang.layoutDeleteConfirm.replace("${x}", () => escapeHtml(layoutName)),
+        () => void save(original.filter(item => item.name !== layoutName)), undefined, true);
+    btnsElement[1].onclick = () => dialog.destroy();
+    btnsElement[2].onclick = () => submit(true);
+    btnsElement[3].onclick = () => submit(false);
 };
 
 const togglePinDock = (id: "switchLeftDock" | "switchRightDock" | "switchBottomDock", dock: Dock, pinIcon: string, unpinIcon: string) => {
@@ -344,17 +370,17 @@ export const workspaceMenu = (app: App, rect: DOMRect) => {
             layoutSubMenu.push({
                 iconHTML: "",
                 type: "empty",
-                label: `<input class="b3-text-field fn__block" style="margin: 4px 0" placeholder="${window.scribli.languages.search}">
+                label: `<input class="b3-text-field fn__block" aria-label="${window.scribli.languages.layoutSearch}" aria-keyshortcuts="F2" style="margin: 4px 0" placeholder="${window.scribli.languages.search}">
 <div class="b3-list b3-list--background" style="width: 220px"></div>`,
                 bind(menuElement) {
                     const genListHTML = (isInit = false) => {
                         let html = "";
-                        window.scribli.storage[Constants.LOCAL_LAYOUTS].sort((a: ISaveLayout, b: ISaveLayout) => {
+                        window.scribli.storage[Constants.LOCAL_LAYOUTS].slice().sort((a: ISaveLayout, b: ISaveLayout) => {
                             return a.name.localeCompare(b.name, undefined, {numeric: true});
                         }).forEach((item: ISaveLayout) => {
                             if (inputElement.value === "" || item.name.toLowerCase().indexOf(inputElement.value.toLowerCase()) > -1) {
-                                html += `<div data-name="${item.name}" class="b3-list-item b3-list-item--narrow b3-list-item--hide-action${!isInit && !html ? " b3-list-item--focus" : ""} ariaLabel" data-position="8east" aria-label="${escapeAttr(item.name)}" >
-    <div class="b3-list-item__text">${item.name}</div>
+                                html += `<div data-name="${escapeAttr(escapeHtml(item.name))}" class="b3-list-item b3-list-item--narrow b3-list-item--hide-action${!isInit && !html ? " b3-list-item--focus" : ""} ariaLabel" data-position="8east" aria-label="${escapeAttr(escapeHtml(item.name))}" >
+    <div class="b3-list-item__text">${escapeHtml(item.name)}</div>
     <span class="b3-list-item__meta">${item.time ? dayjs(item.time).format("YYYY-MM-DD HH:mm") : ""}</span>
     <span class="b3-list-item__action">
         <svg><use xlink:href="#iconEdit"></use></svg>
@@ -362,7 +388,7 @@ export const workspaceMenu = (app: App, rect: DOMRect) => {
 </div>`;
                             }
                         });
-                        return html;
+                        return html || `<div class="b3-list--empty">${window.scribli.languages.emptyContent}</div>`;
                     };
                     const inputElement = menuElement.querySelector(".b3-text-field") as HTMLInputElement;
                     const listElement = menuElement.querySelector(".b3-list");
@@ -382,7 +408,10 @@ export const workspaceMenu = (app: App, rect: DOMRect) => {
                         upDownHint(listElement, event);
                         if (event.key === "Escape" || (event.key === "ArrowLeft" && inputElement.value === "")) {
                             window.scribli.menus.menu.remove(true);
-                        } else if (event.key === "Enter") {
+                        } else if (event.key === "F2") {
+                            event.preventDefault();
+                            listElement.querySelector<HTMLElement>(".b3-list-item--focus .b3-list-item__action")?.click();
+                        } else if (event.key === "Enter" && !event.repeat) {
                             const currentElement = listElement.querySelector(".b3-list-item--focus");
                             if (currentElement) {
                                 listElement.dispatchEvent(new CustomEvent("click", {detail: currentElement.getAttribute("data-name")}));
@@ -421,16 +450,7 @@ export const workspaceMenu = (app: App, rect: DOMRect) => {
                                 }
                             });
                             if (itemData) {
-                                fetchPost("/api/system/setUILayout", {layout: itemData.layout}, () => {
-                                    if (itemData.filesPaths) {
-                                        window.scribli.storage[Constants.LOCAL_FILESPATHS] = itemData.filesPaths;
-                                        setStorageVal(Constants.LOCAL_FILESPATHS, itemData.filesPaths, () => {
-                                            window.location.reload();
-                                        });
-                                    } else {
-                                        window.location.reload();
-                                    }
-                                });
+                                void restoreLayout(itemData);
                             }
                             event.preventDefault();
                             event.stopPropagation();

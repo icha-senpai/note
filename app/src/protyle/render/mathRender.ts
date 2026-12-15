@@ -28,6 +28,11 @@ export const mathRender = (element: Element, cdn = Constants.PROTYLE_CDN, maxWid
                     console.warn("KaTex macros is not JSON", e);
                 }
                 const isBlock = mathElement.tagName === "DIV";
+                if (isBlock && mathElement.closest(".protyle-wysiwyg")) {
+                    mathElement.tabIndex = 0;
+                    mathElement.setAttribute("aria-label", window.scribli.languages.math);
+                    mathElement.setAttribute("aria-keyshortcuts", "Enter");
+                }
                 try {
                     const mathHTML = window.katex.renderToString(Lute.UnEscapeHTMLStr(mathElement.getAttribute("data-content")), {
                         displayMode: isBlock,

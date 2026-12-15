@@ -818,6 +818,12 @@ func (repo *Repo) getIndexesIter(page, pageSize int, handler func(index *entity.
 
 	dir := filepath.Join(repo.Path, "indexes")
 	entries, readErr := os.ReadDir(dir)
+	if errors.Is(readErr, os.ErrNotExist) {
+		if state := repo.noIndexError(); !errors.Is(state, ErrNotFoundIndex) {
+			return 0, 0, state
+		}
+		return 0, 0, nil
+	}
 	if readErr != nil {
 		logging.LogErrorf("read dir [%s] failed: %s", dir, readErr)
 		err = readErr

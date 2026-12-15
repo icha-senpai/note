@@ -995,6 +995,1153 @@ test("Project timeline reviews cascades, preserves task IDs and compares capture
     }
 });
 
+test("Load more retries the same page without losing rows or expanding the other placement", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "More records", "Sample plots");
+        const first = await newNodeID(app);
+        const second = await newNodeID(app);
+        const {id} = await db("create", {name: "Counts", blockID: first});
+        for (const blockID of [first, second]) {
+            await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        }
+        for (let i = 0; i < 112; i++) await db("item_add", {id, content: `Sample ${i}`, detached: true});
+        const viewID = (await db("view_add", {id, layout: "gallery", name: "Cards"})).viewID;
+        await db("view_select", {id, blockID: second, viewID});
+        await openDoc(app, host, "More records");
+        const block = blockID => visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const rows = block(first).locator(".av__row[data-id]");
+        const cards = block(second).locator(".av__gallery-item[data-id]");
+        const more = blockID => block(blockID).locator('[data-type="av-load-more"]');
+        await expect(more(first)).toBeVisible();
+        await expect(more(second)).toBeVisible();
+        const original = await rows.evaluateAll(items => items.map(item => item.dataset.id));
+        const count = await cards.count();
+        const requests = [];
+        await page.route("**/api/av/renderAttributeView", async route => {
+            const request = route.request().postDataJSON();
+            if (request.id === id && request.blockID === first && request.pageSize > original.length) {
+                requests.push(request.pageSize);
+                if (requests.length === 1) {
+                    await gate;
+                    return route.fulfill({json: {code: -1, msg: "Page interrupted"}});
+                }
+            }
+            await route.continue();
+        });
+        await more(first).press("Enter");
+        await expect(more(first)).toHaveAttribute("aria-busy", "true");
+        await db("item_add", {id, content: "New sample", detached: true});
+        await expect(block(first)).toHaveAttribute("data-refresh-after-paging", "true");
+        await more(first).press("Enter");
+        release();
+        await expect(block(first).getByRole("alert")).toContainText("Page interrupted");
+        await expect(rows).toHaveCount(original.length);
+        await expect(rows.first()).toContainText("New sample");
+        expect(await rows.evaluateAll(items => items.slice(1).map(item => item.dataset.id))).toEqual(original.slice(0, -1));
+        await more(first).press("Space");
+        await expect(rows.nth(original.length)).toBeVisible();
+        await expect(rows.nth(original.length).locator('[data-type="av-row-open"]')).toBeFocused();
+        await expect(block(first).getByRole("alert")).toHaveCount(0);
+        expect(requests).toEqual([original.length * 2, original.length * 2]);
+        await expect(cards).toHaveCount(count);
+        const expanded = await rows.count();
+        await more(second).press("Enter");
+        await expect(cards.nth(count)).toBeFocused();
+        await expect(rows).toHaveCount(expanded);
+        await more(second).press("Space");
+        await expect(more(second)).toBeHidden();
+        await expect(block(second).locator('.av__gallery-item[data-index="100"]')).toBeFocused();
+        await expect(block(second).locator('.av__gallery-item[data-index="111"]')).toBeVisible();
+    } finally {
+        release();
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Virtual gallery restores keyboard access after scrolling past the first hundred records and back", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Gallery scroll", "Bird count");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Transects", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {viewID} = await db("view_add", {id, layout: "gallery", name: "Transects"});
+        const names = new Map();
+        for (let i = 1; i <= 112; i++) {
+            const content = `Plot ${i}`;
+            const {itemID} = await db("item_add", {id, content, detached: true});
+            names.set(itemID, content);
+        }
+        await db("view_select", {id, blockID, viewID});
+        const {view} = await api("/api/av/renderAttributeView", {id, blockID, viewID, pageSize: 120});
+        expect(view.cards).toHaveLength(112);
+        await page.route("**/api/av/renderAttributeView", route => {
+            const body = route.request().postDataJSON();
+            return body.id === id ? route.continue({postData: JSON.stringify({...body, pageSize: 120})}) : route.continue();
+        });
+        await page.setViewportSize({width: 800, height: 560});
+        await openDoc(app, host, "Gallery scroll");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const cards = block.locator(".av__gallery-item[data-id]");
+        const card = i => block.locator(`.av__gallery-item[data-id="${view.cards[i].id}"]`);
+        await expect(cards).toHaveCount(100);
+        await card(0).focus();
+        await page.keyboard.press("End");
+        await expect(card(99)).toBeFocused();
+        await expect(card(100)).toHaveAttribute("tabindex", "-1");
+        await expect(card(0)).toHaveCount(0);
+        await page.keyboard.press("ArrowDown");
+        await expect(card(100)).toBeFocused();
+        await expect(card(100)).toHaveAccessibleName(names.get(view.cards[100].id));
+        await page.keyboard.press("Enter");
+        await expect(page.locator(".b3-dialog--open .record-page h2")).toHaveText(names.get(view.cards[100].id));
+        await page.keyboard.press("Escape");
+        await expect(card(100)).toBeFocused();
+        await block.evaluate(el => { el.closest(".protyle-content").scrollTop = 0; });
+        await expect(card(0)).toHaveAttribute("tabindex", "0");
+        await expect(card(100)).toHaveCount(0);
+        await expect(block.locator('.av__gallery-item[tabindex="0"]')).toHaveCount(1);
+        await card(0).press("ArrowDown");
+        await expect(card(1)).toBeFocused();
+        await block.locator('[data-type="av-search-icon"]').press("Enter");
+        const search = block.locator('[data-type="av-search"]');
+        await search.fill("Plot 112");
+        await expect(cards).toHaveCount(1);
+        await expect(cards.first()).toHaveAccessibleName("Plot 112");
+        await search.press("Escape");
+        await expect(cards).toHaveCount(100);
+        await card(0).press("End");
+        await expect(card(100)).toHaveAttribute("tabindex", "-1");
+        await page.keyboard.press("ArrowDown");
+        await expect(card(100)).toBeFocused();
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Group settings validate decimal intervals, retry failures and follow ISO week and month changes", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Counting stations", "Review ranges");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Depth", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const depth = (await db("key_add", {id, name: "Depth", type: "number"})).keyID;
+        const date = (await db("key_add", {id, name: "Visit", type: "date"})).keyID;
+        const a = (await db("item_add", {id, content: "Lake", detached: true})).itemID;
+        const b = (await db("item_add", {id, content: "Pool", detached: true})).itemID;
+        const apply = async changes => {
+            const revision = (await db("describe", {id})).database.revision;
+            const batch = changes ? {revision, changes} : {revision, undo: true};
+            const {plan} = (await db("preview_cells", {id, batch})).batch;
+            await db("apply_cells", {id, batch: {...batch, plan}});
+        };
+        const visit = (itemID, day) => ({itemID, keyID: date, value: {start: new Date(2021, 0, day, 12).getTime(), dateOnly: false}});
+        await apply([{itemID: a, keyID: depth, value: -0.1}, {itemID: b, keyID: depth, value: 0}, visit(a, 1), visit(b, 4)]);
+        await page.setViewportSize({width: 640, height: 560});
+        await openDoc(app, host, "Counting stations");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const panel = page.locator(".av__panel");
+        const control = type => panel.locator(`[data-type="${type}"]`);
+        const titles = block.locator(".av__group-name");
+        const endpoint = "**/api/av/setAttrViewGroup";
+        const reject = () => page.route(endpoint, route => route.fulfill({json: {code: -1, msg: "Grouping rejected"}}), {times: 1});
+        await block.locator("[data-type=av-more]").click();
+        await control("goGroups").click();
+        await control("setGroupMethod").and(panel.locator(`[data-id="${depth}"]`)).click();
+        await control("getGroupsNumber").click();
+        const start = panel.getByLabel("Range start");
+        const end = panel.getByLabel("Range end");
+        const step = panel.getByLabel("Group interval");
+        let writes = 0;
+        page.on("request", request => { if (request.url().endsWith("/api/av/setAttrViewGroup")) writes++; });
+        await start.fill("-1");
+        await end.fill("0");
+        for (const value of ["0", "-1", "0.1oops", ""]) {
+            await step.fill(value);
+            await step.press("Enter");
+            await expect(panel.getByRole("alert")).toContainText("positive interval");
+            await expect(step).toBeFocused();
+        }
+        expect(writes).toBe(0);
+        await step.fill("0.1");
+        await reject();
+        await step.press("Enter");
+        await expect(panel.getByRole("alert")).toHaveText("Grouping rejected");
+        await expect(end).toHaveValue("0");
+        await expect(control("applyGroupRange")).toBeInViewport({ratio: 1});
+        await expect(panel.getByRole("alert")).toBeInViewport({ratio: 1});
+        await control("applyGroupRange").click({trial: true});
+        await page.screenshot({path: path.join(app.artifactDir, "range-retry.png"), animations: "disabled"});
+        await control("applyGroupRange").press("Enter");
+        await expect(titles).toHaveText(["-0.1 - 0"]);
+        await expect(block.locator(".av__group-counter")).toHaveText("2");
+        await control("getGroupsNumber").click();
+        await expect(end).toHaveValue("0");
+        await step.fill("0.5");
+        await panel.getByRole("button", {name: "Back", exact: true}).press("Enter");
+        expect(writes).toBe(2);
+        await apply([{itemID: a, keyID: depth, value: -0.7}]);
+        await expect(titles).toHaveText(["-0.7 - -0.6", "-0.1 - 0"]);
+        await apply();
+        await expect(titles).toHaveText(["-0.1 - 0"]);
+        await apply([{itemID: a, keyID: depth, value: -0.7}]);
+        await expect(titles).toHaveCount(2);
+        const sort = async order => {
+            await control("goGroupsSort").click();
+            await page.locator("#commonMenu").getByText(order, {exact: true}).click();
+        };
+        await reject();
+        await sort("Descending");
+        await expect(panel.getByRole("alert")).toHaveText("Grouping rejected");
+        await expect(control("goGroupsSort")).toContainText("Ascending");
+        await sort("Descending");
+        await expect(titles).toHaveText(["-0.1 - 0", "-0.7 - -0.6"]);
+        const hide = panel.getByLabel("Hide empty groups");
+        await reject();
+        await hide.click();
+        await expect(panel.getByRole("alert")).toHaveText("Grouping rejected");
+        await expect(hide).toBeChecked();
+        await hide.click();
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        await expect(hide).not.toBeChecked();
+        await expect(titles).toHaveCount(3);
+        await hide.click();
+        await expect(titles).toHaveCount(2);
+        await control("goGroupsMethod").click();
+        await control("setGroupMethod").and(panel.locator(`[data-id="${date}"]`)).click();
+        const choose = async name => {
+            await control("goGroupsDate").click();
+            await page.locator("#commonMenu").getByText(name, {exact: true}).click();
+        };
+        await expect(control("goGroupsDate")).toContainText("Relative date");
+        await reject();
+        await choose("Week");
+        await expect(panel.getByRole("alert")).toContainText("Grouping rejected");
+        await expect(control("goGroupsDate")).toContainText("Relative date");
+        await choose("Week");
+        await expect(titles).toHaveText(["2020-W53", "2021-W01"]);
+        await apply([visit(a, 5)]);
+        await expect(titles).toHaveText(["2021-W01"]);
+        await apply();
+        await expect(titles).toHaveText(["2020-W53", "2021-W01"]);
+        await choose("Month");
+        await expect(titles).toHaveText(["2021-01"]);
+        await choose("Year");
+        await expect(titles).toHaveText(["2021"]);
+        await choose("Day");
+        await expect(titles).toHaveText(["2021-01-01", "2021-01-04"]);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Filtered group controls match the saved query and reject concurrent same-field changes", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Filtered visits", "Sampling sites");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Visit counts", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const zone = (await db("key_add", {id, name: "Zone", type: "text"})).keyID;
+        const count = (await db("key_add", {id, name: "Count", type: "number"})).keyID;
+        for (const [name, n] of [["East", 0], ["West", 1], ["South", 2]]) {
+            const {itemID} = await db("item_add", {id, content: `${name} lake`, detached: true});
+            for (const [keyID, cell] of [[zone, {type: "text", text: {content: name}}], [count, {type: "number", number: {content: n, isNotEmpty: true}}]]) {
+                await db("item_update", {id, itemID, keyID, value: JSON.stringify(cell)});
+            }
+        }
+        const group = {field: zone, order: 0, method: 0, hideEmpty: true};
+        const set = order => api("/api/av/setAttrViewGroup", {avID: id, blockID, group: {...group, order}});
+        await set(0);
+        const describe = async () => (await db("describe", {id})).database;
+        const filter = async filters => {
+            const batch = {revision: (await describe()).revision, schema: {action: "view_query", viewID, filters}};
+            const {plan} = (await db("preview_cells", {id, batch})).batch;
+            await db("apply_cells", {id, batch: {...batch, plan}});
+        };
+        await filter([{column: count, operator: ">", value: {type: "number", number: {content: 0, isNotEmpty: true}}}]);
+        await openDoc(app, host, "Filtered visits");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const titles = block.locator(".av__group-name");
+        const panel = page.locator(".av__panel");
+        const button = name => panel.getByRole("button", {name, exact: true});
+        const open = async () => {
+            await block.locator("[data-type=av-more]").click();
+            await panel.locator('[data-type="goGroups"]').click();
+        };
+        const close = async () => {
+            await page.keyboard.press("Escape");
+            await expect(panel).toHaveCount(0);
+        };
+        await expect(titles).toHaveText(["South", "West"]);
+        await open();
+        await expect(button("East")).toHaveAttribute("aria-pressed", "false");
+        await expect(button("West")).toHaveAttribute("aria-pressed", "true");
+        await set(1);
+        await expect(titles).toHaveText(["West", "South"]);
+        const revision = (await describe()).revision;
+        await panel.getByLabel("Hide empty groups").click();
+        await expect(panel.getByRole("alert")).toContainText("reload before saving");
+        await expect(panel.getByLabel("Hide empty groups")).toBeChecked();
+        expect((await describe()).revision).toBe(revision);
+        await page.route("**/api/av/renderAttributeView", route => route.fulfill({json: {code: -1, msg: "Read interrupted"}}), {times: 1});
+        await button("Refresh").press("Enter");
+        await expect(panel.getByRole("alert")).toContainText("Read interrupted");
+        await expect(button("Refresh")).toBeFocused();
+        await button("Refresh").press("Space");
+        await expect(panel.locator('[data-type="goGroupsSort"]')).toContainText("Descending");
+        await expect(panel.locator('[data-type="goGroupsMethod"]')).toBeFocused();
+        expect((await describe()).revision).toBe(revision);
+        await set(0);
+        await expect(titles).toHaveText(["South", "West"]);
+        const changed = (await describe()).revision;
+        await button("Hide all").press("Enter");
+        await expect(panel.getByRole("alert")).toContainText("not saved");
+        expect((await describe()).revision).toBe(changed);
+        await button("Refresh").click();
+        await expect(panel.locator('[data-type="goGroupsSort"]')).toContainText("Ascending");
+        await expect(button("East")).toHaveAttribute("aria-pressed", "false");
+        await button("South").press("Enter");
+        await expect(titles).toHaveText(["West"]);
+        await close();
+        await filter([]);
+        await expect(titles).toHaveText(["East", "West"]);
+        await open();
+        await expect(button("East")).toHaveAttribute("aria-pressed", "true");
+        await expect(button("South")).toHaveAttribute("aria-pressed", "false");
+        await close();
+        await block.locator('[data-type="av-search-icon"]').press("Enter");
+        const search = block.getByRole("searchbox", {name: "Search"});
+        await search.fill("West lake");
+        await expect(titles).toHaveText(["West"]);
+        await open();
+        await expect(button("East")).toHaveAttribute("aria-pressed", "false");
+        expect((await set(1)).view.group.order).toBe(1);
+        await panel.getByLabel("Hide empty groups").click();
+        await button("Refresh").press("Enter");
+        await expect(panel.locator('[data-type="goGroupsSort"]')).toContainText("Descending");
+        await expect(button("East")).toHaveAttribute("aria-pressed", "false");
+        await expect(button("West")).toHaveAttribute("aria-pressed", "true");
+        await close();
+        await expect(search).toHaveText("West lake");
+        await search.press("Escape");
+        await expect(titles).toHaveText(["West", "East"]);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Group visibility and removal preserve mixed settings across rejection, Undo, Redo and reopening", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Visibility", "Group sample");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Visits", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Zone", type: "text"});
+        for (const zone of ["East", "North", "West"]) {
+            const {itemID} = await db("item_add", {id, content: `${zone} lake`, detached: true});
+            await db("item_update", {id, itemID, keyID, value: JSON.stringify({type: "text", text: {content: zone}})});
+        }
+        await api("/api/av/setAttrViewGroup", {avID: id, blockID, group: {field: keyID, method: 0, hideEmpty: true}});
+        const state = async () => {
+            const saved = (await api("/api/av/getAttributeView", {id})).av.views.find(view => view.id === viewID);
+            return saved.groups?.map(g => [g.id, g.groupHidden, g.groupFolded, g.groupSort]).sort() || [];
+        };
+        await page.setViewportSize({width: 640, height: 560});
+        await openDoc(app, host, "Visibility");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const titles = block.locator(".av__group-name");
+        const panel = page.locator(".av__panel");
+        const button = name => panel.getByRole("button", {name, exact: true});
+        const open = async () => {
+            await block.locator("[data-type=av-more]").click();
+            await panel.locator('[data-type="goGroups"]').click();
+        };
+        const close = async () => {
+            await page.keyboard.press("Escape");
+            await expect(panel).toHaveCount(0);
+        };
+        const reject = async (name, key = "Enter") => {
+            const before = await state();
+            await page.route("**/api/transactions", route => route.fulfill({json: {code: -1, msg: "Visibility rejected"}}), {times: 1});
+            await button(name).press(key);
+            await expect(panel.getByRole("alert")).toContainText("Group change not saved");
+            await expect(button(name)).toBeFocused();
+            expect(await state()).toEqual(before);
+        };
+        const undo = async () => {
+            await visibleEditor(page).locator('[data-type="NodeParagraph"]').first().click();
+            await page.keyboard.press("Control+z");
+        };
+        await expect(titles).toHaveText(["East", "North", "West"]);
+        await open();
+        await expect(button("North")).toHaveAttribute("aria-pressed", "true");
+        const sort = panel.locator('[data-type="goGroupsSort"]');
+        await reject("North", "Alt+ArrowUp");
+        await expect(sort).toContainText("Ascending");
+        await button("North").press("Alt+ArrowUp");
+        await expect(titles).toHaveText(["North", "East", "West"]);
+        await expect(button("North")).toBeFocused();
+        await expect(sort).toContainText("Custom Sorting");
+        await close();
+        await undo();
+        await expect(titles).toHaveText(["East", "North", "West"]);
+        await open();
+        await expect(sort).toContainText("Ascending");
+        const drag = async cancel => {
+            const rect = await button("East").boundingBox();
+            await button("West").locator(".fn__grab").hover();
+            await page.mouse.down();
+            try {
+                await page.mouse.move(rect.x + 10, rect.y + 5, {steps: 10});
+                await expect(button("East")).toHaveClass(/dragover__top/);
+                if (cancel) await page.keyboard.press("Escape");
+            } finally {
+                await page.mouse.up();
+            }
+            await expect(panel.locator(".dragover__bottom, .dragover__top")).toHaveCount(0);
+        };
+        await drag(true);
+        await expect(sort).toContainText("Ascending");
+        await drag(false);
+        await expect(titles).toHaveText(["West", "East", "North"]);
+        await button("West").press("Alt+ArrowDown");
+        await expect(titles).toHaveText(["East", "West", "North"]);
+        await reject("North");
+        await button("North").press("Space");
+        await expect(titles).toHaveText(["East", "West"]);
+        await expect(button("North")).toHaveAttribute("aria-pressed", "false");
+        const mixed = await state();
+        await reject("Hide all");
+        await button("Hide all").click();
+        await expect(button("Show all")).toBeFocused();
+        await expect(titles).toHaveCount(0);
+        await close();
+        await undo();
+        await expect(titles).toHaveText(["East", "West"]);
+        expect(await state()).toEqual(mixed);
+        await page.keyboard.press("Control+y");
+        await expect(titles).toHaveCount(0);
+        await open();
+        await reject("Show all");
+        await button("Show all").press("Enter");
+        await expect(titles).toHaveCount(4);
+        await button("North").click();
+        await expect(titles).toHaveCount(3);
+        await close();
+        const fold = block.locator('[data-type="av-group-fold"][aria-label="West"]');
+        await fold.press("Enter");
+        await expect(fold).not.toHaveAttribute("aria-busy", "true");
+        const prior = await state();
+        await open();
+        await reject("Remove group");
+        await button("Remove group").press("Enter");
+        await expect(titles).toHaveCount(0);
+        await expect(block.locator(".av__row[data-id]")).toHaveCount(3);
+        await close();
+        await undo();
+        await expect(titles).toHaveCount(3);
+        expect(await state()).toEqual(prior);
+        await page.keyboard.press("Control+w");
+        await expect(block).toHaveCount(0);
+        await openDoc(app, host, "Visibility");
+        await expect(fold).toHaveAttribute("aria-expanded", "false");
+        await expect(titles.filter({hasText: "North"})).toHaveCount(0);
+        await open();
+        await expect(button("North")).toHaveAttribute("aria-pressed", "false");
+        await expect(panel.locator('[data-type="removeGroups"]')).toBeInViewport({ratio: 1});
+        await page.screenshot({path: path.join(app.artifactDir, "visibility.png"), animations: "disabled"});
+        await panel.locator('[data-type="goGroupsMethod"]').click();
+        await button("None").press("Enter");
+        await expect(block.locator(".av__row[data-id]")).toHaveCount(3);
+        await expect(titles).toHaveCount(0);
+        await close();
+        await undo();
+        await expect(fold).toHaveAttribute("aria-expanded", "false");
+        expect(await state()).toEqual(prior);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Open grouped tables follow external text and checkbox edits and Undo without changing revision", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Survey groups", "Field visits");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Plots", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const field = async type => (await db("key_add", {id, name: type, type})).keyID;
+        const site = await field("text");
+        const visited = await field("checkbox");
+        const record = async content => (await db("item_add", {id, content, detached: true})).itemID;
+        const a = await record("Brook");
+        const b = await record("Creek");
+        const revision = async () => (await db("describe", {id})).database.revision;
+        const apply = async changes => {
+            const batch = {revision: await revision(), ...(changes ? {changes} : {undo: true})};
+            const {plan} = (await db("preview_cells", {id, batch})).batch;
+            return (await db("apply_cells", {id, batch: {...batch, plan}})).batch.revision;
+        };
+        const group = field => api("/api/av/setAttrViewGroup", {avID: id, blockID, group: {field, method: 0, hideEmpty: true}});
+        await group(site);
+        await openDoc(app, host, "Survey groups");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const titles = block.locator(".av__group-title .av__group-name");
+        const row = id => block.locator(`.av__row[data-id="${id}"]`);
+        await expect(row(a)).toBeVisible();
+        const label = "North <ridge> & marsh";
+        const first = await apply([{itemID: a, keyID: site, value: label}, {itemID: b, keyID: site, value: label}]);
+        await expect(titles).toHaveText([label]);
+        await expect(block.locator(".av__group-counter")).toHaveText("2");
+        expect(await revision()).toBe(first);
+        await apply([{itemID: b, keyID: site, value: "South"}]);
+        await expect(titles).toHaveCount(2);
+        await expect(row(b)).toHaveCount(1);
+        await apply();
+        await expect(titles).toHaveText([label]);
+        await group(visited);
+        const checked = block.locator('.av__group-title:has([data-type="av-group-fold"][aria-label="Checked"]) + .av__body');
+        await expect(block.locator(".av__group-name svg")).toHaveCount(1);
+        const second = await apply([{itemID: a, keyID: visited, value: true}, {itemID: b, keyID: visited, value: false}]);
+        await expect(block.locator(".av__group-name svg")).toHaveCount(2);
+        await expect(checked.locator(".av__row[data-id]")).toHaveAttribute("data-id", a);
+        expect(await revision()).toBe(second);
+        await apply([{itemID: a, keyID: visited, clear: true}]);
+        await expect(block.locator(".av__group-name svg")).toHaveCount(1);
+        await expect(block.locator(".av__group-counter")).toHaveText("2");
+        await apply();
+        await expect(checked.locator(".av__row[data-id]")).toHaveAttribute("data-id", a);
+        const fold = name => block.getByRole("button", {name, exact: true}).and(block.locator('[data-type="av-group-fold"]'));
+        const yes = fold("Checked");
+        const no = fold("Unchecked");
+        await page.route("**/api/transactions", route => route.fulfill({json: {code: -1, msg: "Fold rejected"}}), {times: 1});
+        await yes.press("Enter");
+        await expect(page.locator("#message")).toContainText("Fold rejected");
+        await expect(yes).toHaveAttribute("aria-expanded", "true");
+        await expect(row(a)).toBeVisible();
+        await yes.press("Space");
+        await no.press("Enter");
+        for (const button of [yes, no]) {
+            await expect(button).toHaveAttribute("aria-expanded", "false");
+            await expect(button).not.toHaveAttribute("aria-busy", "true");
+        }
+        await page.keyboard.press("Control+w");
+        await expect(block).toHaveCount(0);
+        await openDoc(app, host, "Survey groups");
+        await expect(yes).toHaveAttribute("aria-expanded", "false");
+        await expect(no).toHaveAttribute("aria-expanded", "false");
+        await expect(row(a)).toBeHidden();
+        await expect(row(b)).toBeHidden();
+        await yes.press("Enter");
+        await expect(row(a)).toBeVisible();
+        await expect(row(b)).toBeHidden();
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Board columns retain rejected drafts and cancel pending validation without submitting", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Field stages", "Samples");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Review board", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        await db("item_add", {id, content: "Brook", detached: true});
+        const {viewID} = await db("view_add", {id, layout: "kanban", name: "Review"});
+        await db("view_select", {id, blockID, viewID});
+        await openDoc(app, host, "Field stages");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const add = block.getByRole("button", {name: "Add column", exact: true});
+        const input = block.getByRole("textbox", {name: "Column name"});
+        const rename = name => block.getByRole("button", {name: `Rename column ${name}`, exact: true});
+        const options = async () => (await api("/api/av/getAttributeView", {id})).av.keyValues
+            .flatMap(col => (col.key.options || []).map(option => option.name));
+        await block.locator('[data-type="av-kanban-starter"]').click();
+        await expect(rename("Done")).toBeVisible();
+        let changes = 0;
+        page.on("request", request => {
+            if (request.url().endsWith("/api/transactions") && request.postData()?.includes("updateAttrViewColOption")) changes++;
+        });
+        await add.press("Space");
+        await input.fill("Cancelled");
+        const lookup = "**/api/av/getAttributeViewKeysByAvID";
+        await page.route(lookup, async route => {
+            await gate;
+            await route.continue();
+        }, {times: 1});
+        const response = page.waitForResponse(lookup);
+        await input.press("Enter");
+        await expect(input).toHaveAttribute("readonly", "");
+        await input.press("Escape");
+        release();
+        await response;
+        await expect(add).toBeFocused();
+        expect(changes).toBe(0);
+        const oldAdd = await add.elementHandle();
+        await db("item_add", {id, content: "Focus sample", detached: true});
+        await expect.poll(() => oldAdd.evaluate(button => button.isConnected)).toBe(false);
+        await expect(add).toBeFocused();
+        await page.keyboard.press("Enter");
+        await input.fill("Done");
+        await input.press("Enter");
+        await expect(input).toHaveAttribute("aria-invalid", "true");
+        await input.fill("_@reserved@_");
+        await input.press("Enter");
+        await expect(input).toHaveAttribute("aria-invalid", "true");
+        expect(changes).toBe(0);
+        const reject = () => page.route("**/api/transactions", route => route.fulfill({json: {code: -1, msg: "Stage rejected"}}), {times: 1});
+        await reject();
+        await input.fill("Checked");
+        await input.press("Enter");
+        await expect(input).toHaveAttribute("aria-invalid", "true");
+        await expect(input).toHaveValue("Checked");
+        await input.press("Tab");
+        expect(await options()).not.toContain("Checked");
+        expect(changes).toBe(1);
+        await input.press("Enter");
+        await expect(rename("Checked")).toBeVisible();
+        expect(await options()).toContain("Checked");
+        await rename("Checked").press("Enter");
+        await input.fill("Verified");
+        await reject();
+        await input.press("Enter");
+        await expect(input).toHaveAttribute("aria-invalid", "true");
+        await expect(input).toHaveValue("Verified");
+        expect(await options()).toContain("Checked");
+        await input.press("Enter");
+        await expect(rename("Verified")).toBeVisible();
+        await rename("Verified").press("Enter");
+        await input.press("Enter");
+        await expect(rename("Verified")).toBeFocused();
+        expect(changes).toBe(4);
+        expect(await options()).toEqual(["To do", "In progress", "Done", "Verified"]);
+        const menu = page.locator("#commonMenu");
+        const settings = block.getByRole("button", {name: "Column settings for Verified"});
+        const delayMenu = async () => {
+            const endpoint = "**/api/av/getAttributeViewKeysByAvID";
+            let resume;
+            const gate = new Promise(resolve => { resume = resolve; });
+            await page.route(endpoint, async route => {
+                await gate;
+                await route.continue();
+            }, {times: 1});
+            const started = page.waitForRequest(endpoint);
+            await settings.press("Enter");
+            const request = await started;
+            return async () => {
+                resume();
+                await (await request.response()).finished();
+            };
+        };
+        const cancelledMenu = await delayMenu();
+        await page.keyboard.press("Escape");
+        await cancelledMenu();
+        await expect(menu.getByText("Move left", {exact: true})).not.toBeVisible();
+        const oldMenuButton = await settings.elementHandle();
+        const refreshedMenu = await delayMenu();
+        await db("item_add", {id, content: "Refresh sample", detached: true});
+        await expect.poll(() => oldMenuButton.evaluate(button => button.isConnected)).toBe(false);
+        await refreshedMenu();
+        await menu.getByText("Move left", {exact: true}).click();
+        const titles = block.locator('[data-type="av-kanban-rename-column"]');
+        await expect(titles).toHaveText(["To do", "In progress", "Verified", "Done"]);
+        await block.getByRole("button", {name: "Column settings for Verified"}).press("Enter");
+        await menu.getByText("Move right", {exact: true}).click();
+        await expect(titles).toHaveText(["To do", "In progress", "Done", "Verified"]);
+        await block.locator("[data-type=av-more]").click();
+        await page.locator('.av__panel [data-type="goGroups"]').click();
+        await expect(page.locator('.av__panel [data-type="hideGroups"]')).toBeVisible();
+        await expect(page.locator('.av__panel [data-type="removeGroups"]')).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        const lanes = block.locator(".av__kanban-group");
+        const lane = name => lanes.filter({has: page.getByRole("button", {name: `Rename column ${name}`, exact: true})});
+        const send = async (name, destination) => {
+            const card = block.locator(".av__gallery-item").filter({hasText: name});
+            await card.press("Shift+F10");
+            await menu.getByText("Move to column...", {exact: true}).click();
+            await menu.getByText(destination, {exact: true}).click();
+            await expect(lane(destination).locator(".av__gallery-item").filter({hasText: name})).toBeVisible();
+        };
+        await send("Brook", "In progress");
+        const more = [];
+        for (let index = 0; index < 12; index++) {
+            const content = `Station ${String(index).padStart(2, "0")}`;
+            more.push((await db("item_add", {id, content, detached: true})).itemID);
+        }
+        const database = (await db("describe", {id, includeItems: true})).database;
+        const keyID = database.fields.find(field => field.options?.some(option => option.name === "Verified")).id;
+        const batch = {revision: database.revision, changes: more.map((itemID, index) => ({itemID, keyID, value: [index < 6 ? "To do" : "Done"]}))};
+        const {plan} = (await db("preview_cells", {id, batch})).batch;
+        const result = await db("apply_cells", {id, batch: {...batch, plan}});
+        expect(result.batch.applied).toBe(true);
+        await expect(lane("To do").locator(".av__gallery-item")).toHaveCount(6);
+        await expect(lane("Done").locator(".av__gallery-item")).toHaveCount(6);
+        await page.keyboard.press("Control+w");
+        await expect(block).toHaveCount(0);
+        await openDoc(app, host, "Field stages");
+        await expect(block.locator(".av__gallery-item")).toHaveCount(15);
+        const todo = lane("To do").locator(".av__gallery-item");
+        await expect(todo).toHaveCount(6);
+        await expect(lane("Done").locator(".av__gallery-item")).toHaveCount(6);
+        await todo.last().press("ArrowRight");
+        await expect(block.locator(".av__gallery-item").filter({hasText: "Brook"})).toBeFocused();
+        const undo = {revision: result.batch.revision, undo: true};
+        const reviewed = (await db("preview_cells", {id, batch: undo})).batch;
+        await db("apply_cells", {id, batch: {...undo, plan: reviewed.plan}});
+        const restored = (await api("/api/av/renderAttributeView", {id, blockID, viewID})).view.groups;
+        expect(restored.slice(0, 4).map(group => [group.name, group.cardCount])).toEqual([
+            ["To do", 0], ["In progress", 1], ["Done", 0], ["Verified", 0],
+        ]);
+        expect(restored[4].cardCount).toBe(14);
+        await expect(todo).toHaveCount(0);
+        await expect(lane("Done").locator(".av__gallery-item")).toHaveCount(0);
+    } finally {
+        release();
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Board moves keep the selected record, respect adjacent columns and allow locked reading", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Board checks", "Water samples");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Sampling", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const ids = [];
+        for (const content of ["North", "South", "West", "East"]) {
+            ids.push((await db("item_add", {id, content, detached: true})).itemID);
+        }
+        await db("view_add", {id, layout: "kanban", name: "Stages"});
+        await openDoc(app, host, "Board checks");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        await block.locator('.av__views .item[data-av-type="kanban"]').press("Enter");
+        const starter = block.locator('[data-type="av-kanban-starter"]');
+        const lookup = "**/api/av/getAttributeViewKeysByAvID";
+        let resumeStarter;
+        const gate = new Promise(resolve => { resumeStarter = resolve; });
+        let lookups = 0;
+        await page.route(lookup, async route => {
+            lookups++;
+            await gate;
+            await route.continue();
+        });
+        const oldStarter = await starter.elementHandle();
+        await starter.press("Enter");
+        await expect.poll(() => lookups).toBe(1);
+        await db("key_add", {id, name: "Notes", type: "text"});
+        await expect.poll(() => oldStarter.evaluate(button => button.isConnected)).toBe(false);
+        await starter.press("Enter");
+        resumeStarter();
+        const columns = block.locator(".av__kanban-group");
+        await expect(columns).toHaveCount(4);
+        expect(lookups).toBe(1);
+        await page.unroute(lookup);
+        const column = name => columns.filter({has: page.locator(".av__group-title").filter({hasText: name})});
+        const card = index => block.locator(`.av__gallery-item[data-id="${ids[index]}"]`);
+        const menu = page.locator("#commonMenu");
+        const move = async (index, name) => {
+            await card(index).press("Shift+F10");
+            await menu.getByText("Move to column...", {exact: true}).click();
+            await menu.getByText(name, {exact: true}).click();
+            await expect(column(name).locator(`.av__gallery-item[data-id="${ids[index]}"]`)).toBeVisible();
+        };
+        let writes = 0;
+        page.on("request", request => {
+            if (request.url().endsWith("/api/transactions") && request.postData()?.includes("updateAttrViewCell")) writes++;
+        });
+        await card(0).press("Shift+F10");
+        await menu.getByText("Move to column...", {exact: true}).click();
+        await page.route("**/api/transactions", route => route.fulfill({json: {code: -1, msg: "Move rejected"}}), {times: 1});
+        await menu.getByText("To do", {exact: true}).click();
+        await expect(page.locator("#message")).toContainText("Move rejected");
+        await expect(column("Uncategorized").locator(`.av__gallery-item[data-id="${ids[0]}"]`)).toBeVisible();
+        await expect(card(0)).toBeFocused();
+        await move(0, "To do");
+        await move(1, "In progress");
+        await move(2, "Done");
+        const saved = async () => {
+            const {av} = await api("/api/av/getAttributeView", {id});
+            const field = av.keyValues.find(col => col.key.options?.some(option => option.name === "Done"));
+            return ids.map(item => field.values.find(value => value.blockID === item)?.mSelect?.[0]?.content || "");
+        };
+        await expect.poll(saved).toEqual(["To do", "In progress", "Done", ""]);
+        await move(2, "Done");
+        await page.setViewportSize({width: 800, height: 560});
+        const ordered = columns.locator(".av__gallery-item[data-id]");
+        await ordered.first().focus();
+        for (let i = 1; i < 4; i++) {
+            await page.keyboard.press("ArrowRight");
+            await expect(ordered.nth(i)).toBeFocused();
+            await expect(ordered.nth(i)).toBeInViewport();
+        }
+        await page.keyboard.press("ArrowLeft");
+        await expect(ordered.nth(2)).toBeFocused();
+        await page.screenshot({path: path.join(app.artifactDir, "board-columns.png"), animations: "disabled"});
+        const lock = page.locator('.layout__wnd--active .protyle-breadcrumb:visible [data-type="readonly"]');
+        await lock.click();
+        await expect(visibleEditor(page)).toHaveAttribute("data-readonly", "true");
+        await expect(block.locator(".av__kanban-column-actions")).toBeHidden();
+        await card(1).focus();
+        await expect(card(1).locator(".av__gallery-actions")).toBeHidden();
+        await expect(card(1).locator(".av__row-actions")).toBeHidden();
+        await page.keyboard.press("Shift+F10");
+        await expect(menu).toBeHidden();
+        await page.keyboard.press("Enter");
+        const record = page.locator(".b3-dialog--open .record-page");
+        await expect(record.locator("h2")).toHaveText("South");
+        await expect(record.locator("input, textarea, select")).toHaveCount(0);
+        await expect(record.getByText("Preview changes")).toHaveCount(0);
+        await record.getByText("Refresh", {exact: true}).click();
+        await expect(record.locator("h2")).toBeFocused();
+        await expect(record.locator("input, textarea, select")).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expect(card(1)).toBeFocused();
+        await lock.click();
+        await expect(card(1).locator(".av__gallery-actions")).toBeVisible();
+        expect(writes).toBe(4);
+        expect(await saved()).toEqual(["To do", "In progress", "Done", ""]);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Gallery and board cards traverse with the keyboard, expose actions and restore focus after opening records", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Keyboard cards", "Habitats");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Sightings", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const names = new Map();
+        for (const content of ["Heron", "Rail", "Harrier", "Snipe", "Egret", "Bittern"]) {
+            const {itemID} = await db("item_add", {id, content, detached: true});
+            names.set(itemID, content);
+        }
+        await db("view_add", {id, layout: "gallery", name: "Cards"});
+        await db("view_add", {id, layout: "kanban", name: "Board"});
+        await openDoc(app, host, "Keyboard cards");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const cards = block.locator(".av__gallery-item[data-id]:visible");
+        const dialog = page.locator(".b3-dialog--open .record-page");
+        for (const layout of ["gallery", "kanban"]) {
+            await block.locator(`.av__views .item[data-av-type="${layout}"]`).press("Enter");
+            await expect(block).toHaveAttribute("data-av-type", layout);
+            await expect(cards).toHaveCount(6);
+            const first = cards.first();
+            await expect(first).toHaveAttribute("tabindex", "0");
+            await block.locator('[data-type="av-add-template"]').press("Tab");
+            for (let i = 0; i < 6 && !await first.evaluate(el => el === document.activeElement); i++) {
+                await page.keyboard.press("Tab");
+            }
+            await expect(first).toBeFocused();
+            await page.keyboard.press("End");
+            await expect(cards.last()).toBeFocused();
+            await page.keyboard.press("Home");
+            await expect(first).toBeFocused();
+            await page.keyboard.press(layout === "gallery" ? "ArrowRight" : "ArrowDown");
+            const next = cards.nth(1);
+            await expect(next).toBeFocused();
+            await expect(block.locator(".av__gallery-item[tabindex='0']")).toHaveCount(1);
+            const item = await next.getAttribute("data-id");
+            await expect(next).toHaveAccessibleName(names.get(item));
+            await page.keyboard.press("Tab");
+            await expect(next.locator('[data-type="av-row-open"]')).toBeFocused();
+            await page.keyboard.press("Tab");
+            await expect(next.locator('[data-type="av-row-more"]')).toBeFocused();
+            await page.keyboard.press("Tab");
+            const edit = next.locator('[data-type="av-gallery-edit"]');
+            await expect(edit).toBeFocused();
+            await page.keyboard.press("Space");
+            await expect(edit).toHaveAttribute("aria-pressed", "true");
+            await expect(edit).toHaveAccessibleName("Hide empty fields");
+            await page.keyboard.press("Enter");
+            await expect(edit).toHaveAttribute("aria-pressed", "false");
+            await page.keyboard.press("Tab");
+            await expect(next.locator('[data-type="av-gallery-more"]')).toBeFocused();
+            await page.keyboard.press("Escape");
+            await expect(next).toBeFocused();
+            await page.screenshot({path: path.join(app.artifactDir, `${layout}-keyboard.png`), animations: "disabled"});
+            let release;
+            const gate = new Promise(resolve => { release = resolve; });
+            const isRecord = request => request.url().endsWith("/api/knowledge/desktop") && request.postDataJSON().action === "record";
+            const delay = async route => {
+                if (isRecord(route.request())) await gate;
+                await route.continue();
+            };
+            await page.route("**/api/knowledge/desktop", delay);
+            const pending = page.waitForRequest(isRecord);
+            const completed = page.waitForResponse(response => isRecord(response.request()));
+            try {
+                await page.keyboard.press("Enter");
+                await pending;
+                await page.keyboard.press("Home");
+                await expect(first).toBeFocused();
+            } finally {
+                release();
+            }
+            await completed;
+            await page.unroute("**/api/knowledge/desktop", delay);
+            await expect(next).not.toHaveAttribute("aria-busy", "true");
+            await expect(dialog).toHaveCount(0);
+            await expect(first).toBeFocused();
+            await page.keyboard.press(layout === "gallery" ? "ArrowRight" : "ArrowDown");
+            await expect(next).toBeFocused();
+            await page.keyboard.press("Enter");
+            await expect(dialog).toHaveAttribute("data-record", `record:${id}:${item}`);
+            await expect(dialog.locator("h2")).toHaveText(names.get(item));
+            await expect(dialog.locator("h2")).toBeFocused();
+            await page.keyboard.press("Escape");
+            await expect(next).toBeFocused();
+            await page.keyboard.press("Shift+F10");
+            await expect(page.locator("#commonMenu")).toBeVisible();
+            if (layout === "kanban") await expect(page.locator("#commonMenu")).toContainText("Move to column");
+            await page.keyboard.press("Escape");
+            await expect(page.locator("#commonMenu")).toBeHidden();
+        }
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Compact database toolbar keeps New, templates and search clickable when the document dock is open", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Plots", "Survey");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Wetlands", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        for (const content of ["Reeds", "Rushes"]) await db("item_add", {id, content, detached: true});
+        await db("view_add", {id, layout: "gallery", name: "Cards"});
+        await db("view_add", {id, layout: "kanban", name: "Board"});
+        await page.setViewportSize({width: 640, height: 560});
+        await openDoc(app, host, "Plots");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const toolbar = block.locator(".av__views");
+        const action = name => toolbar.locator(`[data-type="av-${name}"]`);
+        const count = async () => (await api("/api/av/renderAttributeView", {id, blockID, viewID})).view.rows.length;
+        const check = async () => {
+            await expect(action("add-more")).toBeVisible();
+            await expect.poll(() => toolbar.evaluate(el => {
+                const bounds = el.getBoundingClientRect();
+                return Array.from(el.querySelectorAll("button[data-type], span[data-type], [role=searchbox][tabindex='0']")).filter(item => {
+                    const r = item.getBoundingClientRect();
+                    return r.width && (r.right > bounds.right + 1 || r.left < bounds.left - 1 ||
+                        !item.contains(document.elementFromPoint(r.right - 3, r.top + r.height / 2)));
+                }).map(item => item.dataset.type);
+            }), {timeout: 3000}).toEqual([]);
+        };
+        await expect(block).toContainText("Reeds");
+        for (const width of [640, 480, 800, 1280]) {
+            await page.setViewportSize({width, height: 640});
+            await check();
+            await action("search-icon").click();
+            const search = toolbar.getByRole("searchbox");
+            await expect(search).toBeFocused();
+            await search.fill("Reeds");
+            await expect(block).not.toContainText("Rushes");
+            await check();
+            await page.screenshot({path: path.join(app.artifactDir, `toolbar-${width}.png`), animations: "disabled"});
+            await search.press("Escape");
+            await expect(block).toContainText("Rushes");
+            await expect(action("search-icon")).toBeFocused();
+        }
+        await page.setViewportSize({width: 640, height: 640});
+        await action("add-template").press("Space");
+        await expect(page.locator("#commonMenu")).toContainText("Create item with template");
+        await page.keyboard.press("Escape");
+        expect(await count()).toBe(2);
+        await action("switcher").click();
+        const chooser = page.locator(".av__panel .b3-text-field");
+        await chooser.fill("Cards");
+        await chooser.press("Enter");
+        await expect(block).toHaveAttribute("data-av-type", "gallery");
+        await expect(toolbar.locator('.item[data-av-type="gallery"]')).toHaveAttribute("aria-pressed", "true");
+        await check();
+        await action("search-icon").press("Space");
+        await toolbar.getByRole("searchbox").fill("Reeds");
+        await expect(block).not.toContainText("Rushes");
+        await toolbar.getByRole("searchbox").press("Escape");
+        await expect(block).toContainText("Rushes");
+        await expect(action("search-icon")).toBeFocused();
+        await toolbar.locator('.item[data-av-type="table"]').press("Enter");
+        await expect(block).toHaveAttribute("data-av-type", "table");
+        await check();
+        await action("add-more").press("Enter");
+        await expect.poll(count).toBe(3);
+        await expect(block.locator(".av__row[data-id]")).toHaveCount(3);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Database toolbar searches stay independent, recover failures and filter gallery and board cards", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const title = "Search controls";
+        const host = await createDoc(app, title, "Local orchard");
+        const placements = [await newNodeID(app), await newNodeID(app)];
+        const {id} = await db("create", {name: "Orchard", blockID: placements[0]});
+        for (const blockID of placements) {
+            await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        }
+        for (const content of ["Apricot", "Blueberry"]) {
+            await db("item_add", {id, content, detached: true});
+        }
+        await db("view_add", {id, layout: "gallery", name: "Cards"});
+        await db("view_add", {id, layout: "kanban", name: "Board"});
+        await openDoc(app, host, title);
+        const [first, second] = placements.map(key => visibleEditor(page).locator(`.av[data-node-id="${key}"]`));
+        const field = block => block.getByRole("searchbox", {name: "Search"});
+        const trigger = block => block.locator('[data-type="av-search-icon"]');
+        const body = block => block.locator(".av__body");
+        const filtered = async (block, found, missing) => {
+            await expect(block.locator(".av__body").filter({hasText: found}).first()).toBeVisible();
+            await expect(block).not.toContainText(missing);
+        };
+        await expect(body(first)).toContainText("Apricot");
+        await expect(body(second)).toContainText("Blueberry");
+        const file = path.join(app.workspace, "data", "storage", "av", `${id}.json`);
+        const before = fs.readFileSync(file);
+        await trigger(first).press("Enter");
+        await expect(field(first)).toBeFocused();
+        await field(first).fill("Apricot");
+        await trigger(second).press("Space");
+        await field(second).fill("Blueberry");
+        await filtered(first, "Apricot", "Blueberry");
+        await filtered(second, "Blueberry", "Apricot");
+        await field(second).press("Escape");
+        await expect(trigger(second)).toBeFocused();
+        await expect(body(second)).toContainText("Apricot");
+        await first.locator(".b3-form__icon-clear:visible").first().click();
+        await expect(body(first)).toContainText("Blueberry");
+        for (const action of ["filter", "sort", "switcher", "more"]) {
+            await first.locator(`[data-type="av-${action}"]`).press("Enter");
+            await expect(page.locator(".av__panel .b3-menu").first()).toBeVisible();
+            await page.keyboard.press("Escape");
+            await expect(page.locator(".av__panel")).toHaveCount(0);
+        }
+        await trigger(first).click();
+        let release;
+        const delayed = new Promise(resolve => { release = resolve; });
+        const endpoint = "**/api/av/renderAttributeView";
+        const earlier = page.waitForRequest(req => req.url().endsWith("/api/av/renderAttributeView") && req.postDataJSON().query === "Apricot");
+        await page.route(endpoint, async route => {
+            await delayed;
+            await route.continue();
+        }, {times: 1});
+        try {
+            await field(first).fill("Apricot");
+            await earlier;
+            await field(first).fill("Blueberry");
+            await filtered(first, "Blueberry", "Apricot");
+        } finally {
+            release();
+        }
+        await (await earlier).response();
+        await field(first).press("Enter");
+        await expect(field(first)).toHaveText("Blueberry");
+        await filtered(first, "Blueberry", "Apricot");
+        await field(first).press("Escape");
+        await expect(body(first)).toContainText("Apricot");
+        for (const layout of ["gallery", "kanban"]) {
+            if (layout === "gallery") {
+                await first.locator('[data-type="av-switcher"]').press("Enter");
+                const chooser = page.locator(".av__panel .b3-text-field");
+                await chooser.fill("Cards missing");
+                await expect(page.locator("[data-switcher-empty]")).toBeVisible();
+                await chooser.fill("  cards  ");
+                await chooser.press("Enter");
+                await expect(page.locator(".av__panel")).toHaveCount(0);
+            } else {
+                await first.locator(`.av__views .item[data-av-type="${layout}"]`).press("Enter");
+            }
+            await expect(first).toHaveAttribute("data-av-type", layout);
+            await expect(first).toContainText("Blueberry");
+            await trigger(first).click();
+            await page.route(endpoint, route => route.fulfill({
+                json: {code: -1, msg: "Simulated search failure", data: null},
+            }), {times: 1});
+            await field(first).fill("Apricot");
+            await expect(first.getByRole("alert")).toContainText("Simulated search failure");
+            await expect(field(first)).toHaveText("Apricot");
+            await first.getByRole("button", {name: "Retry", exact: true}).click();
+            await expect(first.getByRole("alert")).toHaveCount(0);
+            await filtered(first, "Apricot", "Blueberry");
+            await expect(first.locator(".av__views .item--focus")).toHaveAttribute("data-av-type", layout);
+            await field(first).press("Escape");
+            await expect(first).toContainText("Blueberry");
+        }
+        expect(fs.readFileSync(file)).toEqual(before);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
 test("Database placements keep independent tabs without changing shared records or defaults", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
@@ -1815,6 +2962,503 @@ test("Saved columns move with their fields and hide without clearing record valu
     }
 });
 
+test("Database grouped filters combine nested Or with outer And and retain values when reopened", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Wetlands", "Filter observations");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Counts", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const names = ["East reed", "West reed", "East pond", "West bank"];
+        const ids = [];
+        for (const content of names) ids.push((await db("item_add", {id, content, detached: true})).itemID);
+        await page.setViewportSize({width: 480, height: 640});
+        await openDoc(app, host, "Wetlands");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const filter = block.locator('[data-type="av-filter"]');
+        const panel = page.locator(".av__filter-panel");
+        const add = path => panel.locator(`[data-type="addFilterCondition"][data-path="${path}"]`);
+        const values = panel.getByRole("textbox", {name: "Filter value"});
+        const menu = text => page.locator("#commonMenu .b3-menu__item:visible").getByText(text, {exact: true});
+        const condition = async (index, text) => {
+            await values.nth(index).fill(text);
+            await values.nth(index).press("Enter");
+        };
+        const check = async indices => {
+            const expected = indices.map(i => ids[i]).sort();
+            await expect.poll(async () => (await api("/api/av/renderAttributeView", {id, blockID, viewID})).view.rows.map(row => row.id).sort()).toEqual(expected);
+            await expect.poll(() => block.locator(".av__row[data-id]").evaluateAll(rows => rows.map(row => row.dataset.id).sort())).toEqual(expected);
+        };
+        await filter.press("Enter");
+        await add("").press("Enter");
+        await menu("Add filter group").click();
+        await expect(panel.locator(".av__filter-group-item")).toHaveCount(1);
+        let writes = 0;
+        page.on("request", request => {
+            if (request.url().endsWith("/api/transactions") && request.postDataJSON().transactions[0].doOperations.some(op => op.action === "setAttrViewFilters")) writes++;
+        });
+        await page.route("**/api/transactions", route => route.fulfill({json: {code: -1, msg: "Filter rejected"}}), {times: 1});
+        await condition(0, "reed");
+        await expect(page.locator("#message")).toContainText("Filter rejected");
+        await expect(values.first()).toHaveValue("reed");
+        await expect(values.first()).toHaveAttribute("aria-invalid", "true");
+        await values.first().press("Tab");
+        await check([0, 1, 2, 3]);
+        expect(writes).toBe(1);
+        await values.first().press("Enter");
+        await check([0, 1]);
+        await expect(values.first()).not.toHaveAttribute("aria-invalid", "true");
+        await values.first().press("Tab");
+        await expect(panel.locator('[data-type="moreFilter"][data-path="0,0"]')).toBeFocused();
+        expect(writes).toBe(2);
+        const append = async path => {
+            await add(path).press("Space");
+            await menu("Add filter").click();
+            await menu("Primary Key").click();
+        };
+        await append("0");
+        await condition(1, "pond");
+        await check([]);
+        const join = panel.getByRole("combobox", {name: "Combine conditions"});
+        await join.selectOption("or");
+        await check([0, 1, 2]);
+        await expect(join).toBeFocused();
+        await append("");
+        await condition(2, "East");
+        await check([0, 2]);
+        await page.keyboard.press("Escape");
+        await expect(panel).toHaveCount(0);
+        await page.setViewportSize({width: 480, height: 420});
+        await filter.click();
+        await expect(join.first()).toHaveValue("or");
+        await expect(join.last()).toHaveValue("and");
+        await expect(values.nth(2)).toHaveValue("East");
+        await page.screenshot({path: path.join(app.artifactDir, "grouped-filters.png"), animations: "disabled"});
+        expect(await panel.locator(".b3-menu__items").evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+        await panel.locator('[data-type="removeFilters"]').scrollIntoViewIfNeeded();
+        await expect(panel.locator('[data-type="removeFilters"]')).toBeInViewport({ratio: 0.95});
+        await panel.locator('[data-type="moreFilter"][data-path="0"]').press("Enter");
+        await menu("Delete").click();
+        await expect(values).toHaveCount(1);
+        await expect(values.first()).toHaveValue("East");
+        await condition(0, "West");
+        await check([1, 3]);
+        await panel.locator('[data-type="removeFilters"]').press("Enter");
+        await check([0, 1, 2, 3]);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Database sort priority survives drag cancellation, rejected moves, keyboard retry and reopening", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Priority controls", "Fieldwork");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Visits", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Hours", type: "number"});
+        const ids = [];
+        for (const [content, hours] of [["Brook", 2], ["Marsh", 1], ["Lake", 2]]) {
+            const {itemID} = await db("item_add", {id, content, detached: true});
+            ids.push(itemID);
+            await db("item_update", {id, keyID, itemID, value: JSON.stringify({type: "number", number: {content: hours, isNotEmpty: true}})});
+        }
+        await openDoc(app, host, "Priority controls");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const panel = page.locator(".av__panel");
+        const trigger = block.locator('[data-type="av-sort"]');
+        const fields = panel.locator("[data-sort-field]");
+        const up = panel.getByRole("button", {name: "Move Up", exact: true});
+        const down = panel.getByRole("button", {name: "Move Down", exact: true});
+        const stored = async () => (await api("/api/av/renderAttributeView", {id, blockID, viewID})).view.rows.map(row => row.id);
+        const check = async (first, expected) => {
+            await expect.poll(stored).toEqual(expected);
+            await expect.poll(() => block.locator(".av__row[data-id]").evaluateAll(rows => rows.map(row => row.dataset.id))).toEqual(expected);
+            await expect(fields.first().locator("option:checked")).toHaveText(first);
+            await expect(up.first()).toBeDisabled();
+            await expect(down.last()).toBeDisabled();
+        };
+        await trigger.click();
+        for (const name of ["Hours", "Primary Key"]) {
+            await panel.locator('[data-type="addSort"]').click();
+            await page.locator("#commonMenu .b3-menu__item:visible").filter({hasText: name}).click();
+        }
+        const numeric = [ids[1], ids[0], ids[2]];
+        const alphabetic = [ids[0], ids[2], ids[1]];
+        await check("Hours", numeric);
+        let writes = 0;
+        await page.route("**/api/transactions", route => {
+            if (!route.request().postDataJSON().transactions[0].doOperations.some(op => op.action === "setAttrViewSorts")) return route.continue();
+            writes++;
+            if (writes === 1) return route.fulfill({json: {code: -1, msg: "Sort rejected"}});
+            return route.continue();
+        });
+        await down.first().press("Enter");
+        await expect(page.locator("#message")).toContainText("Could not save the sort order");
+        await expect(down.first()).toBeFocused();
+        await check("Hours", numeric);
+        await down.first().press("Space");
+        await check("Primary Key", alphabetic);
+        await expect(fields.last()).toBeFocused();
+        const rules = panel.locator('[draggable="true"]');
+        const drag = async cancel => {
+            const handle = rules.last().locator(".fn__grab");
+            const rect = await rules.first().boundingBox();
+            await handle.hover();
+            await page.mouse.down();
+            try {
+                await page.mouse.move(rect.x + 10, rect.y + 5, {steps: 10});
+                await expect(rules.first()).toHaveClass(/dragover__top/, {timeout: 3000});
+                if (cancel) await page.keyboard.press("Escape");
+            } finally {
+                await page.mouse.up();
+            }
+            await expect(panel.locator(".dragover__bottom, .dragover__top")).toHaveCount(0);
+        };
+        await drag(true);
+        await check("Primary Key", alphabetic);
+        expect(writes).toBe(2);
+        await drag(false);
+        await check("Hours", numeric);
+        await page.keyboard.press("Escape");
+        await expect(panel).toHaveCount(0);
+        await page.setViewportSize({width: 640, height: 560});
+        await trigger.click();
+        await check("Hours", numeric);
+        expect(await fields.first().evaluate(el => el.clientWidth)).toBeGreaterThan(115);
+        await expect(page.locator("#message")).not.toContainText("Could not save the sort order");
+        await page.screenshot({path: path.join(app.artifactDir, "sort-priority.png"), animations: "disabled"});
+        await up.last().press("Enter");
+        await check("Primary Key", alphabetic);
+        expect(writes).toBe(4);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Gallery attachments reorder only after confirmation and keep other records intact", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Gallery files", "Field reports");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Survey", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Files", type: "mAsset"});
+        const ids = [];
+        const initial = [["Chart", "Journal", "Map"], ["Photo"]];
+        for (const names of initial) {
+            const {itemID} = await db("item_add", {id, content: `Site ${ids.length}`, detached: true});
+            ids.push(itemID);
+            const mAsset = names.map(name => ({type: "file", name, content: `assets/${name}.txt`}));
+            await db("item_update", {id, keyID, itemID, value: JSON.stringify({type: "mAsset", mAsset})});
+        }
+        const gallery = (await db("view_add", {id, layout: "gallery", name: "Cards"})).viewID;
+        await db("view_select", {id, blockID, viewID: gallery});
+        const read = async () => {
+            const {view} = await api("/api/av/renderAttributeView", {id, blockID, viewID});
+            const col = view.columns.findIndex(c => c.id === keyID);
+            return ids.map(rowID => view.rows.find(r => r.id === rowID).cells[col].value.mAsset.map(a => a.name));
+        };
+        await openDoc(app, host, "Gallery files");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const card = block.locator(`.av__gallery-item[data-id="${ids[0]}"]`);
+        const cell = card.locator(`.av__cell[data-field-id="${keyID}"]`);
+        await expect(cell).toContainText("Journal", {timeout: 4000});
+        await cell.click({position: {x: 2, y: 2}});
+        const panel = page.locator(".av__panel > .b3-menu");
+        const rows = panel.locator("button[data-index]");
+        await expect(rows).toHaveCount(3, {timeout: 4000});
+        const order = () => rows.evaluateAll(items => items.map(item => item.dataset.name));
+        let writes = 0;
+        page.on("request", req => {
+            if (req.url().endsWith("/api/transactions") && req.postData()?.includes("updateAttrViewCell")) writes++;
+        });
+        await rows.first().press("Alt+ArrowUp");
+        expect(writes).toBe(0);
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route("**/api/transactions", async route => {
+            await gate;
+            await route.fulfill({json: {code: -1, msg: "Reorder rejected"}});
+        }, {times: 1});
+        await rows.first().press("Alt+ArrowDown");
+        await expect(panel).toHaveAttribute("aria-busy", "true");
+        expect(await order()).toEqual(initial[0]);
+        release();
+        await expect(panel.getByRole("alert")).toBeVisible();
+        expect(await read()).toEqual(initial);
+        await rows.first().press("Alt+ArrowDown");
+        await expect.poll(read).toEqual([["Journal", "Chart", "Map"], ["Photo"]]);
+        await expect.poll(order).toEqual(["Journal", "Chart", "Map"]);
+        await rows.last().dragTo(rows.first(), {targetPosition: {x: 15, y: 2}});
+        await expect.poll(read).toEqual([["Map", "Journal", "Chart"], ["Photo"]]);
+        await expect.poll(order).toEqual(["Map", "Journal", "Chart"]);
+        expect(writes).toBe(3);
+        await page.keyboard.press("Escape");
+        await expect(panel).toHaveCount(0);
+        await page.keyboard.press("Control+z");
+        await expect.poll(read).toEqual([["Journal", "Chart", "Map"], ["Photo"]]);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Database attachments preserve independent files across multi-row append, rejection and Undo", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Attachment audit", "Records");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Evidence", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Attachments", type: "mAsset"});
+        const ids = [];
+        for (const name of ["Coast", "Marsh"]) {
+            const {itemID} = await db("item_add", {id, content: name, detached: true});
+            ids.push(itemID);
+            await db("item_update", {id, keyID, itemID, value: JSON.stringify({type: "mAsset", mAsset: [
+                {type: "file", content: `assets/${name}.txt`, name},
+            ]})});
+        }
+        await openDoc(app, host, "Attachment audit");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const row = n => block.locator(`.av__row[data-id="${ids[n]}"]`);
+        const cell = n => row(n).locator(`[data-col-id="${keyID}"]`);
+        const read = async () => {
+            const {view} = await api("/api/av/renderAttributeView", {id, blockID, viewID});
+            const column = view.columns.findIndex(c => c.id === keyID);
+            return ids.map(rowID => view.rows.find(r => r.id === rowID).cells[column].value.mAsset.map(a => a.content));
+        };
+        const initial = [["assets/Coast.txt"], ["assets/Marsh.txt"]];
+        await expect(cell(0)).toContainText("Coast");
+        expect(await read()).toEqual(initial);
+        const panel = page.locator(".av__panel > .b3-menu");
+        const link = panel.locator('[data-type="addAssetLink"]');
+        const menu = page.locator('#commonMenu[data-name="av-asset-edit"]');
+        const url = menu.getByRole("textbox", {name: "Link"});
+        const title = menu.getByRole("textbox", {name: "Title"});
+        const multi = async () => {
+            await block.locator(".av__row--header .av__firstcol").first().click();
+            await expect(block.locator(".av__row--select:not(.av__row--header)")).toHaveCount(2);
+            await cell(0).click({button: "right"});
+            await page.locator('#commonMenu [data-id="fields"]').hover({timeout: 4000});
+            await page.locator('#commonMenu [data-id="fields"] .b3-menu__item').filter({hasText: "Attachments"}).click({timeout: 4000});
+            await expect(link).toBeVisible();
+        };
+        let writes = 0;
+        page.on("request", req => {
+            if (req.url().endsWith("/api/transactions") && req.postData()?.includes("updateAttrViewCell")) writes++;
+        });
+        const add = async key => {
+            await link.click();
+            await url.fill("assets/shared.txt");
+            await url.press("Tab");
+            await expect(title).toBeFocused();
+            await title.fill("Shared");
+            await title.press(key);
+        };
+        await multi();
+        await expect(panel).toContainText("different attachments");
+        await expect(panel.locator('[data-type="editAssetItem"]')).toHaveCount(0);
+        await add("Escape");
+        expect(writes).toBe(0);
+        await page.route("**/api/transactions", route => route.fulfill({json: {code: -1, msg: "Attachment rejected"}}), {times: 1});
+        await add("Enter");
+        await expect(panel.getByRole("alert")).toContainText("attachment change");
+        await expect(panel).not.toContainText("Shared");
+        expect(await read()).toEqual(initial);
+        await add("Enter");
+        const appended = initial.map(values => [...values, "assets/shared.txt"]);
+        await expect.poll(read).toEqual(appended);
+        await expect(cell(1)).toContainText("Marsh");
+        await expect(cell(1)).toContainText("Shared");
+        expect(writes).toBe(2);
+        await page.keyboard.press("Escape");
+        await page.keyboard.press("Control+z");
+        await expect.poll(read).toEqual(initial);
+        await expect(cell(0)).not.toContainText("Shared");
+        const file = await page.evaluate(async () => {
+            const data = new FormData();
+            data.append("file[]", new Blob(["Evidence note"]), "report.txt");
+            return (await (await fetch("/upload", {method: "POST", body: data})).json()).data.succMap["report.txt"];
+        });
+        await cell(0).click({position: {x: 4, y: 4}});
+        const existing = panel.locator('[data-type="addAssetExist"]');
+        await existing.click({timeout: 4000});
+        const picker = page.locator('#commonMenu[data-name="background-asset"]');
+        await picker.getByRole("combobox").fill("report");
+        await expect(picker.getByRole("option")).toHaveAttribute("data-value", file);
+        await picker.getByRole("option").click();
+        const next = [[...initial[0], file], initial[1]];
+        await expect.poll(read).toEqual(next);
+        const edit = panel.locator(`[data-content="${file}"] [data-type="editAssetItem"]`);
+        await edit.press("Enter", {timeout: 5000});
+        await expect(url).toHaveValue(file);
+        const beforeCancel = writes;
+        await title.fill("Discard this");
+        await title.press("Escape");
+        expect(writes).toBe(beforeCancel);
+        await edit.press("Space");
+        await title.fill("Survey report");
+        await title.press("Enter");
+        await expect(cell(0)).toContainText("Survey report");
+        await expect(panel).toHaveAttribute("aria-busy", "false");
+        await expect(panel.locator(`[data-content="${file}"]`)).toHaveAttribute("data-name", "Survey report");
+        await expect.poll(read).toEqual(next);
+        await edit.press("Space");
+        await expect(title).toHaveValue("Survey report");
+        await title.fill("Uncommitted change");
+        await menu.locator('[data-id="delete"]').click();
+        await expect.poll(read).toEqual(initial);
+        expect(writes).toBe(beforeCancel + 2);
+        expect(fs.existsSync(path.join(app.workspace, "data", file))).toBe(true);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Database cell cancellation preserves records and sort controls keep field choices independent", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Sort controls", "Three records");
+        const blockID = await newNodeID(app);
+        const {id, viewID} = await db("create", {name: "Planning", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Hours", type: "number"});
+        const notes = (await db("key_add", {id, name: "Notes & details", type: "text"})).keyID;
+        const ids = [];
+        for (const n of [3, 8, 1]) {
+            const {itemID} = await db("item_add", {id, content: `Job ${n}`, detached: true});
+            ids.push(itemID);
+            await db("item_update", {id, keyID, itemID, value: JSON.stringify({type: "number", number: {content: n, isNotEmpty: true}})});
+        }
+        await openDoc(app, host, "Sort controls");
+        const block = visibleEditor(page).locator(`.av[data-node-id="${blockID}"]`);
+        const row = block.locator(`.av__row[data-id="${ids[0]}"]`);
+        const hours = row.locator(`[data-col-id="${keyID}"]`);
+        const text = row.locator(`[data-col-id="${notes}"]`);
+        const editor = page.locator(".av__mask .b3-text-field");
+        const read = async () => (await api("/api/av/renderAttributeView", {id, blockID, viewID})).view;
+        const order = async () => (await read()).rows.map(item => item.id);
+        const original = await order();
+        await expect(hours).toContainText("3");
+        await hours.click();
+        await expect(editor).toHaveAccessibleName(/Hours/);
+        await editor.pressSequentially("1e");
+        await editor.press("Tab");
+        await expect(editor).toBeFocused();
+        await expect(hours).toContainText("3");
+        await editor.fill("99");
+        await editor.press("Escape");
+        await expect(editor).toHaveCount(0);
+        await text.click();
+        await editor.fill("Keep this note");
+        await editor.press("Enter");
+        await expect(text).toContainText("Keep this note");
+        await text.click();
+        await editor.fill("Discard this");
+        await editor.press("Escape");
+        await hours.click();
+        await expect(editor).toHaveValue("3");
+        await editor.fill("0");
+        await editor.press("Enter");
+        await expect(hours).toHaveText("0");
+        await hours.click();
+        await editor.fill("");
+        await editor.press("Enter");
+        await expect(hours).toHaveText("");
+        await hours.click();
+        await editor.fill("5.25");
+        await editor.press("Enter");
+        await expect(hours).toContainText("5.25");
+        await hours.click();
+        await editor.fill("5");
+        await editor.press("Enter");
+        await expect(hours).toContainText("5");
+        const trigger = block.locator('[data-type="av-sort"]');
+        const panel = page.locator(".av__panel");
+        const add = async name => {
+            await panel.locator('[data-type="addSort"]').click();
+            await page.locator("#commonMenu .b3-menu__item:visible").filter({hasText: name}).click();
+        };
+        const fields = panel.getByRole("combobox", {name: "Sort field"});
+        const directions = panel.getByRole("combobox", {name: "Sort direction"});
+        await trigger.click();
+        await add("Hours");
+        await expect.poll(order).toEqual([ids[2], ids[0], ids[1]]);
+        await directions.first().selectOption("DESC");
+        await expect.poll(order).toEqual([ids[1], ids[0], ids[2]]);
+        await add("Notes & details");
+        await expect(fields).toHaveCount(2);
+        await expect(fields.first().locator(`option[value="${notes}"]`)).toBeDisabled();
+        await expect(fields.last().locator(`option[value="${keyID}"]`)).toBeDisabled();
+        await fields.last().selectOption({label: "Primary Key"});
+        await expect(fields.first().locator(`option[value="${notes}"]`)).toBeEnabled();
+        await expect.poll(async () => (await read()).sorts.map(rule => rule.column)).toEqual([keyID, await row.locator('[data-dtype="block"]').first().getAttribute("data-col-id")]);
+        await page.keyboard.press("Escape");
+        await trigger.click();
+        await expect(directions.first()).toHaveValue("DESC");
+        await panel.getByRole("button", {name: "Remove sort"}).last().press("Enter");
+        await expect.poll(async () => (await read()).sorts.length).toBe(1);
+        await panel.locator('[data-type="removeSorts"]').click();
+        await expect.poll(order).toEqual(original);
+        await expect.poll(async () => (await read()).sorts).toEqual([]);
+        await page.keyboard.press("Escape");
+        const filter = block.locator('[data-type="av-filter"]');
+        await filter.click();
+        await panel.locator('[data-type="addFilterCondition"]').click();
+        await page.locator("#commonMenu .b3-menu__item:visible").filter({hasText: "Add filter"}).first().click();
+        await page.locator("#commonMenu .b3-menu__item:visible").filter({hasText: "Hours"}).click();
+        const value = panel.getByRole("spinbutton", {name: "Filter value"});
+        await panel.getByRole("combobox", {name: "Filter operator"}).selectOption(">");
+        await value.fill("5.5");
+        await value.press("Enter");
+        await expect.poll(order).toEqual([ids[1]]);
+        await value.selectText();
+        await value.pressSequentially("1e");
+        await value.press("Enter");
+        await expect(value).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(panel).toHaveCount(0);
+        await filter.click();
+        await expect(value).toHaveValue("5.5");
+        await panel.locator('[data-type="removeFilters"]').click();
+        await expect.poll(order).toEqual(original);
+        await page.keyboard.press("Escape");
+        const saved = (await read()).rows.find(item => item.id === ids[0]);
+        expect(JSON.stringify(saved)).toContain("Keep this note");
+        expect(JSON.stringify(saved)).not.toContain("Discard this");
+        await expect(hours).toContainText("5");
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
 test("Saved view queries preserve other placements, reject stale changes and undo exactly", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
@@ -2461,6 +4105,70 @@ test("Database schema previews preserve field identities, source values and nati
     }
 });
 
+test("Database import history retries, switches reviewed receipts and retires stale approvals", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const client = await branchClient(page, {notebook}, "knowledge");
+        const create = async name => {
+            const kit = {newDocument: name, import: {format: "csv", data: `Title,Count\n${name} one,1\n${name} two,2`}};
+            const plan = await client("preview_kit", {kit});
+            const result = await client("apply_kit", {kit, revision: plan.revision, plan: plan.kit.plan});
+            return result.kit.impact[0].database;
+        };
+        const first = await create("Red ledger");
+        const second = await create("Blue ledger");
+        const rows = async id => (await api("/api/av/renderAttributeView", {id})).view.rows.map(row => row.id);
+        const before = await rows(first);
+        await page.locator("#barWorkspace").click();
+        await page.locator('#commonMenu [data-id="dataMigration"]:visible').click();
+        await page.locator('[data-type="table-import"]:visible').click();
+        const target = page.getByRole("combobox", {name: "Target notebook"});
+        await expect(target).toBeFocused();
+        await target.selectOption(notebook);
+        await page.locator(".b3-dialog").filter({has: target}).getByRole("button", {name: "Confirm"}).click();
+        const wizard = page.locator(".table-import");
+        const history = wizard.locator("details").filter({hasText: "Database import history"});
+        const failOnce = () => page.route("**/api/knowledge/desktop", route => route.fulfill({
+            json: {code: -1, msg: "Simulated history failure", data: null},
+        }), {times: 1});
+        await failOnce();
+        await history.locator("summary").click();
+        await expect(wizard.getByRole("alert")).toContainText("Simulated history failure");
+        await history.getByRole("button", {name: "Retry"}).click();
+        const red = history.locator("section").filter({hasText: "Red ledger"});
+        const blue = history.locator("section").filter({hasText: "Blue ledger"});
+        const review = section => section.getByRole("button", {name: "Review rollback"});
+        const apply = history.getByRole("button", {name: "Apply", exact: true});
+        await review(red).click();
+        await expect(red).toContainText("Records affected: (2)");
+        await review(blue).click();
+        await expect(blue).toContainText("Records affected: (2)");
+        await expect(apply).toHaveCount(1);
+        await blue.getByRole("button", {name: "Cancel"}).click();
+        await expect(review(blue)).toBeFocused();
+        await expect(apply).toHaveCount(0);
+        await review(blue).click();
+        await expect(apply).toBeVisible();
+        await failOnce();
+        await apply.click();
+        await expect(wizard.getByRole("alert")).toContainText("Simulated history failure");
+        await expect(apply).toHaveCount(0);
+        expect(await rows(second)).toHaveLength(2);
+        await review(blue).click();
+        await apply.click();
+        await expect(blue).toContainText("Imported records rolled back.");
+        await expect(review(blue)).toBeDisabled();
+        expect(await rows(second)).toEqual([]);
+        expect(await rows(first)).toEqual(before);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
 test("Table import creates a reviewed child database and binds approvals to actual data", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
@@ -2733,7 +4441,48 @@ test("SQLite group maps circular foreign keys and keeps an empty table through r
         const client = await branchClient(page, {notebook}, "knowledge");
         const kit = {rollbackImport: document};
         const preview = await client("preview_kit", {kit});
-        await client("apply_kit", {kit, revision: preview.revision, plan: preview.kit.plan});
+        await page.locator("#barWorkspace").click();
+        await page.locator('#commonMenu [data-id="dataMigration"]:visible').click();
+        await page.locator('[data-type="table-import"]:visible').click();
+        const target = page.getByRole("combobox", {name: "Target notebook"});
+        await target.selectOption(notebook);
+        await page.locator(".b3-dialog").filter({has: target}).getByRole("button", {name: "Confirm"}).click();
+        const ledger = wizard.locator("details").filter({hasText: "Database import history"});
+        const summary = ledger.locator("summary");
+        await summary.click();
+        const reviews = ledger.getByRole("button", {name: "Review rollback"});
+        await expect(reviews).toHaveCount(3);
+        await reviews.first().click();
+        const detail = ledger.getByRole("status");
+        await expect(detail).toContainText("all tables");
+        for (const entry of preview.kit.impact) await expect(detail).toContainText(`${entry.name}: ${entry.records}`);
+        await detail.getByRole("button", {name: "Cancel"}).press("Enter");
+        expect(await tableRows(1)).toHaveLength(1);
+        await reviews.last().click();
+        let release;
+        const delay = new Promise(resolve => {release = resolve;});
+        await expect(detail.getByRole("button", {name: "Apply"})).toBeVisible();
+        await page.route("**/api/knowledge/desktop", async route => {
+            await delay;
+            await route.continue();
+        }, {times: 1});
+        try {
+            await detail.getByRole("button", {name: "Apply"}).click();
+            await expect(wizard).toContainText("Applying rollback...");
+            await page.keyboard.press("Escape");
+            await expect(wizard.locator("xpath=ancestor::*[contains(@class,'b3-dialog--open')]")).toHaveCount(1);
+        } finally {
+            release();
+        }
+        const completed = ledger.getByText("Imported records rolled back.", {exact: true});
+        await expect(completed).toHaveCount(3);
+        await summary.click();
+        await expect(completed).toHaveCount(0);
+        await summary.click();
+        await expect(completed).toHaveCount(3);
+        for (const control of await reviews.all()) await expect(control).toBeDisabled();
+        expect((await client("preview_kit", {kit: {importHistory: true}})).kit.rolledBackGroups).toContain(document);
+        await expect(client("apply_kit", {kit, revision: preview.revision, plan: preview.kit.plan})).rejects.toThrow(/already rolled back/);
         const db = await branchClient(page, {notebook}, "database");
         const inventory = (await db("describe", {id: impact[0].database, includeItems: true})).database;
         expect(await tableRows(1)).toHaveLength(0);
@@ -3149,6 +4898,104 @@ test("Database transfers append detached CSV rows and map reordered TSV updates 
     }
 });
 
+test("Database bulk edit retries a rejected subset through a new preview and blocks stale Apply", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const db = await branchClient(page, {notebook}, "database");
+        const host = await createDoc(app, "Survey batch", "Observations");
+        const blockID = await newNodeID(app);
+        const {id} = await db("create", {name: "Samples", blockID});
+        await insertBlock(app, `<div class="av" data-node-id="${blockID}" data-av-id="${id}" data-type="NodeAttributeView" data-av-type="table"></div>`, {parentID: host});
+        const {keyID} = await db("key_add", {id, name: "Depth", type: "number"});
+        const ids = [];
+        for (const content of ["Upper", "Middle", "Lower"]) ids.push((await db("item_add", {id, content, detached: true})).itemID);
+        const read = async () => (await db("render", {id})).rows.filter(row => row.cells.some(cell =>
+            cell.keyID === keyID && cell.typed === 2.5)).map(row => row.id).sort();
+        await openDoc(app, host, "Survey batch");
+        await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("Lower");
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().press("Enter");
+        await page.getByText("Database explorer", {exact: true}).last().click();
+        const catalog = page.locator(".database-catalog");
+        await page.setViewportSize({width: 540, height: 640});
+        await catalog.getByRole("searchbox").fill("Samples");
+        const button = name => catalog.getByRole("button", {name, exact: true});
+        const form = catalog.locator("form");
+        const value = form.getByRole("spinbutton", {name: "New value"});
+        const rows = form.getByRole("listbox");
+        const status = catalog.locator("[role=status]");
+        await expect(button("Bulk edit")).toBeVisible();
+        let loads = 0, applies = 0, previews = 0;
+        await page.route("**/api/knowledge/desktop", async route => {
+            const request = route.request().postDataJSON();
+            if (request.action === "describe_database" && request.includeItems && ++loads === 1) {
+                return route.fulfill({json: {code: -1, msg: "Lookup interrupted"}});
+            }
+            if (request.action === "preview_cells") previews++;
+            if (request.action === "apply_cells" && ++applies === 1) {
+                await gate;
+                return route.fulfill({json: {code: -1, msg: "Batch rejected"}});
+            }
+            return route.continue();
+        });
+        await button("Bulk edit").click();
+        await expect(button("Retry")).toBeFocused();
+        await button("Retry").press("Enter");
+        await expect(form.getByRole("combobox").first()).toBeFocused();
+        await rows.selectOption([ids[0], ids[2]]);
+        await value.fill("3");
+        await value.press("Control+Enter");
+        await expect(button("Apply (2)")).toBeVisible();
+        await value.fill("2.5");
+        await expect(button("Apply (2)")).toHaveCount(0);
+        await value.press("Control+Enter");
+        await expect(status.locator("tbody tr")).toHaveCount(2);
+        await expect(status.locator("tbody td")).toHaveText(["Empty", "2.5", "Empty", "2.5"]);
+        await expect(status).not.toContainText("Middle");
+        await button("Apply (2)").press("Enter");
+        await expect(form).toHaveAttribute("inert", "");
+        await expect(button("Cancel")).toBeDisabled();
+        await expect(button("Preview last batch undo")).toBeDisabled();
+        release();
+        await expect(button("Preview again")).toBeFocused();
+        await expect(value).toHaveValue("2.5");
+        expect(await read()).toEqual([]);
+        await button("Preview again").press("Space");
+        await expect(button("Apply (2)")).toBeVisible();
+        await expect(button("Apply (2)")).toBeInViewport();
+        await expect.poll(() => status.locator("tbody td").last().evaluate(el => {
+            const rect = el.getBoundingClientRect();
+            return el.contains(document.elementFromPoint(rect.left + 10, rect.top + rect.height / 2));
+        })).toBe(true);
+        await page.screenshot({path: path.join(app.artifactDir, "subset-preview.png"), animations: "disabled"});
+        expect(await catalog.locator("main").evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+        expect(applies).toBe(1);
+        expect(previews).toBe(3);
+        await button("Apply (2)").click();
+        await expect(button("Bulk edit")).toBeVisible();
+        await expect.poll(read).toEqual([ids[0], ids[2]].sort());
+        await button("Bulk edit").click();
+        await button("Preview last batch undo").click();
+        await expect(button("Undo (2)")).toBeVisible();
+        await page.evaluate(() => { window.scribli.config.readonly = true; });
+        await button("Undo (2)").click();
+        await expect(status).toContainText("Read only");
+        await button("Cancel").click();
+        await expect(catalog.locator("main h2")).toHaveText("Samples");
+        await expect(button("Bulk edit")).toHaveCount(0);
+        expect(applies).toBe(2);
+        expect(await read()).toEqual([ids[0], ids[2]].sort());
+    } finally {
+        release();
+        await app.close({preserveArtifacts: true});
+    }
+});
+
 test("Database bulk edits reject stale previews and undo only the reviewed revision", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
@@ -3166,7 +5013,7 @@ test("Database bulk edits reject stale previews and undo only the reviewed revis
         for (const content of ["First", "Second"]) await database("item_add", {id, content, detached: true});
         await openDoc(scribli, host, "Batch register");
         await expect(visibleEditor(page).locator(`.av[data-av-id="${id}"]`)).toContainText("Second");
-        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
+        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click();
         await page.getByText("Database explorer", {exact: true}).last().click();
         const explorer = page.locator(".database-catalog");
         await explorer.locator("input").fill("Bulk hours");
@@ -3175,7 +5022,7 @@ test("Database bulk edits reject stale previews and undo only the reviewed revis
             await explorer.getByText("Select all", {exact: true}).click();
             await explorer.locator("input[type=number]").fill("0");
             await explorer.getByText("Preview changes", {exact: true}).click();
-            await expect(explorer.locator("[role=status] tr")).toHaveCount(2);
+            await expect(explorer.locator("[role=status] tbody tr")).toHaveCount(2);
         };
         await edit();
         const read = async () => (await database("describe", {id, includeItems: true})).database;
@@ -4572,6 +6419,12 @@ test("Removed notebook recovery verifies the preview, restores original IDs and 
         await expect(fresh("restore", {historyPath, plan: http.plan})).rejects.toThrow(/already exists/);
         expect(fs.readFileSync(path.join(dest, `${doc}.sy`), "utf8")).toBe(bytes);
         expect((await api("/api/notebook/lsNotebooks")).notebooks.find(n => n.id === notebook).closed).toBe(true);
+        const review = item.getByRole("button", {name: "Review notebook recovery"});
+        await review.click();
+        const occupied = page.locator(".b3-dialog").filter({hasText: "Recovery will not merge or overwrite files."}).last();
+        await expect(occupied.locator("#confirmDialogConfirmBtn")).toHaveCount(0);
+        await occupied.getByRole("button", {name: "Close", exact: true}).click();
+        await expect(review).toBeFocused();
         await api("/api/notebook/openNotebook", {notebook});
         await expect.poll(async () => {
             try { return (await api("/api/block/getBlockKramdown", {id: block})).kramdown; } catch { return ""; }
@@ -5383,6 +7236,27 @@ test("Anki collection prompts reveal hints and compare typed answers without rat
         expect((await study("history")).reviews).toHaveLength(1);
         expect((await read()).prompt).toEqual(original.prompt);
         expect((await api("/api/attr/getBlockAttrs", {id: initial.cards[0].blockID}))["custom-study-test"]).toBe("preserve");
+        await page.keyboard.press("Escape");
+        await page.locator("#barWorkspace").click();
+        await page.locator('#commonMenu [data-id="dataMigration"]:visible').click();
+        const trigger = page.locator('[data-type="migration-history"]:visible');
+        await trigger.click();
+        const history = page.locator("[data-import-history]");
+        const preview = history.getByRole("button", {name: "Review study checkpoint"});
+        await preview.click();
+        await expect(history.locator("[data-review]")).toContainText("Later reviews removed from these cards: 1");
+        await history.getByRole("button", {name: "Cancel"}).press("Escape");
+        await expect(preview).toBeFocused();
+        expect((await study("history")).reviews).toHaveLength(1);
+        await preview.click();
+        await history.getByRole("button", {name: "Apply", exact: true}).click();
+        await expect(history).toHaveCount(0);
+        expect((await study("history")).reviews).toHaveLength(0);
+        expect((await read()).prompt).toEqual(original.prompt);
+        await trigger.click();
+        await preview.click();
+        await expect(history.locator("[data-review]")).toContainText("already match the import checkpoint");
+        await expect(history.getByRole("button", {name: "Apply"})).toHaveCount(0);
     } finally {
         await scribli.close({preserveArtifacts: true});
     }
@@ -5547,10 +7421,11 @@ test("Study history preserves FSRS schedules and rejects a stale review page", a
         await panel.getByText("Refresh", {exact: true}).click();
         await panel.getByLabel("Study view").selectOption("cards");
         const reset = panel.getByRole("button", {name: "Reset schedule"});
+        const studyConfirm = page.locator('.b3-dialog--open[data-key="dialog-confirm"]:not([inert]) #confirmDialogConfirmBtn');
         await reset.press("Enter");
         await expect(page.getByText(/Start this card again as new/)).toBeVisible();
         expect((await inventory()).revision).toBe(restored.revision);
-        await page.locator("#confirmDialogConfirmBtn").click();
+        await studyConfirm.click();
         await expect(reset).toBeDisabled();
         await expect(history).toHaveText("1");
         expect((await client("cards")).cards[0]).toMatchObject({id: cardID, reps: 0, reviews: 1, state: 0});
@@ -5560,12 +7435,12 @@ test("Study history preserves FSRS schedules and rejects a stale review page", a
         expect((await client("backups")).backups[0].revision).toBe(restored.revision);
         const pauseCard = panel.getByRole("button", {name: "Pause card"});
         await pauseCard.press("Enter");
-        await page.locator("#confirmDialogConfirmBtn").click();
+        await studyConfirm.click();
         const resumeCard = panel.getByRole("button", {name: "Resume card"});
         await expect(resumeCard).toBeVisible();
         expect((await client("cards")).cards[0].pausedUntil).toBe(-1);
         await resumeCard.press("Enter");
-        await page.locator("#confirmDialogConfirmBtn").click();
+        await studyConfirm.click();
         await expect(pauseCard).toBeVisible();
         expect((await client("history")).reviews).toEqual(saved.reviews);
         await panel.getByLabel("Study view").selectOption("activity");
@@ -5575,12 +7450,12 @@ test("Study history preserves FSRS schedules and rejects a stale review page", a
         await expect(panel.locator("table tr")).toHaveCount(8);
         const initial = await client("activity", {days: 7});
         expect(initial.activity.history[0]).toMatchObject({reviews: 1, good: 1});
-        await expect(page.locator("#confirmDialogConfirmBtn")).toHaveCount(0);
+        await expect(studyConfirm).toHaveCount(0);
         await expect(activity.getByText("Disable study index")).not.toBeVisible();
         await activity.getByText("Build study index").click();
         await expect(page.getByText(/Back up all decks and build/)).toBeVisible();
         expect((await client("activity")).index.version).toBe(1);
-        await page.locator("#confirmDialogConfirmBtn").click();
+        await studyConfirm.click();
         await expect(activity).toContainText("Local study index is current");
         const indexed = await api("/api/riff/study", {action: "activity", deckID, days: 7});
         expect(indexed.activity).toEqual(initial.activity);

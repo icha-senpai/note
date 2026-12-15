@@ -19,6 +19,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -130,6 +131,12 @@ func fullTextSearchAssetContent(c *gin.Context) {
 	}
 
 	page, pageSize, query, types, method, orderBy := parseSearchAssetContentArgs(arg)
+	if method == 3 {
+		if _, err := regexp.Compile(query); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
 	if method == 2 && !model.IsAdminRoleContext(c) {
 		ret.Code = -1
 		ret.Msg = "SQL search requires administrator privileges"
@@ -502,6 +509,12 @@ func fullTextSearchBlock(c *gin.Context) {
 	}
 
 	page, pageSize, query, paths, boxes, types, subTypes, method, orderBy, groupBy := parseSearchBlockArgs(arg)
+	if method == 3 {
+		if _, err := regexp.Compile(query); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
 
 	// SQL mode requires admin privileges, consistent with /api/query/sql
 	if method == 2 && !model.IsAdminRoleContext(c) {

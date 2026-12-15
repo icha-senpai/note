@@ -120,7 +120,11 @@ func setLocalStorageVal(c *gin.Context) {
 	}
 	val := arg["val"]
 
-	setKeyVals, err := model.SetLocalStorageVals(map[string]any{key: val})
+	var expected map[string]any
+	if previous, exists := arg["expected"]; exists {
+		expected = map[string]any{key: previous}
+	}
+	setKeyVals, err := model.SetLocalStorageValsIfCurrent(map[string]any{key: val}, expected)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
@@ -246,12 +250,30 @@ func getCriteria(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
 
-	data := model.GetCriteria()
+	data, err := model.GetCriteria()
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
 	if model.IsReadOnlyRoleContext(c) {
 		publishAccess := model.GetPublishAccess()
 		data = model.FilterCriteriaByPublishAccess(c, publishAccess, data)
 	}
 	ret.Data = data
+}
+
+func expectedCriteria(arg map[string]any) ([]*model.Criterion, error) {
+	raw, exists := arg["expected"]
+	if !exists {
+		return nil, nil
+	}
+	data, err := gulu.JSON.MarshalJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	var expected []*model.Criterion
+	err = gulu.JSON.UnmarshalJSON(data, &expected)
+	return expected, err
 }
 
 func setCriterion(c *gin.Context) {
@@ -282,7 +304,13 @@ func setCriterion(c *gin.Context) {
 		return
 	}
 
-	err = model.SetCriterion(criterion)
+	expected, err := expectedCriteria(arg)
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	previousName, _ := arg["previousName"].(string)
+	err = model.SetCriterion(criterion, previousName, expected)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
@@ -304,7 +332,12 @@ func removeCriterion(c *gin.Context) {
 		return
 	}
 
-	err := model.RemoveCriterion(name)
+	expected, err := expectedCriteria(arg)
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	err = model.RemoveCriterion(name, expected)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()

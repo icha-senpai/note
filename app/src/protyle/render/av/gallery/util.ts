@@ -281,7 +281,7 @@ export const editGalleryItem = (target: Element) => {
         const fieldsElement = itemElement.querySelector(".av__gallery-fields");
         if (fieldsElement) {
             target.setAttribute("aria-label", window.scribli.languages[fieldsElement.classList.contains("av__gallery-fields--edit") ? "displayEmptyFields" : "hideEmptyFields"]);
-            fieldsElement.classList.toggle("av__gallery-fields--edit");
+            target.setAttribute("aria-pressed", String(fieldsElement.classList.toggle("av__gallery-fields--edit")));
         }
     }
 };

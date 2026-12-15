@@ -1,6 +1,5 @@
 import {
     hasClosestBlock,
-    hasClosestByAttribute,
     hasClosestByClassName,
     hasClosestByTag,
     hasTopClosestByClassName,
@@ -18,6 +17,10 @@ import {
     moveColumnToLeft,
     moveColumnToRight,
     moveRowToDown,
+    canMoveTableRow,
+    changeRowCells,
+    independentTableRow,
+    startsTableRow,
     moveRowToUp,
     openTableRowHeightDialog,
     setTableAlign,
@@ -29,7 +32,7 @@ import {transaction, updateTransaction} from "../protyle/wysiwyg/transaction";
 import {openMenu} from "./commonMenuItem";
 import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {Constants} from "../constants";
-import {copyPlainText, readClipboard, updateHotkeyTip, writeText} from "../protyle/util/compatibility";
+import {copyPlainText, readClipboard, updateHotkeyTip, writeText, writeTextChecked} from "../protyle/util/compatibility";
 import {onGet} from "../protyle/util/onGet";
 import {getAllModels} from "../layout/getAll";
 import {paste, pasteAsPlainText, pasteEscaped} from "../protyle/util/paste";
@@ -44,8 +47,8 @@ import {renameAsset} from "../editor/rename";
 import {electronUndo} from "../protyle/undo";
 import {copyPNGByLink, exportAsset, writeAssetToClipboard} from "./util";
 import {removeInlineType} from "../protyle/toolbar/util";
-import {alignImgCenter, alignImgLeft} from "../protyle/wysiwyg/commonHotkey";
-import {checkReferenceFold, genTagList, renameTag} from "../util/noRelyPCFunction";
+import {alignImgCenter, alignImgLeft, setMediaPlaying} from "../protyle/wysiwyg/commonHotkey";
+import {checkReferenceFold, dismissTagList, genTagList, renameTag} from "../util/noRelyPCFunction";
 import {hideElements} from "../protyle/ui/hideElements";
 import {emitOpenMenu} from "../plugin/EventBus";
 import {renderAssetsPreview} from "../asset/renderAssets";
@@ -57,144 +60,157 @@ import {showMessage} from "../dialog/message";
 import {img3115} from "../boot/compatibleVersion";
 import {hideTooltip} from "../dialog/tooltip";
 import {base64ToURL} from "../util/image";
-import {setPosition} from "../util/setPosition";
+import {Dialog} from "../dialog";
 import {setFold} from "../protyle/util/blockFold";
 import {isEncryptedBox, parseScribliUriInfo} from "../util/pathName";
 
-const renderAssetList = (element: Element, k: string, position: IPosition, exts: string[] = []) => {
-    fetchPost("/api/search/searchAsset", {
-        k,
-        exts
-    }, (response) => {
-        let searchHTML = "";
-        response.data.forEach((item: { path: string, hName: string }, index: number) => {
-            searchHTML += `<div data-value="${item.path}" class="b3-list-item${index === 0 ? " b3-list-item--focus" : ""}"><div class="b3-list-item__text">${item.hName}</div></div>`;
-        });
-
-        const listElement = element.querySelector(".b3-list");
-        const previewElement = element.querySelector("#preview");
-        const inputElement = element.querySelector("input");
-        listElement.innerHTML = searchHTML || `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
-        if (response.data.length > 0) {
-            previewElement.innerHTML = renderAssetsPreview(response.data[0].path);
-        } else {
-            previewElement.innerHTML = window.scribli.languages.emptyContent;
-        }
-        window.scribli.menus.menu.popup(position);
-        if (!k) {
-            inputElement.select();
-        }
-    });
-};
-
 export const assetMenu = (protyle: IProtyle, position: IPosition, callback?: (url: string, name: string) => void, exts?: string[]) => {
+    if (protyle.disabled) return;
     const menu = new Menu(Constants.MENU_BACKGROUND_ASSET);
     if (menu.isOpen) {
         return;
     }
+    const lang = window.scribli.languages;
+    const range = callback ? undefined : protyle.toolbar.range.cloneRange();
+    const root = protyle.block.rootID;
+    const block = range && hasClosestBlock(range.startContainer);
+    const original = block && block.textContent;
+    const listID = `assets-${Lute.NewNodeID()}`;
+    let start: () => void;
     menu.addItem({
         iconHTML: "",
         type: "readonly",
         label: `<div class="fn__flex" style="max-height: ${isMobile() ? "80" : "50"}vh">
-<div class="fn__flex-column" style="${isMobile() ? "width:100%" : "min-width: 260px;max-width:420px"}">
+<div class="fn__flex-column" style="width:min(300px, calc(100vw - 60px))">
     <div class="fn__flex" style="margin: 0 8px 4px 8px">
-        <input class="b3-text-field fn__flex-1"/>
+        <input class="b3-text-field fn__flex-1" role="combobox" aria-label="${lang.assets}" aria-controls="${listID}" aria-expanded="false"/>
         <span class="fn__space"></span>
-        <span data-type="previous" class="block__icon block__icon--show"><svg><use xlink:href="#iconLeft"></use></svg></span>
+        <span role="button" tabindex="0" aria-label="${lang.previous}" data-type="previous" class="block__icon block__icon--show"><svg><use xlink:href="#iconLeft"></use></svg></span>
         <span class="fn__space"></span>
-        <span data-type="next" class="block__icon block__icon--show"><svg><use xlink:href="#iconRight"></use></svg></span>
+        <span role="button" tabindex="0" aria-label="${lang.next}" data-type="next" class="block__icon block__icon--show"><svg><use xlink:href="#iconRight"></use></svg></span>
     </div>
-    <div class="b3-list fn__flex-1 b3-list--background" style="position: relative"><img style="margin: 0 auto;display: block;width: 64px;height: 64px" src="/stage/loading-pure.svg"></div>
+    <div role="status" style="white-space:normal"></div>
+    <span role="button" tabindex="0" data-type="retry" class="b3-button b3-button--text fn__none">${lang.retry}</span>
+    <div id="${listID}" role="listbox" class="b3-list fn__flex-1 b3-list--background" style="position: relative;overflow:auto"></div>
 </div>
-<div id="preview" style="width: 360px;display: ${isMobile() || window.outerWidth < window.outerWidth / 2 + 260 ? "none" : "flex"};padding: 8px;overflow: auto;justify-content: center;align-items: center;word-break: break-all;"></div>
+<div id="preview" style="width:min(360px, calc(100vw - 380px));display:${isMobile() || window.innerWidth < 620 ? "none" : "flex"};padding:8px;overflow:auto;justify-content:center;align-items:center;word-break:break-all;"></div>
 </div>`,
         bind(element) {
             element.style.maxWidth = "none";
+            element.setAttribute("role", "group");
+            element.setAttribute("aria-label", lang.assets);
+            element.tabIndex = -1;
             const listElement = element.querySelector(".b3-list");
             const previewElement = element.querySelector("#preview");
-            listElement.addEventListener("mouseover", (event) => {
-                const target = event.target as HTMLElement;
-                const hoverItemElement = hasClosestByClassName(target, "b3-list-item");
-                if (!hoverItemElement) {
-                    return;
-                }
-                previewElement.innerHTML = renderAssetsPreview(hoverItemElement.getAttribute("data-value"));
-            });
             const inputElement = element.querySelector("input");
-            inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-                if (event.isComposing) {
+            const status = element.querySelector('[role="status"]');
+            const retry = element.querySelector<HTMLElement>('[data-type="retry"]');
+            let selected: HTMLElement;
+            let request = 0;
+            const select = (row?: HTMLElement) => {
+                selected?.classList.remove("b3-list-item--focus");
+                selected?.setAttribute("aria-selected", "false");
+                selected = row;
+                inputElement.setAttribute("aria-expanded", String(!!row));
+                previewElement.replaceChildren();
+                if (!row) return inputElement.removeAttribute("aria-activedescendant");
+                row.classList.add("b3-list-item--focus");
+                row.setAttribute("aria-selected", "true");
+                inputElement.setAttribute("aria-activedescendant", row.id);
+                row.scrollIntoView({block: "nearest"});
+                if (previewElement.clientWidth) previewElement.innerHTML = renderAssetsPreview(row.dataset.value);
+            };
+            const choose = (row: HTMLElement) => {
+                if (!row || !row.isConnected || !listElement.contains(row)) return;
+                if (protyle.disabled || root !== protyle.block.rootID || (range &&
+                    (!block || !block.isConnected || !block.contains(range.startContainer) || original !== block.textContent))) {
+                    status.textContent = lang.widgetTargetChanged;
                     return;
                 }
-                const isEmpty = element.querySelector(".b3-list--empty");
-                if (!isEmpty) {
-                    const currentElement = upDownHint(listElement, event);
-                    if (currentElement) {
-                        previewElement.innerHTML = renderAssetsPreview(currentElement.getAttribute("data-value"));
-                        event.stopPropagation();
-                    }
+                if (callback) callback(row.dataset.value, row.textContent);
+                else {
+                    protyle.toolbar.range = range;
+                    hintRenderAssets(row.dataset.value, protyle);
                 }
-
-                if (event.key === "Enter") {
-                    if (!isEmpty) {
-                        const currentElement = element.querySelector(".b3-list-item--focus");
-                        if (callback) {
-                            callback(currentElement.getAttribute("data-value"), currentElement.textContent);
-                        } else {
-                            hintRenderAssets(currentElement.getAttribute("data-value"), protyle);
-                            window.scribli.menus.menu.remove();
-                        }
-                    } else if (!callback) {
-                        window.scribli.menus.menu.remove();
-                        focusByRange(protyle.toolbar.range);
-                    }
-                    event.preventDefault();
+                if (element.isConnected) window.scribli.menus.menu.remove();
+            };
+            const search = async () => {
+                const token = ++request;
+                select();
+                listElement.replaceChildren();
+                retry.classList.add("fn__none");
+                status.textContent = lang.loading;
+                try {
+                    const result = await fetchSyncPost("/api/search/searchAsset", {k: inputElement.value, exts: exts || []}, undefined, true);
+                    if (!element.isConnected || token !== request) return;
+                    if (result.code || !Array.isArray(result.data)) throw new Error(result.msg);
+                    result.data.forEach((item: {path: string, hName: string}, index: number) => {
+                        const row = document.createElement("div");
+                        row.className = "b3-list-item";
+                        row.id = `${listID}-${index}`;
+                        row.dataset.value = item.path;
+                        row.setAttribute("role", "option");
+                        row.setAttribute("aria-selected", "false");
+                        row.innerHTML = `<div class="b3-list-item__text">${item.hName}</div>`;
+                        row.onmousemove = () => { if (selected !== row) select(row); };
+                        row.onclick = event => {
+                            event.stopPropagation();
+                            choose(row);
+                        };
+                        listElement.append(row);
+                    });
+                    status.textContent = result.data.length ? "" : lang.emptyContent;
+                    select(listElement.firstElementChild as HTMLElement);
+                } catch {
+                    if (!element.isConnected || token !== request) return;
+                    status.textContent = lang.assetSearchFailed;
+                    retry.classList.remove("fn__none");
+                } finally {
+                    if (element.isConnected && token === request) window.scribli.menus.menu.resetPosition();
+                }
+            };
+            const move = (forward: boolean) => {
+                if (!selected) return;
+                select((forward ? selected.nextElementSibling || listElement.firstElementChild :
+                    selected.previousElementSibling || listElement.lastElementChild) as HTMLElement);
+            };
+            element.querySelectorAll<HTMLElement>('[role="button"]').forEach(button => {
+                button.onclick = event => {
                     event.stopPropagation();
-                } else if (event.key === "Escape") {
-                    if (!callback) {
-                        focusByRange(protyle.toolbar.range);
-                    }
-                }
+                    inputElement.focus();
+                    if (button === retry) void search();
+                    else move(button.dataset.type === "next");
+                };
+            });
+            element.addEventListener("keydown", event => {
+                if (event.isComposing) return;
+                const target = event.target as HTMLElement;
+                if (event.key === "Escape") {
+                    window.scribli.menus.menu.remove();
+                    if (range?.startContainer.isConnected) focusByRange(range);
+                } else if (target.matches('[role="button"]') && ["Enter", " "].includes(event.key)) {
+                    target.click();
+                } else if (target === inputElement && event.key === "Enter") {
+                    if (!retry.classList.contains("fn__none")) retry.click();
+                    else choose(selected);
+                } else if (target === inputElement && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+                    move(event.key === "ArrowDown");
+                } else return;
+                event.preventDefault();
+                event.stopPropagation();
             });
             inputElement.addEventListener("input", (event: InputEvent) => {
-                if (event.isComposing) {
-                    return;
-                }
-                event.stopPropagation();
-                renderAssetList(element, inputElement.value, position, exts);
+                if (!event.isComposing) void search();
             });
-            inputElement.addEventListener("compositionend", (event: InputEvent) => {
-                event.stopPropagation();
-                renderAssetList(element, inputElement.value, position, exts);
-            });
-            element.lastElementChild.addEventListener("click", (event) => {
-                const target = event.target as HTMLElement;
-                const previousElement = hasClosestByAttribute(target, "data-type", "previous");
-                if (previousElement) {
-                    inputElement.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowUp"}));
-                    event.stopPropagation();
-                    return;
-                }
-                const nextElement = hasClosestByAttribute(target, "data-type", "next");
-                if (nextElement) {
-                    inputElement.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowDown"}));
-                    event.stopPropagation();
-                    return;
-                }
-                const listItemElement = hasClosestByClassName(target, "b3-list-item");
-                if (listItemElement) {
-                    event.stopPropagation();
-                    const currentURL = listItemElement.getAttribute("data-value");
-                    if (callback) {
-                        callback(currentURL, listItemElement.textContent);
-                    } else {
-                        hintRenderAssets(currentURL, protyle);
-                        window.scribli.menus.menu.remove();
-                    }
-                }
-            });
-            renderAssetList(element, "", position, exts);
+            inputElement.addEventListener("compositionend", search);
+            start = () => {
+                inputElement.focus();
+                void search();
+            };
         }
     });
+    menu.open(position);
+    start();
 };
 
 export const fileAnnotationRefMenu = (protyle: IProtyle, refElement: HTMLElement) => {
@@ -326,6 +342,8 @@ export const fileAnnotationRefMenu = (protyle: IProtyle, refElement: HTMLElement
     };
 };
 
+const referenceLookups = new WeakMap<HTMLElement, Map<string, symbol>>();
+
 export const refMenu = (protyle: IProtyle, element: HTMLElement) => {
     let nodeElement = hasClosestBlock(element) as HTMLElement;
     if (!nodeElement) {
@@ -337,6 +355,55 @@ export const refMenu = (protyle: IProtyle, element: HTMLElement) => {
     let oldHTML = nodeElement.outerHTML;
     window.scribli.menus.menu.remove();
     window.scribli.menus.menu.element.setAttribute("data-name", Constants.MENU_INLINE_REF);
+    const editor = protyle.wysiwyg.element;
+    const lookups = referenceLookups.get(editor) || new Map<string, symbol>();
+    referenceLookups.set(editor, lookups);
+    const lookupKey = `${id}:${refBlockId}`;
+    lookups.delete(lookupKey);
+    const original = element.dataset.type;
+    const originalText = element.textContent;
+    const originalType = element.dataset.subtype;
+    const currentRef = () => !protyle.disabled && element.isConnected && element.dataset.type === original &&
+        element.dataset.id === refBlockId && element.textContent === originalText && element.dataset.subtype === originalType;
+    const matches = (block: Element) => Array.from(block.querySelectorAll<HTMLElement>('[data-type~="block-ref"]'))
+        .filter(ref => ref.dataset.id === refBlockId);
+    const unique = matches(nodeElement).length === 1;
+    let anchor: HTMLInputElement;
+    let cancelled = false;
+    const applyAnchor = (text: string, subtype: string) => {
+        if (protyle.disabled || !editor.isConnected) return;
+        const block = editor.querySelector<HTMLElement>(`[data-node-id="${id}"]`);
+        if (!block) return;
+        // Typing elsewhere in this paragraph can replace every inline span.
+        const refs = matches(block);
+        const target = refs.includes(element) ? element : unique && refs.length === 1 ? refs[0] : null;
+        if (!target || target.textContent !== originalText || target.dataset.subtype !== originalType) {
+            showMessage(window.scribli.languages.referenceLabelChanged, 5000, "error");
+            return;
+        }
+        const before = block.outerHTML;
+        target.textContent = text;
+        target.dataset.subtype = subtype;
+        if (before === block.outerHTML) return;
+        block.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
+        updateTransaction(protyle, block, before);
+    };
+    const dynamicAnchor = async () => {
+        const request = Symbol();
+        lookups.set(lookupKey, request);
+        try {
+            const result = await fetchSyncPost("/api/block/getRefText", {id: refBlockId}, undefined, true);
+            if (lookups.get(lookupKey) !== request) return;
+            if (result.code || !result.data) throw new Error();
+            applyAnchor(Lute.UnEscapeHTMLStr(result.data), "d");
+        } catch {
+            if (lookups.get(lookupKey) === request && editor.isConnected) {
+                showMessage(window.scribli.languages.referenceLabelFailed, 5000, "error");
+            }
+        } finally {
+            if (lookups.get(lookupKey) === request) lookups.delete(lookupKey);
+        }
+    };
     if (!protyle.disabled) {
         window.scribli.menus.menu.append(new MenuItem({
             id: "anchor",
@@ -344,17 +411,15 @@ export const refMenu = (protyle: IProtyle, element: HTMLElement) => {
             type: "readonly",
             label: `<input ${Constants.ATTRIBUTE_MENU_KEYMAP}="true" style="margin: 4px 0" class="b3-text-field fn__block" placeholder="${window.scribli.languages.anchor}">`,
             bind(menuItemElement) {
-                const inputElement = menuItemElement.querySelector("input");
-                inputElement.value = element.getAttribute("data-subtype") === "d" ? "" : element.textContent;
-                inputElement.addEventListener("input", () => {
-                    if (inputElement.value) {
-                        element.innerHTML = Lute.EscapeHTMLStr(inputElement.value).trim() || refBlockId;
-                    } else {
-                        fetchPost("/api/block/getRefText", {id: refBlockId}, (response) => {
-                            element.innerHTML = response.data;
-                        });
-                    }
-                    element.setAttribute("data-subtype", inputElement.value ? "s" : "d");
+                anchor = menuItemElement.querySelector("input");
+                anchor.setAttribute("aria-label", window.scribli.languages.anchor);
+                anchor.defaultValue = element.dataset.subtype === "d" ? "" : element.textContent;
+                anchor.addEventListener("keydown", event => {
+                    if (event.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+                    event.stopPropagation();
+                    event.preventDefault();
+                    cancelled = event.key === "Escape";
+                    window.scribli.menus.menu.remove();
                 });
             }
         }).element);
@@ -483,13 +548,8 @@ export const refMenu = (protyle: IProtyle, element: HTMLElement) => {
                 iconHTML: "",
                 label: window.scribli.languages.turnToDynamic,
                 click() {
-                    element.setAttribute("data-subtype", "d");
-                    fetchPost("/api/block/getRefText", {id: refBlockId}, (response) => {
-                        element.innerHTML = response.data;
-                        nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                        updateTransaction(protyle, nodeElement, oldHTML);
-                        oldHTML = nodeElement.outerHTML;
-                    });
+                    cancelled = true;
+                    void dynamicAnchor();
                     focusByRange(protyle.toolbar.range);
                 }
             });
@@ -547,9 +607,15 @@ export const refMenu = (protyle: IProtyle, element: HTMLElement) => {
             label: window.scribli.languages.hyperlink,
             iconHTML: "",
             click() {
-                element.outerHTML = `<span data-type="a" data-href="scribli://blocks/${element.getAttribute("data-id")}">${element.innerHTML}</span><wbr>`;
+                if (!currentRef()) return;
+                const before = nodeElement.outerHTML;
+                element.dataset.type = element.dataset.type.split(" ").map(type => type === "block-ref" ? "a" : type).join(" ");
+                element.dataset.href = `scribli://blocks/${refBlockId}`;
+                delete element.dataset.id;
+                delete element.dataset.subtype;
+                element.insertAdjacentHTML("afterend", "<wbr>");
                 nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                updateTransaction(protyle, nodeElement, oldHTML);
+                updateTransaction(protyle, nodeElement, before);
                 focusByWbr(nodeElement, protyle.toolbar.range);
                 oldHTML = nodeElement.outerHTML;
             }
@@ -660,14 +726,16 @@ export const refMenu = (protyle: IProtyle, element: HTMLElement) => {
     window.scribli.menus.menu.data = element;
     window.scribli.menus.menu.element.setAttribute("data-from", popoverElement ? popoverElement.dataset.level + "popover" : "app");
     if (!protyle.disabled) {
-        window.scribli.menus.menu.element.querySelector("input").select();
+        anchor.select();
         window.scribli.menus.menu.removeCB = () => {
-            if (nodeElement.outerHTML !== oldHTML) {
-                nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                updateTransaction(protyle, nodeElement, oldHTML);
+            if (!currentRef()) return;
+            if (!cancelled && anchor.value !== anchor.defaultValue) {
+                const text = anchor.value.trim();
+                if (text) applyAnchor(text, "s");
+                else if (element.dataset.subtype !== "d") void dynamicAnchor();
             }
             const currentRange = getSelection().rangeCount === 0 ? undefined : getSelection().getRangeAt(0);
-            if (currentRange && !protyle.element.contains(currentRange.startContainer)) {
+            if (document.activeElement === anchor || (currentRange && !protyle.element.contains(currentRange.startContainer))) {
                 protyle.toolbar.range.selectNodeContents(element);
                 protyle.toolbar.range.collapse(false);
                 focusByRange(protyle.toolbar.range);
@@ -897,6 +965,9 @@ export const enterBack = (protyle: IProtyle, id: string) => {
     }
 };
 
+const zoomRequests = new WeakMap<IProtyle, symbol>();
+export const cancelPendingZoom = (protyle: IProtyle) => zoomRequests.delete(protyle);
+
 export const zoomOut = (options: {
     protyle: IProtyle,
     id: string,
@@ -923,6 +994,11 @@ export const zoomOut = (options: {
             blockPanelElement.setAttribute("data-pin", "true");
         }
     }
+    const request = Symbol();
+    const root = options.protyle.block.rootID;
+    zoomRequests.set(options.protyle, request);
+    const current = () => zoomRequests.get(options.protyle) === request &&
+        options.protyle.element.isConnected && options.protyle.block.rootID === root;
     const breadcrumbHLElement = options.protyle.breadcrumb?.element.querySelector(".protyle-breadcrumb__item--active");
     if (!options.reload && breadcrumbHLElement && breadcrumbHLElement.getAttribute("data-node-id") === options.id) {
         if (options.id === options.protyle.block.rootID) {
@@ -943,6 +1019,7 @@ export const zoomOut = (options: {
         getDocParam.notebook = options.protyle.notebookId;
     }
     fetchPost("/api/filetree/getDoc", getDocParam, async (getResponse) => {
+        if (!current()) return;
         const action: TProtyleAction[] = [Constants.CB_GET_HTML];
         if (!options.isPushBack) {
             action.push(Constants.CB_GET_UNUNDO);
@@ -969,6 +1046,7 @@ export const zoomOut = (options: {
             let focusElement = options.protyle.wysiwyg.element.querySelector(`[data-node-id="${options.focusId}"]`);
             if (!focusElement) {
                 const unfoldResponse = await fetchSyncPost("/api/block/getUnfoldedParentID", {id: options.focusId});
+                if (!current() || !unfoldResponse.data) return;
                 options.focusId = unfoldResponse.data.parentID;
                 focusElement = options.protyle.wysiwyg.element.querySelector(`[data-node-id="${unfoldResponse.data.parentID}"]`);
             }
@@ -992,6 +1070,7 @@ export const zoomOut = (options: {
                     getDocParam.notebook = options.protyle.notebookId;
                 }
                 fetchPost("/api/filetree/getDoc", getDocParam, getFocusResponse => {
+                    if (!current()) return;
                     onGet({
                         data: getFocusResponse,
                         protyle: options.protyle,
@@ -1009,6 +1088,7 @@ export const zoomOut = (options: {
                     getDocParam.notebook = options.protyle.notebookId;
                 }
                 fetchPost("/api/filetree/getDoc", getDocParam, getFocusResponse => {
+                    if (!current()) return;
                     onGet({
                         data: getFocusResponse,
                         protyle: options.protyle,
@@ -1039,6 +1119,123 @@ export const zoomOut = (options: {
     });
 };
 
+const bindMediaFields = (element: HTMLElement, fields: NodeListOf<HTMLTextAreaElement>, cancel: () => void) => {
+    const buttons = element.querySelectorAll<HTMLElement>('[data-action="copy"]');
+    fields.forEach((field, index) => {
+        field.defaultValue = field.value;
+        field.setAttribute("aria-keyshortcuts", "F6");
+        const button = buttons[index];
+        button.setAttribute("role", "button");
+        button.setAttribute("aria-label", `${window.scribli.languages.copy} ${field.getAttribute("aria-label")}`);
+        button.tabIndex = 0;
+        button.onclick = async event => {
+            event.stopPropagation();
+            if (button.hasAttribute("aria-busy")) return;
+            button.setAttribute("aria-busy", "true");
+            const ok = await writeTextChecked(field.value);
+            button.removeAttribute("aria-busy");
+            if (ok) showMessage(window.scribli.languages.copied, 2000);
+            else showMessage(window.scribli.languages.clipboardWriteFailed, 4000, "error");
+        };
+        const keydown = (event: KeyboardEvent) => {
+            if (event.isComposing) return;
+            const onButton = event.currentTarget === button;
+            if (event.key === "Escape" || event.key === "Enter" || (onButton && event.key === " ")) {
+                event.preventDefault();
+                event.stopPropagation();
+                if (onButton && event.key !== "Escape") {
+                    if (!event.repeat) button.click();
+                    return;
+                }
+                if (event.key === "Escape") cancel();
+                window.scribli.menus.menu.remove();
+            } else if (event.key === "Tab" || event.key === "F6") {
+                event.preventDefault();
+                event.stopPropagation();
+                if (onButton) field.focus();
+                else if (event.key === "F6") button.focus();
+                else fields[(index + (event.shiftKey ? fields.length - 1 : 1)) % fields.length].focus();
+            } else if (!onButton) electronUndo(event);
+        };
+        button.onkeydown = field.onkeydown = keydown;
+    });
+};
+
+const pendingImageCuts = new WeakSet<HTMLElement>();
+
+const editImageOCR = (path: string, current: () => boolean) => {
+    const lang = window.scribli.languages;
+    const dialog = new Dialog({
+        title: lang.ocrResult,
+        width: "min(540px, 92vw)",
+        content: `<div class="b3-dialog__content">
+<textarea aria-label="${lang.ocrResult}" class="b3-text-field fn__block" rows="8" style="max-height:40vh" readonly></textarea>
+<div role="alert" class="ft__error ft__breakword"></div></div>
+<div class="b3-dialog__action"><button class="b3-button b3-button--cancel">${lang.cancel}</button>
+<span class="fn__space"></span><button class="b3-button b3-button--text">${lang.save}</button></div>`,
+    });
+    dialog.element.dataset.key = "image-ocr";
+    const field = dialog.element.querySelector("textarea");
+    const error = dialog.element.querySelector('[role="alert"]');
+    const [cancel, save] = Array.from(dialog.element.querySelectorAll<HTMLButtonElement>(".b3-dialog__action button"));
+    let original: string;
+    let busy = false;
+    const read = async (): Promise<string> => {
+        const response = await fetchSyncPost("/api/asset/getImageOCRText", {path}, undefined, true);
+        if (response.code || typeof response.data?.text !== "string") throw new Error(response.msg || lang.ocrReadFailed);
+        return response.data.text;
+    };
+    const run = async () => {
+        if (busy) return;
+        const loading = original === undefined;
+        busy = save.disabled = field.readOnly = true;
+        cancel.disabled = !loading;
+        dialog.setCloseDisabled(!loading);
+        save.textContent = lang.loading;
+        error.textContent = "";
+        try {
+            const stored = await read();
+            if (!dialog.element.isConnected || dialog.element.inert) return;
+            if (loading) {
+                original = field.value = stored;
+            } else {
+                if (!current()) throw new Error(lang.ocrSourceChanged);
+                if (stored !== field.value) {
+                    if (stored !== original) throw new Error(lang.ocrTextChanged);
+                    const response = await fetchSyncPost("/api/asset/setImageOCRText", {path, text: field.value}, undefined, true);
+                    if (response.code) throw new Error(response.msg || lang.ocrSaveFailed);
+                    if (await read() !== field.value) throw new Error(lang.ocrSaveFailed);
+                }
+                dialog.setCloseDisabled(false);
+                dialog.destroy();
+                return;
+            }
+        } catch (e) {
+            error.textContent = e.message || (loading ? lang.ocrReadFailed : lang.ocrSaveFailed);
+        } finally {
+            if (dialog.element.isConnected && !dialog.element.inert) {
+                busy = cancel.disabled = false;
+                dialog.setCloseDisabled(false);
+                field.readOnly = original === undefined;
+                save.textContent = error.textContent ? lang.retry : lang.save;
+                save.disabled = original === field.value;
+                (field.readOnly ? save : field).focus();
+            }
+        }
+    };
+    field.oninput = () => { save.disabled = busy || original === field.value; };
+    field.onkeydown = event => {
+        if (event.ctrlKey && event.key === "Enter" && !event.isComposing) {
+            event.preventDefault();
+            event.stopPropagation();
+            save.click();
+        }
+    };
+    save.onclick = run;
+    cancel.onclick = () => dialog.destroy();
+    void run();
+};
+
 export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLElement, position: {
     clientX: number,
     clientY: number
@@ -1054,10 +1251,13 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
     const imgElement = assetElement.querySelector("img");
     const titleElement = assetElement.querySelector(".protyle-action__title span") as HTMLElement;
     const html = nodeElement.outerHTML;
-    let src = imgElement.getAttribute("src");
-    if (!src) {
-        src = "";
-    }
+    const src = imgElement.dataset.src || imgElement.getAttribute("src") || "";
+    const title = imgElement.getAttribute("title") || "";
+    const alt = imgElement.getAttribute("alt") || "";
+    const current = () => !protyle.disabled && assetElement.isConnected && nodeElement.contains(assetElement) &&
+        assetElement.contains(imgElement) && (imgElement.dataset.src || imgElement.getAttribute("src") || "") === src &&
+        (imgElement.getAttribute("title") || "") === title && (imgElement.getAttribute("alt") || "") === alt;
+    let cancelled = false;
     if (!protyle.disabled) {
         window.scribli.menus.menu.append(new MenuItem({
             id: "imageUrlAndTitleAndTooltipText",
@@ -1069,7 +1269,7 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
     <span data-action="copy" class="block__icon block__icon--show b3-tooltips b3-tooltips__e fn__flex-center" aria-label="${window.scribli.languages.copy}">
         <svg><use xlink:href="#iconCopy"></use></svg>
     </span>   
-</div><textarea spellcheck="false" style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" rows="1" class="b3-text-field">${src}</textarea><div class="fn__hr"></div><div class="fn__flex">
+</div><textarea spellcheck="false" style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" rows="1" class="b3-text-field"></textarea><div class="fn__hr"></div><div class="fn__flex">
     <span class="fn__flex-center">${window.scribli.languages.title}</span>
     <span class="fn__space"></span>
     <span data-action="copy" class="block__icon block__icon--show b3-tooltips b3-tooltips__e fn__flex-center" aria-label="${window.scribli.languages.copy}">
@@ -1085,38 +1285,11 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
             bind(element) {
                 element.style.maxWidth = "none";
                 const textElements = element.querySelectorAll("textarea");
-                textElements[0].addEventListener("input", (event: InputEvent) => {
-                    const value = (event.target as HTMLInputElement).value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "").trim();
-                    imgElement.setAttribute("src", value);
-                    imgElement.setAttribute("data-src", value);
-                    const imgNetElement = assetElement.querySelector(".img__net");
-                    if (value.startsWith("assets/") || value.startsWith("data:image/")) {
-                        if (imgNetElement) {
-                            imgNetElement.remove();
-                        }
-                    } else if (window.scribli.config.editor.displayNetImgMark && !imgNetElement) {
-                        assetElement.querySelector(".protyle-action__drag").insertAdjacentHTML("afterend", '<span class="img__net"><svg><use xlink:href="#iconGlobe"></use></svg></span>');
-                    }
+                [window.scribli.languages.imageURL, window.scribli.languages.title, window.scribli.languages.tooltipText].forEach((label, index) => {
+                    textElements[index].setAttribute("aria-label", label);
+                    textElements[index].value = [src, title, alt][index];
                 });
-                textElements[1].value = titleElement.innerText;
-                textElements[1].addEventListener("input", (event) => {
-                    const value = (event.target as HTMLInputElement).value;
-                    imgElement.setAttribute("title", value);
-                    titleElement.innerText = value;
-                    mathRender(titleElement);
-                });
-                textElements[2].value = imgElement.getAttribute("alt") || "";
-                element.addEventListener("click", (event) => {
-                    let target = event.target as HTMLElement;
-                    while (target) {
-                        if (target.dataset.action === "copy") {
-                            writeText((target.parentElement.nextElementSibling as HTMLTextAreaElement).value);
-                            showMessage(window.scribli.languages.copied);
-                            break;
-                        }
-                        target = target.parentElement;
-                    }
-                });
+                bindMediaFields(element, textElements, () => { cancelled = true; });
             }
         }).element);
         window.scribli.menus.menu.append(new MenuItem({id: "separator_1", type: "separator"}).element);
@@ -1149,12 +1322,18 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
             icon: "iconCut",
             accelerator: "⌘X",
             label: window.scribli.languages.cut,
-            click() {
-                let content = protyle.lute.BlockDOM2StdMd(assetElement.outerHTML);
-                // The file name encoding is abnormal after copying the image and pasting it 
-                content = content.replace(/%20/g, " ");
-                writeText(content);
-                (assetElement as HTMLElement).outerHTML = "<wbr>";
+            async click() {
+                cancelled = true;
+                if (!current() || pendingImageCuts.has(assetElement)) return;
+                const content = protyle.lute.BlockDOM2StdMd(assetElement.outerHTML).replace(/%20/g, " ");
+                pendingImageCuts.add(assetElement);
+                const ok = await writeTextChecked(content);
+                pendingImageCuts.delete(assetElement);
+                if (!ok || !current() || html !== nodeElement.outerHTML) {
+                    showMessage(ok ? window.scribli.languages.imageCutChanged : window.scribli.languages.clipboardWriteFailed, 4000, "error");
+                    return;
+                }
+                assetElement.outerHTML = "<wbr>";
                 nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
                 updateTransaction(protyle, nodeElement, html);
                 focusByWbr(protyle.wysiwyg.element, range);
@@ -1166,7 +1345,8 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
             accelerator: "⌫",
             label: window.scribli.languages.delete,
             click: function () {
-                (assetElement as HTMLElement).outerHTML = "<wbr>";
+                if (!current()) return;
+                assetElement.outerHTML = "<wbr>";
                 nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
                 updateTransaction(protyle, nodeElement, html);
                 focusByWbr(protyle.wysiwyg.element, range);
@@ -1174,7 +1354,7 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
         }).element);
         window.scribli.menus.menu.append(new MenuItem({id: "separator_2", type: "separator"}).element);
         const imagePath = imgElement.getAttribute("data-src");
-        if (imagePath.startsWith("assets/")) {
+        if (imagePath?.startsWith("assets/")) {
             window.scribli.menus.menu.append(new MenuItem({
                 id: "rename",
                 label: window.scribli.languages.rename,
@@ -1190,17 +1370,10 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
             submenu: [{
                 id: "ocrResult",
                 iconHTML: "",
-                type: "readonly",
-                label: `<textarea spellcheck="false" data-type="ocr" style="margin: 4px 0" rows="1" class="b3-text-field fn__block" placeholder="${window.scribli.languages.ocrResult}"></textarea>`,
-                bind(element) {
-                    element.style.maxWidth = "none";
-                    fetchPost("/api/asset/getImageOCRText", {
-                        path: imgElement.getAttribute("src")
-                    }, (response) => {
-                        const textarea = element.querySelector("textarea");
-                        textarea.value = response.data.text;
-                        textarea.dataset.ocrText = response.data.text;
-                    });
+                label: window.scribli.languages.ocrResult,
+                click() {
+                    cancelled = true;
+                    if (current()) editImageOCR(src, current);
                 }
             }, {
                 type: "separator"
@@ -1234,7 +1407,76 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
                 alignImgLeft(protyle, nodeElement, [assetElement], id, html);
             }
         }).element);
-        let rangeElement: HTMLInputElement;
+        const bindPercent = (field: HTMLInputElement, width: boolean) => {
+            const label = width ? window.scribli.languages.width : window.scribli.languages.height;
+            field.setAttribute("aria-label", label + " (%)");
+            field.setAttribute("aria-keyshortcuts", "Enter Escape");
+            let keyboard = false;
+            let changed = false;
+            const finish = (apply: boolean) => {
+                if (apply && changed && current()) {
+                    const before = nodeElement.outerHTML;
+                    img3115(assetElement);
+                    imgElement.parentElement.style.width = width ? `calc(${field.value}% - 8px)` : "";
+                    imgElement.style.height = width ? "" : field.value + "vh";
+                    if (before !== nodeElement.outerHTML) {
+                        nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
+                        updateTransaction(protyle, nodeElement, before);
+                    }
+                }
+                changed = false;
+                cancelled = !apply;
+                window.scribli.menus.menu.remove();
+                if (nodeElement.isConnected) focusBlock(nodeElement);
+            };
+            field.onpointerdown = () => { keyboard = false; };
+            field.onkeydown = event => {
+                event.stopPropagation();
+                keyboard = true;
+                if (event.key === "Escape" || event.key === "Enter") {
+                    event.preventDefault();
+                    finish(event.key === "Enter");
+                }
+            };
+            field.oninput = () => {
+                changed = true;
+                field.setAttribute("aria-valuetext", `${field.value}%`);
+                field.parentElement.setAttribute("aria-label", `${field.value}%`);
+            };
+            field.onchange = () => {
+                if (!keyboard) finish(true);
+            };
+        };
+        const bindDimension = (field: HTMLInputElement, width: boolean) => {
+            field.min = "1";
+            field.setAttribute("aria-label", field.placeholder);
+            const initial = field.value;
+            let done = false;
+            const apply = () => {
+                if (done || !current() || !field.checkValidity() || initial === field.value) return;
+                done = true;
+                const before = nodeElement.outerHTML;
+                const value = field.value ? `${field.valueAsNumber}px` : "";
+                img3115(assetElement);
+                imgElement.parentElement.style.width = width ? value : "";
+                imgElement.style.height = width ? "" : value;
+                nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
+                updateTransaction(protyle, nodeElement, before);
+            };
+            field.onblur = apply;
+            field.onkeydown = event => {
+                if (event.isComposing || !["Escape", "Enter"].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.key === "Escape") done = cancelled = true;
+                else {
+                    if (!field.reportValidity()) return;
+                    apply();
+                }
+                window.scribli.menus.menu.remove();
+                focusBlock(nodeElement);
+            };
+        };
         window.scribli.menus.menu.append(new MenuItem({
             id: "width",
             label: window.scribli.languages.width,
@@ -1244,24 +1486,7 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
                 type: "readonly",
                 label: `<div class="fn__flex"><input class="b3-text-field fn__flex-1" style="margin: 4px 8px 4px 0" value="${imgElement.parentElement.style.width.endsWith("px") ? parseInt(imgElement.parentElement.style.width) : ""}" type="number" placeholder="${window.scribli.languages.width}"><span class="fn__flex-center">px</span></div>`,
                 bind(element) {
-                    const inputElement = element.querySelector("input");
-                    inputElement.addEventListener("input", () => {
-                        rangeElement.value = "0";
-                        rangeElement.parentElement.setAttribute("aria-label", inputElement.value ? (inputElement.value + "px") : window.scribli.languages.default);
-
-                        img3115(assetElement);
-                        imgElement.parentElement.style.width = inputElement.value ? (inputElement.value + "px") : "";
-                        imgElement.style.height = "";
-                    });
-                    inputElement.addEventListener("blur", () => {
-                        if (inputElement.value === imgElement.parentElement.style.width.replace("px", "")) {
-                            return;
-                        }
-                        nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                        updateTransaction(protyle, nodeElement, html);
-                        window.scribli.menus.menu.remove();
-                        focusBlock(nodeElement);
-                    });
+                    bindDimension(element.querySelector("input"), true);
                 }
             },
                 genImageWidthMenu("25%", imgElement, protyle, id, nodeElement, html),
@@ -1278,19 +1503,7 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
                     type: "readonly",
                     label: `<div style="margin: 4px 0;" aria-label="${imgElement.parentElement.style.width ? imgElement.parentElement.style.width.replace("vw", "%").replace("calc(", "").replace(" - 8px)", "") : window.scribli.languages.default}" class="b3-tooltips b3-tooltips__n"><input style="box-sizing: border-box" value="${(imgElement.parentElement.style.width.indexOf("%") > -1 || imgElement.parentElement.style.width.endsWith("vw")) ? parseInt(imgElement.parentElement.style.width.replace("calc(", "")) : 0}" class="b3-slider fn__block" max="100" min="1" step="1" type="range"></div>`,
                     bind(element) {
-                        rangeElement = element.querySelector("input");
-                        rangeElement.addEventListener("input", () => {
-                            img3115(assetElement);
-                            imgElement.parentElement.style.width = `calc(${rangeElement.value}% - 8px)`;
-                            imgElement.style.height = "";
-                            rangeElement.parentElement.setAttribute("aria-label", `${rangeElement.value}%`);
-                        });
-                        rangeElement.addEventListener("change", () => {
-                            nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                            updateTransaction(protyle, nodeElement, html);
-                            window.scribli.menus.menu.remove();
-                            focusBlock(nodeElement);
-                        });
+                        bindPercent(element.querySelector("input"), true);
                     }
                 }, {
                     id: "separator_2",
@@ -1299,7 +1512,6 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
                 genImageWidthMenu(window.scribli.languages.default, imgElement, protyle, id, nodeElement, html),
             ]
         }).element);
-        let rangeHeightElement: HTMLInputElement;
         window.scribli.menus.menu.append(new MenuItem({
             id: "height",
             label: window.scribli.languages.height,
@@ -1309,24 +1521,7 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
                 type: "readonly",
                 label: `<div class="fn__flex"><input class="b3-text-field fn__flex-1" value="${imgElement.style.height.endsWith("px") ? parseInt(imgElement.style.height) : ""}" type="number" style="margin: 4px 8px 4px 0" placeholder="${window.scribli.languages.height}"><span class="fn__flex-center">px</span></div>`,
                 bind(element) {
-                    const inputElement = element.querySelector("input");
-                    inputElement.addEventListener("input", () => {
-                        rangeHeightElement.value = "0";
-                        rangeHeightElement.parentElement.setAttribute("aria-label", inputElement.value ? (inputElement.value + "px") : window.scribli.languages.default);
-
-                        imgElement.style.height = inputElement.value ? (inputElement.value + "px") : "";
-                        img3115(assetElement);
-                        imgElement.parentElement.style.width = "";
-                    });
-                    inputElement.addEventListener("blur", () => {
-                        if (inputElement.value === imgElement.style.height.replace("px", "")) {
-                            return;
-                        }
-                        nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                        updateTransaction(protyle, nodeElement, html);
-                        window.scribli.menus.menu.remove();
-                        focusBlock(nodeElement);
-                    });
+                    bindDimension(element.querySelector("input"), false);
                 }
             },
                 genImageHeightMenu("25%", imgElement, protyle, id, nodeElement, html),
@@ -1343,19 +1538,7 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
                     type: "readonly",
                     label: `<div style="margin: 4px 0;" aria-label="${imgElement.style.height ? imgElement.style.height.replace("vh", "%") : window.scribli.languages.default}" class="b3-tooltips b3-tooltips__n"><input style="box-sizing: border-box" value="${imgElement.style.height.endsWith("vh") ? parseInt(imgElement.style.height) : 0}" class="b3-slider fn__block" max="100" min="1" step="1" type="range"></div>`,
                     bind(element) {
-                        rangeHeightElement = element.querySelector("input");
-                        rangeHeightElement.addEventListener("input", () => {
-                            img3115(assetElement);
-                            imgElement.parentElement.style.width = "";
-                            imgElement.style.height = rangeHeightElement.value + "vh";
-                            rangeHeightElement.parentElement.setAttribute("aria-label", `${rangeHeightElement.value}%`);
-                        });
-                        rangeHeightElement.addEventListener("change", () => {
-                            nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                            updateTransaction(protyle, nodeElement, html);
-                            window.scribli.menus.menu.remove();
-                            focusBlock(nodeElement);
-                        });
+                        bindPercent(element.querySelector("input"), false);
                     }
                 }, {
                     id: "separator_2",
@@ -1406,29 +1589,44 @@ export const imgMenu = (protyle: IProtyle, range: Range, assetElement: HTMLEleme
             textElements[0].select();
         }
         window.scribli.menus.menu.removeCB = async () => {
-            const newSrc = textElements[0].value;
+            if (cancelled || !current()) return;
+            const values = Array.from(textElements).slice(0, 3).map(field => field.value.replace(/[\n\r\u2028\u2029]/g, ""));
+            let newSrc = values[0].trim();
+            if (!newSrc || (newSrc === src && title === values[1] && alt === values[2])) return;
             if (src !== newSrc && newSrc.startsWith("data:image/")) {
-                const base64Src = await base64ToURL([newSrc]);
-                imgElement.setAttribute("src", base64Src[0]);
-                imgElement.setAttribute("data-src", base64Src[0]);
-                assetElement.querySelector(".img__net")?.remove();
+                try {
+                    [newSrc] = await base64ToURL([newSrc]);
+                    if (!newSrc) throw new Error();
+                } catch {
+                    showMessage(window.scribli.languages.mdImageError, 4000, "error");
+                    return;
+                }
+                if (!current()) return;
             }
-
-            const ocrElement = window.scribli.menus.menu.element.querySelector('[data-type="ocr"]') as HTMLTextAreaElement;
-            if (ocrElement && ocrElement.dataset.ocrText !== ocrElement.value) {
-                fetchPost("/api/asset/setImageOCRText", {
-                    path: imgElement.getAttribute("src"),
-                    text: ocrElement.value
-                });
+            const before = nodeElement.outerHTML;
+            if (src !== newSrc) {
+                imgElement.setAttribute("src", newSrc);
+                imgElement.dataset.src = newSrc;
+                const net = assetElement.querySelector(".img__net");
+                if (newSrc.startsWith("assets/")) net?.remove();
+                else if (!net && window.scribli.config.editor.displayNetImgMark) {
+                    assetElement.querySelector(".protyle-action__drag")?.insertAdjacentHTML("afterend", '<span class="img__net"><svg><use xlink:href="#iconGlobe"></use></svg></span>');
+                }
             }
-            imgElement.setAttribute("alt", textElements[2].value.replace(/\n|\r\n|\r|\u2028|\u2029/g, ""));
+            if (title !== values[1]) {
+                imgElement.title = values[1];
+                titleElement.textContent = values[1];
+                mathRender(titleElement);
+            }
+            imgElement.alt = values[2];
             nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-            updateTransaction(protyle, nodeElement, html);
+            updateTransaction(protyle, nodeElement, before);
         };
     }
 };
 
-export const linkMenu = (protyle: IProtyle, linkElement: HTMLElement, focusText = false) => {
+export const linkMenu = (protyle: IProtyle, linkElement: HTMLElement, focusText = false,
+                         pending?: {html: string; links: HTMLElement[]}) => {
     window.scribli.menus.menu.remove();
     window.scribli.menus.menu.element.setAttribute("data-name", Constants.MENU_INLINE_A);
     const nodeElement = hasClosestBlock(linkElement);
@@ -1437,8 +1635,15 @@ export const linkMenu = (protyle: IProtyle, linkElement: HTMLElement, focusText 
     }
     hideTooltip();
     hideElements(["util", "toolbar", "hint"], protyle);
-    let html = nodeElement.outerHTML;
+    let html = pending?.html || nodeElement.outerHTML;
     const linkAddress = linkElement.getAttribute("data-href");
+    const originalType = linkElement.dataset.type;
+    const originalTitle = linkElement.dataset.title;
+    const originalText = linkElement.textContent;
+    const currentLink = () => linkElement.isConnected && linkElement.dataset.type === originalType &&
+        linkElement.getAttribute("data-href") === linkAddress && linkElement.dataset.title === originalTitle &&
+        linkElement.textContent === originalText;
+    let cancelled = false;
     let inputElements: NodeListOf<HTMLTextAreaElement>;
     if (!protyle.disabled) {
         window.scribli.menus.menu.append(new MenuItem({
@@ -1468,84 +1673,20 @@ style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" class="b3-text-fiel
             bind(element) {
                 element.style.maxWidth = "none";
                 inputElements = element.querySelectorAll("textarea");
+                [window.scribli.languages.link, window.scribli.languages.anchor, window.scribli.languages.title]
+                    .forEach((label, index) => inputElements[index].setAttribute("aria-label", label));
                 inputElements[0].value = Lute.UnEscapeHTMLStr(linkAddress) || "";
-                inputElements[0].addEventListener("keydown", (event) => {
-                    if ((event.key === "Enter" || event.key === "Escape") && !event.isComposing) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        window.scribli.menus.menu.remove();
-                    } else if (event.key === "Tab" && !event.isComposing) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        inputElements[1].focus();
-                    } else if (electronUndo(event)) {
-                        return;
-                    }
-                });
-
-                // 
                 let anchor = linkElement.textContent.replace(Constants.ZWSP, "");
                 if (!anchor && linkAddress) {
-                    anchor = decodeURIComponent(linkAddress.replace("https://", "").replace("http://", ""));
+                    anchor = linkAddress.replace(/^https?:\/\//, "");
+                    try { anchor = decodeURIComponent(anchor); } catch { /* Keep incomplete percent escapes as typed. */ }
                     if (anchor.length > Constants.SIZE_LINK_TEXT_MAX) {
                         anchor = anchor.substring(0, Constants.SIZE_LINK_TEXT_MAX) + "...";
                     }
-                    linkElement.innerHTML = Lute.EscapeHTMLStr(anchor);
                 }
                 inputElements[1].value = anchor;
-                inputElements[1].addEventListener("compositionend", () => {
-                    linkElement.innerHTML = Lute.EscapeHTMLStr(inputElements[1].value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "").trim() || "*");
-                });
-                inputElements[1].addEventListener("input", (event: KeyboardEvent) => {
-                    if (!event.isComposing) {
-                        // 
-                        linkElement.innerHTML = Lute.EscapeHTMLStr(inputElements[1].value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "").trim()) || "*";
-                    }
-                });
-                inputElements[1].addEventListener("keydown", (event) => {
-                    if ((event.key === "Enter" || event.key === "Escape") && !event.isComposing) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        window.scribli.menus.menu.remove();
-                    } else if (event.key === "Tab" && !event.isComposing) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        if (event.shiftKey) {
-                            inputElements[0].focus();
-                        } else {
-                            inputElements[2].focus();
-                        }
-                    } else if (electronUndo(event)) {
-                        return;
-                    }
-                });
-
                 inputElements[2].value = Lute.UnEscapeHTMLStr(linkElement.getAttribute("data-title") || "");
-                inputElements[2].addEventListener("keydown", (event) => {
-                    if ((event.key === "Enter" || event.key === "Escape") && !event.isComposing) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        window.scribli.menus.menu.remove();
-                    } else if (event.key === "Tab" && event.shiftKey && !event.isComposing) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        inputElements[1].focus();
-                    } else if (electronUndo(event)) {
-                        return;
-                    }
-                });
-
-                element.addEventListener("click", (event) => {
-                    let target = event.target as HTMLElement;
-                    while (target) {
-                        if (target.dataset.action === "copy") {
-                            writeText((target.parentElement.nextElementSibling as HTMLTextAreaElement).value);
-                            showMessage(window.scribli.languages.copied);
-                            break;
-                        }
-                        target = target.parentElement;
-                    }
-                });
+                bindMediaFields(element, inputElements, () => { cancelled = true; });
             }
         }).element);
         window.scribli.menus.menu.append(new MenuItem({id: "separator_1", type: "separator"}).element);
@@ -1613,6 +1754,8 @@ style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" class="b3-text-fiel
                 label: `${window.scribli.languages.turnInto} <b>${window.scribli.languages.ref}</b>`,
                 icon: "iconTurnInto",
                 click() {
+                    if (protyle.disabled || !currentLink()) return;
+                    html = nodeElement.outerHTML;
                     linkElement.setAttribute("data-subtype", "s");
                     const types = linkElement.getAttribute("data-type").split(" ");
                     types.push("block-ref");
@@ -1685,13 +1828,40 @@ style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" class="b3-text-fiel
         inputElements[0].select();
     }
     window.scribli.menus.menu.removeCB = () => {
+        if (!currentLink()) return;
+        const restore = window.scribli.menus.menu.element.contains(document.activeElement);
+        if (pending && (cancelled || protyle.disabled || !inputElements[0].value.trim())) {
+            for (const link of pending.links) {
+                if (!nodeElement.contains(link)) continue;
+                removeInlineType(link, "a", protyle.toolbar.range);
+            }
+            return;
+        }
+        if (protyle.disabled) return;
+        if (cancelled || !Array.from(inputElements).some(field => field.value !== field.defaultValue)) {
+            if (restore) {
+                protyle.toolbar.range.selectNodeContents(linkElement);
+                protyle.toolbar.range.collapse(false);
+                focusByRange(protyle.toolbar.range);
+            }
+            return;
+        }
+        if (!pending) html = nodeElement.outerHTML;
+        if (inputElements[1].value !== inputElements[1].defaultValue) {
+            linkElement.textContent = inputElements[1].value.replace(/[\n\r\u2028\u2029]/g, "").trim() || "*";
+        }
         if (inputElements[2].value) {
             linkElement.setAttribute("data-title", Lute.EscapeHTMLStr(inputElements[2].value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "")));
         } else {
             linkElement.removeAttribute("data-title");
         }
-        if (linkElement.getAttribute("data-type").indexOf("a") > -1) {
+        if (linkElement.getAttribute("data-type").split(" ").includes("a")) {
             linkElement.setAttribute("data-href", Lute.EscapeHTMLStr(inputElements[0].value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "")));
+            pending?.links.forEach(link => {
+                if (link === linkElement || !nodeElement.contains(link)) return;
+                link.dataset.href = linkElement.dataset.href;
+                if (linkElement.dataset.title) link.dataset.title = linkElement.dataset.title;
+            });
         } else {
             linkElement.removeAttribute("data-href");
         }
@@ -1699,7 +1869,7 @@ style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" class="b3-text-fiel
             linkElement.textContent = "*";
         }
         const currentRange = getSelection().rangeCount === 0 ? undefined : getSelection().getRangeAt(0);
-        if (currentRange && !protyle.element.contains(currentRange.startContainer)) {
+        if (restore || (currentRange && !protyle.element.contains(currentRange.startContainer))) {
             protyle.toolbar.range.selectNodeContents(linkElement);
             protyle.toolbar.range.collapse(false);
             focusByRange(protyle.toolbar.range);
@@ -1717,69 +1887,112 @@ style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"}" class="b3-text-fiel
 export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
     window.scribli.menus.menu.remove();
     const nodeElement = hasClosestBlock(tagElement);
-    if (!nodeElement) {
+    if (!nodeElement || protyle.disabled) {
         return;
     }
     hideElements(["util", "toolbar", "hint"], protyle);
     let inputElement: HTMLInputElement;
-    const oldHTML = nodeElement.outerHTML;
+    let listElement: HTMLElement;
+    let cancelled = false;
+    const original = tagElement.textContent.replace(Constants.ZWSP, "");
+    const editable = () => !protyle.disabled && tagElement.isConnected && nodeElement.contains(tagElement) &&
+        tagElement.textContent.replace(Constants.ZWSP, "") === original;
     window.scribli.menus.menu.removeCB = () => {
-        tagElement.innerHTML = Constants.ZWSP + Lute.EscapeHTMLStr(inputElement.value || "");
-        if (!inputElement.value) {
-            tagElement.insertAdjacentHTML("afterend", "<wbr>");
-            tagElement.remove();
-            focusByWbr(nodeElement, protyle.toolbar.range);
-        } else {
+        dismissTagList(listElement);
+        if (!editable()) return;
+        const value = inputElement.value.trim();
+        const oldHTML = nodeElement.outerHTML;
+        if (!cancelled && value && value !== original) {
+            tagElement.textContent = Constants.ZWSP + value;
+            nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
+            updateTransaction(protyle, nodeElement, oldHTML);
+        }
+        if (document.activeElement === inputElement) {
             protyle.toolbar.range.selectNodeContents(tagElement);
             protyle.toolbar.range.collapse(false);
             focusByRange(protyle.toolbar.range);
         }
-        if (nodeElement.outerHTML !== oldHTML) {
-            nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-            updateTransaction(protyle, nodeElement, oldHTML);
-        }
     };
     window.scribli.menus.menu.element.setAttribute("data-name", Constants.MENU_INLINE_TAG);
+    window.scribli.menus.menu.element.style.width = "min(280px, calc(100vw - 16px))";
     window.scribli.menus.menu.append(new MenuItem({
         id: "tag",
         iconHTML: "",
         type: "readonly",
         label: `<input ${Constants.ATTRIBUTE_MENU_KEYMAP}="true" class="b3-text-field fn__block" style="margin: 4px 0" placeholder="${window.scribli.languages.tag}">
-<div class="fn__none b3-list fn__flex-1 b3-list--background protyle-hint" style="position: fixed"></div>`,
+<div role="alert" class="ft__error ft__breakword" style="white-space:normal"></div>
+<div role="listbox" class="fn__none b3-list b3-list--background" style="max-height:25vh;overflow:auto"></div>`,
         bind(element) {
-            const listElement = element.querySelector(".b3-list") as HTMLElement;
+            listElement = element.querySelector(".b3-list") as HTMLElement;
+            const alert = element.querySelector('[role="alert"]');
+            listElement.id = `tag-options-${Lute.NewNodeID()}`;
             inputElement = element.querySelector("input");
-            inputElement.value = tagElement.textContent.replace(Constants.ZWSP, "");
-            inputElement.addEventListener("compositionend", () => {
-                genTagList(listElement, inputElement.value.trim());
-                setPosition(listElement, inputElementRect.right + 8, inputElementRect[isMobile() ? "bottom" : "top"], inputElementRect.height);
-            });
+            inputElement.value = original;
+            inputElement.setAttribute("aria-label", window.scribli.languages.tag);
+            inputElement.setAttribute("role", "combobox");
+            inputElement.setAttribute("aria-autocomplete", "list");
+            inputElement.setAttribute("aria-controls", listElement.id);
+            inputElement.setAttribute("aria-expanded", "false");
+            const sync = () => {
+                const open = !listElement.classList.contains("fn__none");
+                inputElement.setAttribute("aria-expanded", String(open));
+                inputElement.removeAttribute("aria-activedescendant");
+                if (!open) return;
+                listElement.querySelectorAll<HTMLElement>(".b3-list-item").forEach((option, index) => {
+                    option.id = `${listElement.id}-${index}`;
+                    option.setAttribute("role", "option");
+                    const selected = option.classList.contains("b3-list-item--focus");
+                    option.setAttribute("aria-selected", String(selected));
+                    if (selected) inputElement.setAttribute("aria-activedescendant", option.id);
+                });
+            };
+            const search = () => {
+                alert.textContent = "";
+                genTagList(listElement, inputElement.value.trim(), failed => {
+                    if (failed) alert.textContent = window.scribli.languages.tagLookupFailed;
+                    sync();
+                    if (inputElement.isConnected) {
+                        const menu = window.scribli.menus.menu;
+                        // Measure the expanded list, not the height left over from the previous search.
+                        (menu.element.lastElementChild as HTMLElement).style.maxHeight = "";
+                        menu.resetPosition();
+                    }
+                });
+                sync();
+            };
+            const choose = (option?: HTMLElement) => {
+                if (option) inputElement.value = (option.dataset.type === "new" ? option.querySelector("mark") : option).textContent.trim();
+                dismissTagList(listElement);
+                sync();
+                inputElement.focus();
+            };
+            inputElement.addEventListener("compositionend", search);
             inputElement.addEventListener("input", (event: KeyboardEvent) => {
-                if (!event.isComposing) {
-                    listElement.classList.remove("fn__none");
-                    genTagList(listElement, inputElement.value.trim());
-                    setPosition(listElement, inputElementRect.right + 8, inputElementRect[isMobile() ? "bottom" : "top"], inputElementRect.height);
-                }
+                if (!event.isComposing) search();
             });
             inputElement.addEventListener("keydown", (event) => {
-                if (event.isComposing) {
-                    return;
-                }
+                if (event.isComposing) return;
+                if (!["Enter", "Escape", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
                 if (!listElement.classList.contains("fn__none")) {
-                    upDownHint(listElement, event);
-                    if (event.key === "Enter" || event.key === "Escape") {
-                        listElement.classList.add("fn__none");
+                    if (event.key === "Escape") choose();
+                    else if (event.key === "Enter") {
+                        const option = listElement.querySelector<HTMLElement>(".b3-list-item--focus");
+                        if (option) choose(option);
+                    } else {
+                        upDownHint(listElement, event);
+                        sync();
                     }
-                    if (event.key === "Enter") {
-                        const currentElement = listElement.querySelector(".b3-list-item--focus") as HTMLElement;
-                        inputElement.value = currentElement.dataset.type === "new" ? currentElement.querySelector("mark").textContent.trim() : currentElement.textContent.trim();
-                    }
-                    event.stopPropagation();
                     return;
                 }
-                if (event.key === "Escape") {
-                    window.scribli.menus.menu.removeCB = null;
+                if (event.key.startsWith("Arrow")) return search();
+                if (event.key === "Enter" && !inputElement.value.trim()) {
+                    alert.textContent = window.scribli.languages._kernel[114];
+                    return;
                 }
+                cancelled = event.key === "Escape";
+                window.scribli.menus.menu.remove();
             });
             listElement.addEventListener("click", (event) => {
                 const target = event.target as HTMLElement;
@@ -1787,8 +2000,8 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
                 if (!listItemElement) {
                     return;
                 }
-                inputElement.value = listItemElement.dataset.type === "new" ? listItemElement.querySelector("mark").textContent.trim() : listItemElement.textContent.trim();
-                listElement.classList.add("fn__none");
+                event.stopPropagation();
+                choose(listItemElement);
             });
         }
     }).element);
@@ -1800,7 +2013,8 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
         accelerator: window.scribli.languages.click,
         icon: "iconSearch",
         click() {
-            openGlobalSearch(protyle.app, `#${tagElement.textContent}#`, false, {method: 0});
+            cancelled = true;
+            openGlobalSearch(protyle.app, `#${original}#`, false, {method: 0});
         }
     }).element);
     window.scribli.menus.menu.append(new MenuItem({
@@ -1808,9 +2022,10 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
         label: window.scribli.languages.rename,
         icon: "iconEdit",
         click() {
-            const tagName = tagElement.textContent.replace(Constants.ZWSP, "");
+            cancelled = true;
+            if (!editable()) return;
             window.scribli.menus.menu.remove();
-            renameTag(tagName);
+            renameTag(original);
         }
     }).element);
     window.scribli.menus.menu.append(new MenuItem({id: "separator_2", type: "separator"}).element);
@@ -1819,6 +2034,8 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
         label: `${window.scribli.languages.turnInto} <b>${window.scribli.languages.text}</b>`,
         icon: "iconTurnInto",
         click() {
+            cancelled = true;
+            if (!editable()) return;
             protyle.toolbar.range.setStart(tagElement.firstChild, 0);
             protyle.toolbar.range.setEnd(tagElement.lastChild, tagElement.lastChild.textContent.length);
             protyle.toolbar.setInlineMark(protyle, "tag", "range");
@@ -1830,6 +2047,7 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
         icon: "iconCopy",
         click() {
             const range = document.createRange();
+            cancelled = true;
             range.selectNode(tagElement);
             focusByRange(range);
             document.execCommand("copy");
@@ -1841,6 +2059,8 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
         icon: "iconCut",
         click() {
             const range = document.createRange();
+            cancelled = true;
+            if (!editable()) return;
             range.selectNode(tagElement);
             focusByRange(range);
             document.execCommand("cut");
@@ -1851,6 +2071,9 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
         icon: "iconTrashcan",
         label: window.scribli.languages.remove,
         click() {
+            cancelled = true;
+            if (!editable()) return;
+            const oldHTML = nodeElement.outerHTML;
             tagElement.insertAdjacentHTML("afterend", "<wbr>");
             tagElement.remove();
             nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
@@ -1880,7 +2103,6 @@ export const tagMenu = (protyle: IProtyle, tagElement: HTMLElement) => {
     const popoverElement = hasTopClosestByClassName(protyle.element, "block__popover", true);
     window.scribli.menus.menu.element.setAttribute("data-from", popoverElement ? popoverElement.dataset.level + "popover" : "app");
     inputElement.select();
-    const inputElementRect = inputElement.getBoundingClientRect();
 };
 
 export const inlineMathMenu = (protyle: IProtyle, element: Element) => {
@@ -1953,10 +2175,11 @@ const genImageWidthMenu = (label: string, imgElement: HTMLElement, protyle: IPro
 
 const genImageHeightMenu = (label: string, imgElement: HTMLElement, protyle: IProtyle, id: string, nodeElement: HTMLElement, html: string) => {
     return {
-        id: label === window.scribli.languages.default ? "default" : "width_" + label,
+        id: label === window.scribli.languages.default ? "default" : "height_" + label,
         iconHTML: "",
         label,
         click() {
+            if (protyle.disabled || !nodeElement.contains(imgElement)) return;
             nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
             imgElement.style.height = label === window.scribli.languages.default ? "" : parseInt(label) + "vh";
             img3115(imgElement.parentElement.parentElement);
@@ -1967,26 +2190,49 @@ const genImageHeightMenu = (label: string, imgElement: HTMLElement, protyle: IPr
     };
 };
 
-export const iframeMenu = (protyle: IProtyle, nodeElement: Element) => {
-    const iframeElement = nodeElement.querySelector("iframe");
-    let html = nodeElement.outerHTML;
-    const subMenus: IMenu[] = [{
+const mediaSource = (protyle: IProtyle, nodeElement: Element, media: Element): IMenu => {
+    let source = media.getAttribute("src") || "";
+    return {
         id: "asset",
         iconHTML: "",
         type: "readonly",
-        label: `<textarea spellcheck="false" rows="1" class="b3-text-field fn__block" placeholder="${window.scribli.languages.link}" style="margin: 4px 0">${iframeElement.getAttribute("src") || ""}</textarea>`,
+        label: `<textarea spellcheck="false" rows="1" class="b3-text-field fn__block" aria-label="${window.scribli.languages.link}" placeholder="${window.scribli.languages.link}" style="margin: 4px 0"></textarea>`,
         bind(element) {
             element.style.maxWidth = "none";
-            element.querySelector("textarea").addEventListener("change", (event) => {
-                const value = (event.target as HTMLTextAreaElement).value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "").trim();
-                iframeElement.setAttribute("src", value);
-
-                updateTransaction(protyle, nodeElement, html);
-                html = nodeElement.outerHTML;
+            const field = element.querySelector("textarea");
+            field.value = source;
+            const apply = () => {
+                const value = field.value.replace(/[\n\r\u2028\u2029]/g, "").trim();
+                if (protyle.disabled || !media.isConnected || !nodeElement.contains(media) ||
+                    (media.getAttribute("src") || "") !== source || !value || value === source) {
+                    field.value = source;
+                    return;
+                }
+                const before = nodeElement.outerHTML;
+                media.setAttribute("src", value);
+                source = field.value = value;
+                updateTransaction(protyle, nodeElement, before);
+            };
+            field.addEventListener("keydown", event => {
+                if (event.isComposing || !["Escape", "Enter"].includes(event.key)) return;
+                event.preventDefault();
                 event.stopPropagation();
+                if (event.key === "Escape") field.value = source;
+                else apply();
+                window.scribli.menus.menu.remove();
+                if (nodeElement.isConnected) focusBlock(nodeElement);
+            });
+            field.addEventListener("change", event => {
+                event.stopPropagation();
+                apply();
             });
         }
-    }];
+    };
+};
+
+export const iframeMenu = (protyle: IProtyle, nodeElement: Element) => {
+    const iframeElement = nodeElement.querySelector("iframe");
+    const subMenus: IMenu[] = [mediaSource(protyle, nodeElement, iframeElement)];
     const iframeSrc = iframeElement.getAttribute("src");
     if (iframeSrc) {
         subMenus.push({
@@ -1998,25 +2244,48 @@ export const iframeMenu = (protyle: IProtyle, nodeElement: Element) => {
 };
 
 export const videoMenu = (protyle: IProtyle, nodeElement: Element, type: string) => {
-    const videoElement = nodeElement.querySelector(type === "NodeVideo" ? "video" : "audio");
-    let html = nodeElement.outerHTML;
-    const subMenus: IMenu[] = [{
-        id: "asset",
-        iconHTML: "",
-        type: "readonly",
-        label: `<textarea spellcheck="false" rows="1" style="margin: 4px 0" class="b3-text-field fn__block" placeholder="${window.scribli.languages.link}">${videoElement.getAttribute("src")}</textarea>`,
-        bind(element) {
-            element.style.maxWidth = "none";
-            element.querySelector("textarea").addEventListener("change", (event) => {
-                videoElement.setAttribute("src", (event.target as HTMLTextAreaElement).value.replace(/\n|\r\n|\r|\u2028|\u2029/g, "").trim());
-                updateTransaction(protyle, nodeElement, html);
-                html = nodeElement.outerHTML;
-                event.stopPropagation();
-            });
-        }
-    }];
+    const videoElement = nodeElement.querySelector<HTMLMediaElement>(type === "NodeVideo" ? "video" : "audio");
+    if (!videoElement) return [];
+    const subMenus: IMenu[] = protyle.disabled ? [] : [mediaSource(protyle, nodeElement, videoElement)];
     const src = videoElement.getAttribute("src");
-    if (src && src.startsWith("assets/")) {
+    if (src && !videoElement.error) {
+        const play = videoElement.paused;
+        subMenus.push({
+            id: play ? "playMedia" : "pauseMedia",
+            icon: play ? "iconPlay" : "iconPause",
+            label: play ? window.scribli.languages.playMedia : window.scribli.languages.pauseMedia,
+            click() {
+                if (videoElement.getAttribute("src") !== src) return;
+                setMediaPlaying(videoElement, play);
+                videoElement.focus();
+            }
+        });
+    }
+    if (src) {
+        subMenus.push({
+            id: "copyMediaSource",
+            icon: "iconCopy",
+            label: window.scribli.languages.copy + " " + window.scribli.languages.link,
+            async click() {
+                const ok = await writeTextChecked(src);
+                if (ok) showMessage(window.scribli.languages.copied, 2000);
+                else showMessage(window.scribli.languages.clipboardWriteFailed, 4000, "error");
+            }
+        });
+    }
+    if (videoElement.error && src) {
+        subMenus.push({
+            id: "retryMedia",
+            icon: "iconRefresh",
+            label: window.scribli.languages.retry,
+            click() {
+                if (!videoElement.isConnected || videoElement.getAttribute("src") !== src) return;
+                videoElement.load();
+                videoElement.focus();
+            }
+        });
+    }
+    if (!protyle.disabled && src?.startsWith("assets/")) {
         subMenus.push({
             type: "separator"
         });
@@ -2025,7 +2294,7 @@ export const videoMenu = (protyle: IProtyle, nodeElement: Element, type: string)
             label: window.scribli.languages.rename,
             icon: "iconEdit",
             click() {
-                renameAsset(src);
+                if (!protyle.disabled && videoElement.isConnected) renameAsset(src);
             }
         });
     }
@@ -2052,6 +2321,7 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             id: "cancelMerged",
             label: window.scribli.languages.cancelMerged,
             click: () => {
+                if (protyle.disabled || window.scribli.config.readonly || !protyle.wysiwyg.element.contains(cellElement)) return;
                 const oldHTML = nodeElement.outerHTML;
                 let rowSpan = cellElement.rowSpan;
                 let currentRowElement: Element = cellElement.parentElement;
@@ -2072,34 +2342,19 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
                 cellElement.removeAttribute("colspan");
                 cellElement.removeAttribute("rowspan");
                 if (cellElement.tagName === "TH") {
-                    let prueTrElement: HTMLElement;
-                    Array.from(nodeElement.querySelectorAll("thead tr")).find((item: HTMLElement) => {
-                        prueTrElement = item;
-                        Array.from(item.children).forEach((cellElement: HTMLTableCellElement) => {
-                            if (cellElement.rowSpan !== 1 || cellElement.classList.contains("fn__none")) {
-                                prueTrElement = undefined;
-                            }
-                        });
-                        if (prueTrElement) {
-                            return true;
+                    const table = cellElement.closest("table");
+                    const head = table.tHead;
+                    // Keep only rows still joined to the header by a vertical span.
+                    let keep = 1;
+                    for (let i = 0; i < keep && i < head.rows.length; i++) {
+                        for (const cell of Array.from(head.rows[i].cells)) {
+                            if (!cell.classList.contains("fn__none")) keep = Math.max(keep, i + cell.rowSpan);
                         }
-                    });
-                    if (prueTrElement) {
-                        const tbodyElement = nodeElement.querySelector("tbody");
-                        const theadElement = nodeElement.querySelector("thead");
-                        while (prueTrElement !== theadElement.lastElementChild) {
-                            theadElement.lastElementChild.querySelectorAll("th").forEach(item => {
-                                const td = document.createElement("td");
-                                Array.from(item.attributes).forEach(attr => {
-                                    td.setAttribute(attr.name, attr.value);
-                                });
-                                while (item.firstChild) {
-                                    td.appendChild(item.firstChild);
-                                }
-                                item.replaceWith(td);
-                            });
-                            tbodyElement.insertAdjacentElement("afterbegin", theadElement.lastElementChild);
-                        }
+                    }
+                    while (head.rows.length > keep) {
+                        const row = head.lastElementChild;
+                        changeRowCells(row, "td");
+                        (table.tBodies[0] || table.createTBody()).prepend(row);
                     }
                 }
                 focusByRange(range);
@@ -2108,11 +2363,12 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
         });
     }
     const thMatchElement = nodeElement.querySelectorAll("col")[colIndex];
-    if (thMatchElement.style.width || thMatchElement.style.minWidth !== "60px") {
+    if (thMatchElement && (thMatchElement.style.width || thMatchElement.style.minWidth !== "60px")) {
         otherMenus.push({
             id: "useDefaultWidth",
             label: window.scribli.languages.useDefaultWidth,
             click: () => {
+                if (protyle.disabled || window.scribli.config.readonly || !protyle.wysiwyg.element.contains(thMatchElement)) return;
                 const html = nodeElement.outerHTML;
                 thMatchElement.style.width = "";
                 thMatchElement.style.minWidth = "60px";
@@ -2135,12 +2391,13 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             }
         });
     }
-    const isPinHead = nodeElement.getAttribute("custom-pinthead");
+    const isPinHead = nodeElement.getAttribute("custom-pinthead") === "true";
     otherMenus.push({
         id: isPinHead ? "unpinTableHead" : "pinTableHead",
         icon: isPinHead ? "iconUnpin" : "iconPin",
         label: isPinHead ? window.scribli.languages.unpinTableHead : window.scribli.languages.pinTableHead,
         click: () => {
+            if (protyle.disabled || window.scribli.config.readonly || !protyle.wysiwyg.element.contains(nodeElement)) return;
             const html = nodeElement.outerHTML;
             if (isPinHead) {
                 nodeElement.removeAttribute("custom-pinthead");
@@ -2151,6 +2408,7 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
         }
     });
     otherMenus.push({
+        id: "tableCaption",
         icon: "iconHeadings",
         label: window.scribli.languages.title,
         click: () => {
@@ -2199,57 +2457,15 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
         type: "separator"
     });
     const tableElement = nodeElement.querySelector("table");
-    const hasNone = cellElement.parentElement.querySelector(".fn__none");
-    let hasColSpan = false;
-    let hasRowSpan = false;
-    Array.from(cellElement.parentElement.children).forEach((item: HTMLTableCellElement) => {
-        if (item.colSpan > 1) {
-            hasColSpan = true;
-        }
-        if (item.rowSpan > 1) {
-            hasRowSpan = true;
-        }
-    });
-    let previousHasNone: false | Element = false;
-    let previousHasColSpan = false;
-    let previousHasRowSpan = false;
-    let previousRowElement = cellElement.parentElement.previousElementSibling;
-    if (!previousRowElement && cellElement.parentElement.parentElement.tagName === "TBODY") {
-        previousRowElement = tableElement.querySelector("thead").lastElementChild;
-    }
-    if (previousRowElement) {
-        previousHasNone = previousRowElement.querySelector(".fn__none");
-        Array.from(previousRowElement.children).forEach((item: HTMLTableCellElement) => {
-            if (item.colSpan > 1) {
-                previousHasColSpan = true;
-            }
-            if (item.rowSpan > 1) {
-                previousHasRowSpan = true;
-            }
-        });
-    }
-    let nextHasNone: false | Element = false;
-    let nextHasColSpan = false;
-    let nextHasRowSpan = false;
+    const removableRow = rowElement.parentElement.tagName !== "THEAD" && independentTableRow(rowElement);
     let nextRowElement = cellElement.parentElement.nextElementSibling;
     if (!nextRowElement && cellElement.parentElement.parentElement.tagName === "THEAD") {
         nextRowElement = tableElement.querySelector("tbody")?.firstElementChild;
     }
-    if (nextRowElement) {
-        nextHasNone = nextRowElement.querySelector(".fn__none");
-        Array.from(nextRowElement.children).forEach((item: HTMLTableCellElement) => {
-            if (item.colSpan > 1) {
-                nextHasColSpan = true;
-            }
-            if (item.rowSpan > 1) {
-                nextHasRowSpan = true;
-            }
-        });
-    }
     let colIsPure = true;
     Array.from(tableElement.rows).find(item => {
         const cellElement = item.cells[colIndex];
-        if (cellElement.classList.contains("fn__none") || cellElement.colSpan > 1 || cellElement.rowSpan > 1) {
+        if (!cellElement || cellElement.classList.contains("fn__none") || cellElement.colSpan > 1 || cellElement.rowSpan > 1) {
             colIsPure = false;
             return true;
         }
@@ -2271,52 +2487,48 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
         }
     });
     const insertMenus = [];
+    const bindCount = (insert: (count: number) => void) => (element: HTMLElement) => {
+        const input = element.querySelector("input");
+        input.required = true;
+        input.max = "1000";
+        input.setAttribute("aria-label", element.querySelector(".fn__flex").textContent.trim());
+        const apply = () => {
+            if (!input.checkValidity()) {
+                input.setAttribute("aria-invalid", "true");
+                input.focus();
+                input.reportValidity();
+                return;
+            }
+            insert(input.valueAsNumber);
+            window.scribli.menus.menu.remove();
+        };
+        input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
+        element.addEventListener("click", event => {
+            if (event.target !== input) apply();
+        });
+        input.addEventListener("keydown", event => {
+            if (event.key !== "Enter" || event.isComposing) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) apply();
+        });
+    };
     insertMenus.push({
         id: "insertRowAbove",
         icon: "iconBefore",
         label: `<div class="fn__flex" style="align-items: center;">${window.scribli.languages.insertRowBefore.replace("${x}", `<span class="fn__space"></span><input type="number" step="1" min="1" value="1" placeholder="${window.scribli.languages.enterKey}" class="b3-text-field b3-text-field--size"><span class="fn__space"></span>`)}
 </div>`,
         accelerator: window.scribli.config.keymap.editor.table.insertRowAbove.custom,
-        bind(element: HTMLElement) {
-            const inputElement = element.querySelector("input");
-            element.addEventListener("click", () => {
-                if (document.activeElement === inputElement) {
-                    return;
-                }
-                insertRowAbove(protyle, range, cellElement, nodeElement, parseInt(element.querySelector("input").value));
-                window.scribli.menus.menu.remove();
-            });
-            inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-                if (!event.isComposing && event.key === "Enter") {
-                    insertRowAbove(protyle, range, cellElement, nodeElement, parseInt(element.querySelector("input").value));
-                    window.scribli.menus.menu.remove();
-                }
-            });
-        }
+        bind: bindCount(count => insertRowAbove(protyle, range, cellElement, nodeElement, count)),
     });
-    if (!nextHasNone || (nextHasNone && !nextHasRowSpan && nextHasColSpan)) {
+    if (!nextRowElement || startsTableRow(nextRowElement)) {
         insertMenus.push({
             id: "insertRowBelow",
             icon: "iconAfter",
             label: `<div class="fn__flex" style="align-items: center;">${window.scribli.languages.insertRowAfter.replace("${x}", `<span class="fn__space"></span><input type="number" step="1" min="1" value="1" placeholder="${window.scribli.languages.enterKey}" class="b3-text-field b3-text-field--size"><span class="fn__space"></span>`)}
 </div>`,
             accelerator: window.scribli.config.keymap.editor.table.insertRowBelow.custom,
-            bind(element: HTMLElement) {
-                const inputElement = element.querySelector("input");
-                element.addEventListener("click", () => {
-                    if (document.activeElement === inputElement) {
-                        return;
-                    }
-                    insertRow(protyle, range, cellElement, nodeElement, parseInt(element.querySelector("input").value));
-                    window.scribli.menus.menu.remove();
-                });
-                inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-                    if (!event.isComposing && event.key === "Enter") {
-                        insertRow(protyle, range, cellElement, nodeElement, parseInt(element.querySelector("input").value));
-                        window.scribli.menus.menu.remove();
-                    }
-                });
-            }
+            bind: bindCount(count => insertRow(protyle, range, cellElement, nodeElement, count)),
         });
     }
     if (colIsPure || previousColIsPure) {
@@ -2326,22 +2538,7 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             label: `<div class="fn__flex" style="align-items: center;">${window.scribli.languages.insertColumnLeft1.replace("${x}", `<span class="fn__space"></span><input type="number" step="1" min="1" value="1" placeholder="${window.scribli.languages.enterKey}" class="b3-text-field b3-text-field--size"><span class="fn__space"></span>`)}
 </div>`,
             accelerator: window.scribli.config.keymap.editor.table.insertColumnLeft.custom,
-            bind(element: HTMLElement) {
-                const inputElement = element.querySelector("input");
-                element.addEventListener("click", () => {
-                    if (document.activeElement === inputElement) {
-                        return;
-                    }
-                    insertColumn(protyle, nodeElement, cellElement, "beforebegin", range, parseInt(element.querySelector("input").value));
-                    window.scribli.menus.menu.remove();
-                });
-                inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-                    if (!event.isComposing && event.key === "Enter") {
-                        insertColumn(protyle, nodeElement, cellElement, "beforebegin", range, parseInt(element.querySelector("input").value));
-                        window.scribli.menus.menu.remove();
-                    }
-                });
-            }
+            bind: bindCount(count => insertColumn(protyle, nodeElement, cellElement, "beforebegin", range, count)),
         });
     }
     if (colIsPure || nextColIsPure) {
@@ -2351,41 +2548,23 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             label: `<div class="fn__flex" style="align-items: center;">${window.scribli.languages.insertColumnRight1.replace("${x}", `<span class="fn__space"></span><input type="number" step="1" min="1" value="1" placeholder="${window.scribli.languages.enterKey}" class="b3-text-field b3-text-field--size"><span class="fn__space"></span>`)}
 </div>`,
             accelerator: window.scribli.config.keymap.editor.table.insertColumnRight.custom,
-            bind(element: HTMLElement) {
-                const inputElement = element.querySelector("input");
-                element.addEventListener("click", () => {
-                    if (document.activeElement === inputElement) {
-                        return;
-                    }
-                    insertColumn(protyle, nodeElement, cellElement, "afterend", range, parseInt(element.querySelector("input").value));
-                    window.scribli.menus.menu.remove();
-                });
-                inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-                    if (!event.isComposing && event.key === "Enter") {
-                        insertColumn(protyle, nodeElement, cellElement, "afterend", range, parseInt(element.querySelector("input").value));
-                        window.scribli.menus.menu.remove();
-                    }
-                });
-            }
+            bind: bindCount(count => insertColumn(protyle, nodeElement, cellElement, "afterend", range, count)),
         });
     }
     menus.push(...insertMenus);
     const other2Menus: IMenu[] = [];
-    if (((!hasNone || (hasNone && !hasRowSpan && hasColSpan)) &&
-            (!previousHasNone || (previousHasNone && !previousHasRowSpan && previousHasColSpan))) ||
-        ((!hasNone || (hasNone && !hasRowSpan && hasColSpan)) &&
-            (!nextHasNone || (nextHasNone && !nextHasRowSpan && nextHasColSpan))) ||
-        (colIsPure && previousColIsPure) ||
-        (colIsPure && nextColIsPure)
-    ) {
+    const up = canMoveTableRow(rowElement, -1);
+    const down = canMoveTableRow(rowElement, 1);
+    const left = colIsPure && previousColIsPure && cellElement.previousElementSibling;
+    const right = colIsPure && nextColIsPure && cellElement.nextElementSibling;
+    if (up || down || left || right) {
         other2Menus.push({
             id: "separator_2",
             type: "separator"
         });
     }
 
-    if ((!hasNone || (hasNone && !hasRowSpan && hasColSpan)) &&
-        (!previousHasNone || (previousHasNone && !previousHasRowSpan && previousHasColSpan))) {
+    if (up) {
         other2Menus.push({
             id: "moveToUp",
             icon: "iconUp",
@@ -2396,8 +2575,7 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             }
         });
     }
-    if ((!hasNone || (hasNone && !hasRowSpan && hasColSpan)) &&
-        (!nextHasNone || (nextHasNone && !nextHasRowSpan && nextHasColSpan))) {
+    if (down) {
         other2Menus.push({
             id: "moveToDown",
             icon: "iconDown",
@@ -2408,7 +2586,7 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             }
         });
     }
-    if (colIsPure && previousColIsPure) {
+    if (left) {
         other2Menus.push({
             id: "moveToLeft",
             icon: "iconLeft",
@@ -2419,7 +2597,7 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
             }
         });
     }
-    if (colIsPure && nextColIsPure) {
+    if (right) {
         other2Menus.push({
             id: "moveToRight",
             icon: "iconRight",
@@ -2431,15 +2609,13 @@ export const tableMenu = (protyle: IProtyle, nodeElement: Element, cellElement: 
         });
     }
     menus.push(...other2Menus);
-    if ((cellElement.parentElement.parentElement.tagName !== "THEAD" &&
-        ((!hasNone && !hasRowSpan) || (hasNone && !hasRowSpan && hasColSpan))) || colIsPure) {
+    if (removableRow || colIsPure) {
         menus.push({
             type: "separator"
         });
     }
     const removeMenus = [];
-    if (cellElement.parentElement.parentElement.tagName !== "THEAD" &&
-        ((!hasNone && !hasRowSpan) || (hasNone && !hasRowSpan && hasColSpan))) {
+    if (removableRow) {
         removeMenus.push({
             id: "deleteRow",
             icon: "iconDeleteRow",

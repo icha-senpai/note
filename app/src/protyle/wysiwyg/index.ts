@@ -66,7 +66,7 @@ import {copyPlainText, encodeBase64, isMac, isOnlyMeta, readClipboard} from "../
 import {MenuItem} from "../../menus/Menu";
 import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {onGet} from "../util/onGet";
-import {clearTableCell, getTableRangeHTML, isIncludeCell, setTableAlign, updateTableTitle} from "../util/table";
+import {clearTableCell, getTableRangeCells, getTableRangeHTML, isIncludeCell, selectedTableCells, setTableAlign, updateTableTitle} from "../util/table";
 import {countBlockWord, countSelectWord} from "../../layout/status";
 import {showMessage} from "../../dialog/message";
 import {getBacklinkHeadingMore, loadBreadcrumb} from "./renderBacklink";
@@ -92,6 +92,7 @@ import {openLink} from "../../editor/openLink";
 import {mathRender} from "../render/mathRender";
 import {editAssetItem} from "../render/av/asset";
 import {img3115} from "../../boot/compatibleVersion";
+import {setMediaPlaying} from "./commonHotkey";
 import {globalClickHideMenu} from "../../boot/globalEvent/click";
 import {hideTooltip} from "../../dialog/tooltip";
 import {openGalleryItemMenu} from "../render/av/gallery/util";
@@ -102,8 +103,69 @@ import {updateCalloutType} from "./callout";
 import {nbsp2space, removeZWJ} from "../util/normalizeText";
 import {setFold} from "../util/blockFold";
 import {BlockPanel} from "../../block/Panel";
+import {cancelPendingPopoverHide} from "../../block/popover";
 import {isEncryptedBox, parseScribliUriInfo} from "../../util/pathName";
 import {processScribliUri} from "../../util/uri";
+import {initColumnHandle} from "../../block/util";
+
+const foldedClipboardHTML = async (item: Element, notebook: string) => {
+    const id = item.getAttribute("data-node-id");
+    const heading = item.matches('[data-type="NodeHeading"][fold="1"]');
+    try {
+        const response = heading ?
+            await fetchSyncPost("/api/block/getHeadingChildrenDOM", {id, removeFoldAttr: false}) :
+            await fetchSyncPost("/api/block/getBlockDOM", {id, notebook});
+        const html = heading ? response.data : response.data?.dom;
+        if (response.code === 0 && typeof html === "string" && html.trim()) return html;
+    } catch {
+        // A failed read must never turn a folded cut into a partial copy.
+    }
+    showMessage(window.scribli.languages.clipboardSectionFailed, 6000, "error");
+    return "";
+};
+
+const needsFoldedHTML = (item: Element) => item.matches('[data-type="NodeHeading"][fold="1"]') ||
+    (!item.matches('[data-type="NodeBlockQueryEmbed"]') && !!item.querySelector('[data-type="NodeHeading"][fold="1"]'));
+
+const saveColumnWidths = (protyle: IProtyle, handle: HTMLElement, left: number, right: number,
+                          oldHTMLs: {prev: string, next: string}) => {
+    const previous = handle.previousElementSibling as HTMLElement;
+    const next = handle.nextElementSibling as HTMLElement;
+    const style = getComputedStyle(handle);
+    const count = handle.parentElement.querySelectorAll(":scope > [data-node-id]").length;
+    const gaps = (handle.offsetWidth + parseFloat(style.marginLeft) + parseFloat(style.marginRight)) * (count - 1);
+    const width = handle.parentElement.getBoundingClientRect().width - gaps;
+    if (width <= 0) return;
+    const updated = dayjs().format("YYYYMMDDHHmmss");
+    const children = [previous, next];
+    children.forEach((item, index) => {
+        const pct = Math.round((index ? right : left) / width * 100000) / 1000;
+        item.style.width = `calc(${pct}% - ${gaps * pct / 100}px)`;
+        item.style.flex = "none";
+        item.setAttribute("updated", updated);
+    });
+    handle.parentElement.querySelectorAll<HTMLElement>(":scope > .sb__resize").forEach(initColumnHandle);
+    transaction(protyle, children.map(item => ({action: "update", id: item.dataset.nodeId, data: item.outerHTML})),
+        children.map((item, index) => ({action: "update", id: item.dataset.nodeId, data: index ? oldHTMLs.next : oldHTMLs.prev})));
+};
+
+const resetColumnWidths = (protyle: IProtyle, handle: HTMLElement) => {
+    if (protyle.disabled) return;
+    const updates: IOperation[] = [];
+    const undo: IOperation[] = [];
+    handle.parentElement.querySelectorAll<HTMLElement>(":scope > [data-node-id]").forEach(item => {
+        if (!item.style.width && !item.style.flex) return;
+        const id = item.dataset.nodeId;
+        undo.push({action: "update", id, data: item.outerHTML});
+        item.style.width = "";
+        item.style.flex = "";
+        updates.push({action: "update", id, data: item.outerHTML});
+    });
+    if (updates.length) {
+        handle.parentElement.querySelectorAll<HTMLElement>(":scope > .sb__resize").forEach(initColumnHandle);
+        transaction(protyle, updates, undo);
+    }
+};
 
 export class WYSIWYG {
     public lastHTMLs: { [key: string]: string } = {};
@@ -278,6 +340,66 @@ export class WYSIWYG {
     }
 
     private bindCommonEvent(protyle: IProtyle) {
+        this.element.addEventListener("keydown", event => {
+            const handle = event.target as HTMLElement;
+            if (handle instanceof HTMLMediaElement && !event.ctrlKey && !event.metaKey && !event.altKey && event.key !== "Escape") {
+                // Inside contenteditable, Chromium may treat Space as text rather than playback.
+                event.stopImmediatePropagation();
+                if (event.defaultPrevented || !handle.controls) return;
+                if (event.key === " ") {
+                    event.preventDefault();
+                    if (event.repeat) return;
+                    setMediaPlaying(handle, handle.paused);
+                } else if (["ArrowLeft", "ArrowRight"].includes(event.key) && Number.isFinite(handle.duration)) {
+                    event.preventDefault();
+                    const delta = event.key === "ArrowLeft" ? -5 : 5;
+                    handle.currentTime = Math.max(0, Math.min(handle.duration, handle.currentTime + delta));
+                }
+                return;
+            }
+            if (handle.matches('[data-type="NodeMathBlock"], .render-node:not([data-type="NodeBlockQueryEmbed"]) > .protyle-icons > [role="button"]')) {
+                if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Escape") return;
+                event.stopImmediatePropagation();
+                if (event.key === "Tab") return;
+                event.preventDefault();
+                if (!event.repeat && ["Enter", " "].includes(event.key)) {
+                    if (handle.classList.contains("protyle-action__menu")) handle.click();
+                    else if (!protyle.disabled) protyle.toolbar.showRender(protyle, handle.closest(".render-node"));
+                }
+                return;
+            }
+            if (handle.matches(".code-block > .protyle-action > [role=button]")) {
+                if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Escape") return;
+                event.stopImmediatePropagation();
+                if (event.key === "Tab") return;
+                event.preventDefault();
+                if (!event.repeat && ["Enter", " "].includes(event.key) && handle.getAttribute("aria-disabled") !== "true") {
+                    if (handle.classList.contains("protyle-action__language")) protyle.toolbar.showCodeLanguage(protyle, [handle]);
+                    else handle.click();
+                }
+                return;
+            }
+            if (!handle.classList.contains("sb__resize")) return;
+            if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Escape") return;
+            event.stopImmediatePropagation();
+            if (event.key === "Tab") return;
+            event.preventDefault();
+            if (protyle.disabled || !handle.parentElement.clientWidth) return;
+            if (event.key === "Enter") {
+                resetColumnWidths(protyle, handle);
+                return;
+            }
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            const prev = handle.previousElementSibling;
+            const next = handle.nextElementSibling;
+            const left = prev.getBoundingClientRect().width;
+            const total = left + next.getBoundingClientRect().width;
+            if (total <= 40) return;
+            const rtl = getComputedStyle(handle.parentElement).direction === "rtl";
+            const delta = ((event.key === "ArrowRight") !== rtl ? 1 : -1) * (event.shiftKey ? 1 : 10);
+            const adjusted = Math.min(total - 20, Math.max(20, left + delta));
+            if (adjusted !== left) saveColumnWidths(protyle, handle, adjusted, total - adjusted, {prev: prev.outerHTML, next: next.outerHTML});
+        }, true);
         this.element.addEventListener("copy", async (event: ClipboardEvent & { target: HTMLElement }) => {
             window.scribli.ctrlIsPressed = false; // 
             // 
@@ -314,7 +436,7 @@ export class WYSIWYG {
             }
             let selectElements = Array.from(protyle.wysiwyg.element.querySelectorAll(".protyle-wysiwyg--select"));
             if (selectElements.length === 0 && range.toString() === "" && !range.cloneContents().querySelector("img") &&
-                !selectImgElement && !selectAVElement && !selectTableElement) {
+                !selectImgElement && !selectAVElement && !selectTableElement && !selectTableRange) {
                 nodeElement.classList.add("protyle-wysiwyg--select");
                 countBlockWord([nodeElement.getAttribute("data-node-id")]);
                 selectElements = [nodeElement];
@@ -344,20 +466,10 @@ export class WYSIWYG {
                         html += getTextStar(item) + "\n\n";
                     } else {
                         let itemHTML = "";
-                        if (item.getAttribute("data-type") === "NodeHeading" && item.getAttribute("fold") === "1") {
+                        if (needsFoldedHTML(item)) {
                             needClipboardWrite = true;
-                            const response = await fetchSyncPost("/api/block/getHeadingChildrenDOM", {
-                                id: item.getAttribute("data-node-id"),
-                                removeFoldAttr: false
-                            });
-                            itemHTML = response.data;
-                        } else if (item.getAttribute("data-type") !== "NodeBlockQueryEmbed" && item.querySelector('[data-type="NodeHeading"][fold="1"]')) {
-                            needClipboardWrite = true;
-                            const response = await fetchSyncPost("/api/block/getBlockDOM", {
-                                id: item.getAttribute("data-node-id"),
-                                notebook: protyle.notebookId,
-                            });
-                            itemHTML = response.data.dom;
+                            itemHTML = await foldedClipboardHTML(item, protyle.notebookId);
+                            if (!itemHTML) return;
                         } else {
                             itemHTML = removeEmbed(item);
                         }
@@ -417,29 +529,10 @@ export class WYSIWYG {
                     html = html.substring(0, html.length - 1) + "]";
                 }
             } else if (selectTableElement) {
-                const scrollLeft = nodeElement.firstElementChild.scrollLeft;
-                const scrollTop = nodeElement.querySelector("table").scrollTop;
-                const tableSelectElement = nodeElement.querySelector(".table__select") as HTMLElement;
                 const tableElement = nodeElement.querySelector("table");
-                let startCell: HTMLElement = null;
-                let endCell: HTMLElement = null;
-                const allCells = Array.from(tableElement.querySelectorAll("th, td")) as HTMLElement[];
-                allCells.forEach((item: HTMLTableCellElement) => {
-                    if (item.classList.contains("fn__none")) {
-                        return;
-                    }
-                    if (isIncludeCell({tableSelectElement, scrollLeft, scrollTop, item})) {
-                        if (!startCell) {
-                            startCell = item;
-                        }
-                        endCell = item;
-                    }
-                });
-                if (startCell && endCell) {
-                    html = getTableRangeHTML(tableElement, startCell, endCell);
-                } else {
-                    html = "<table></table>";
-                }
+                const cells = selectedTableCells(nodeElement);
+                if (!cells.length) return;
+                html = getTableRangeHTML(tableElement, cells[0], cells[cells.length - 1], cells);
                 textPlain = protyle.lute.HTML2Md(html);
             } else if (selectTableRange) {
                 const tableElement = tableRangeElement.querySelector("table");
@@ -553,7 +646,7 @@ export class WYSIWYG {
                             ["text/html"]: textHTML,
                         })]);
                     } catch (e) {
-                        console.log("Copy write clipboard error:", e);
+                        showMessage(window.scribli.languages.clipboardWriteFailed, 6000, "error");
                     }
                 }
             }
@@ -820,22 +913,24 @@ export class WYSIWYG {
                 const sbWidth = sbElement.clientWidth;
                 const oldLeftWidth = previousElement.getBoundingClientRect().width;
                 const oldRightWidth = nextElement.getBoundingClientRect().width;
-                const handleStyle = getComputedStyle(target);
-                const gapPx = target.offsetWidth + parseFloat(handleStyle.marginLeft) + parseFloat(handleStyle.marginRight);
                 const minWidth = 20;
+                if (oldLeftWidth + oldRightWidth <= minWidth * 2) return;
+                const direction = getComputedStyle(sbElement).direction === "rtl" ? -1 : 1;
+                const previousStyle = previousElement.getAttribute("style");
+                const nextStyle = nextElement.getAttribute("style");
                 // @ts-ignore
                 previousElement.style.webkitUserModify = "read-only";
                 // @ts-ignore
                 nextElement.style.webkitUserModify = "read-only";
                 const sbChildren = Array.from(sbElement.querySelectorAll(":scope > [data-node-id]")) as HTMLElement[];
-                const gapHalve = gapPx / 2 + 1;
-                const tips: { el: HTMLElement, child: HTMLElement }[] = [];
+                const tips: { el: HTMLElement, child: HTMLElement, position: string }[] = [];
                 sbChildren.forEach(child => {
+                    const position = child.style.position;
                     child.style.position = "relative";
                     const tip = document.createElement("span");
                     tip.className = "sb__resize-tip protyle-icon protyle-icon--first protyle-icon--last";
                     child.appendChild(tip);
-                    tips.push({el: tip, child});
+                    tips.push({el: tip, child, position});
                 });
                 const rawPcts = sbChildren.map(child => child.getBoundingClientRect().width);
                 const totalWidth = rawPcts.reduce((s, w) => s + w, 0) || 1;
@@ -859,7 +954,7 @@ export class WYSIWYG {
                 let finalRight = oldRightWidth;
                 updateTips();
                 documentSelf.onmousemove = (moveEvent: MouseEvent) => {
-                    const delta = moveEvent.clientX - x;
+                    const delta = (moveEvent.clientX - x) * direction;
                     let newLeftWidth = oldLeftWidth + delta;
                     let newRightWidth = oldRightWidth - delta;
                     if (newLeftWidth < minWidth) {
@@ -882,12 +977,19 @@ export class WYSIWYG {
                     shares[rightIdx] = Math.max(1, 1000 - othersSum - newLeftShare);
                     updateTips();
                 };
-                documentSelf.onmouseup = (mouseupEvent) => {
-                    tips.forEach(({child, el}) => {
+                const cancel = () => finish(false);
+                const escape = (key: KeyboardEvent) => {
+                    if (key.key !== "Escape") return;
+                    key.preventDefault();
+                    key.stopPropagation();
+                    cancel();
+                };
+                const finish = (commit: boolean) => {
+                    window.removeEventListener("keydown", escape, true);
+                    window.removeEventListener("blur", cancel);
+                    tips.forEach(({child, el, position}) => {
                         el.remove();
-                        if (!child.getAttribute("style") || child.style.position === "relative") {
-                            child.style.position = "";
-                        }
+                        child.style.position = position;
                     });
                     // @ts-ignore
                     previousElement.style.webkitUserModify = "";
@@ -898,34 +1000,20 @@ export class WYSIWYG {
                     documentSelf.ondragstart = null;
                     documentSelf.onselectstart = null;
                     documentSelf.onselect = null;
-                    if (Math.abs(x - mouseupEvent.clientX) <= 0) {
+                    if (!commit || !target.isConnected || protyle.disabled || !sbWidth || finalLeft === oldLeftWidth) {
+                        [previousElement, nextElement].forEach((child, index) => {
+                            const style = index ? nextStyle : previousStyle;
+                            if (style === null) child.removeAttribute("style");
+                            else child.setAttribute("style", style);
+                        });
+                        this.preventClick = false;
                         return;
                     }
-                    let leftPct = Math.round((finalLeft + gapHalve) / sbWidth * 1000) / 10;
-                    let rightPct = Math.round((finalRight + gapHalve) / sbWidth * 1000) / 10;
-                    const sumPct = leftPct + rightPct;
-                    if (sumPct > 99.5) {
-                        const scale = 99 / sumPct;
-                        leftPct = Math.round(leftPct * scale * 10) / 10;
-                        rightPct = Math.round(rightPct * scale * 10) / 10;
-                    }
-                    const updated = dayjs().format("YYYYMMDDHHmmss");
-                    previousElement.style.width = `calc(${leftPct}% - ${gapHalve}px)`;
-                    nextElement.style.width = `calc(${rightPct}% - ${gapHalve}px)`;
-                    previousElement.setAttribute("updated", updated);
-                    nextElement.setAttribute("updated", updated);
-                    transaction(protyle, [
-                        {
-                            action: "update",
-                            id: previousElement.getAttribute("data-node-id"),
-                            data: previousElement.outerHTML
-                        },
-                        {action: "update", id: nextElement.getAttribute("data-node-id"), data: nextElement.outerHTML},
-                    ], [
-                        {action: "update", id: previousElement.getAttribute("data-node-id"), data: oldHTMLs.prev},
-                        {action: "update", id: nextElement.getAttribute("data-node-id"), data: oldHTMLs.next},
-                    ]);
+                    saveColumnWidths(protyle, target, finalLeft, finalRight, oldHTMLs);
                 };
+                window.addEventListener("keydown", escape, true);
+                window.addEventListener("blur", cancel);
+                documentSelf.onmouseup = mouseupEvent => finish(mouseupEvent.clientX !== x);
                 this.preventClick = true;
                 event.preventDefault();
                 return;
@@ -1127,9 +1215,19 @@ export class WYSIWYG {
                 return false;
             }
             if (!protyle.disabled && target.classList.contains("protyle-action__drag")) {
-                if (!nodeElement) {
+                if (!nodeElement || event.button !== 0) {
                     return;
                 }
+                event.preventDefault();
+                const html = nodeElement.outerHTML;
+                const dragElement = target.previousElementSibling as HTMLElement;
+                const imgElement = dragElement.parentElement.parentElement;
+                const styles = new Map([nodeElement, imgElement, dragElement.parentElement, dragElement]
+                    .map(el => [el, el.getAttribute("style")] as const));
+                const restore = () => styles.forEach((style, el) => {
+                    if (style === null) el.removeAttribute("style");
+                    else el.setAttribute("style", style);
+                });
                 let isCenter = true;
                 if ("NodeVideo" === nodeElement.dataset.type) {
                     nodeElement.classList.add("iframe--drag");
@@ -1145,37 +1243,33 @@ export class WYSIWYG {
                     target.parentElement.parentElement.classList.add("img--drag");
                 }
 
-                const html = nodeElement.outerHTML;
                 const x = event.clientX;
-                const dragElement = target.previousElementSibling as HTMLElement;
                 const dragWidth = dragElement.clientWidth;
                 const dragHeight = dragElement.clientHeight;
-
-                const imgElement = dragElement.parentElement.parentElement;
-                if (dragElement.tagName === "IMG") {
-                    img3115(imgElement);
-                }
-                if (dragElement.tagName === "IFRAME") {
-                    dragElement.style.height = "";
-                    dragElement.style.width = "";
-                }
+                let moved = false;
                 documentSelf.onmousemove = (moveEvent: MouseEvent) => {
-                    if (dragElement.tagName === "IMG") {
-                        dragElement.style.height = "";
-                    }
-                    if (moveEvent.clientX > x - dragWidth + 8 && moveEvent.clientX < mostRight) {
+                    if (protyle.disabled || !dragElement.isConnected) return cancel();
+                    if (moved) restore();
+                    moved = false;
+                    if (moveEvent.clientX !== x && moveEvent.clientX > x - dragWidth + 8 && moveEvent.clientX < mostRight) {
+                        moved = true;
                         const multiple = ((dragElement.tagName === "IMG" && !imgElement.style.minWidth && nodeElement.style.textAlign !== "center") || !isCenter) ? 1 : 2;
                         if (dragElement.tagName === "IMG") {
+                            img3115(imgElement);
+                            dragElement.style.height = "";
                             dragElement.parentElement.style.width = Math.max(17, dragWidth + (moveEvent.clientX - x) * multiple) + "px";
                         } else if (dragElement.tagName === "IFRAME") {
+                            dragElement.style.width = "";
                             nodeElement.style.width = Math.max(17, dragWidth + (moveEvent.clientX - x) * multiple) + "px";
                         } else {
                             dragElement.style.width = Math.max(17, dragWidth + (moveEvent.clientX - x) * multiple) + "px";
                         }
                     }
                     if (dragElement.tagName !== "IMG") {
-                        if (moveEvent.clientY > y - dragHeight + 8 && moveEvent.clientY < mostBottom) {
+                        if (moveEvent.clientY !== y && moveEvent.clientY > y - dragHeight + 8 && moveEvent.clientY < mostBottom) {
+                            moved = true;
                             if (dragElement.tagName === "IFRAME") {
+                                dragElement.style.height = "";
                                 nodeElement.style.height = (dragHeight + (moveEvent.clientY - y)) + "px";
                             } else {
                                 dragElement.style.height = (dragHeight + (moveEvent.clientY - y)) + "px";
@@ -1184,19 +1278,41 @@ export class WYSIWYG {
                     }
                 };
 
-                documentSelf.onmouseup = () => {
+                const escape = (key: KeyboardEvent) => {
+                    if (key.key !== "Escape") return;
+                    key.stopImmediatePropagation();
+                    key.preventDefault();
+                    cancel();
+                };
+                const cancel = () => finish(false);
+                const finish = (apply: boolean) => {
+                    window.removeEventListener("keydown", escape, true);
+                    window.removeEventListener("blur", cancel);
+                    protyle.wysiwyg.element.removeEventListener("cancel-media-resize", cancel);
+                    lock.disconnect();
                     documentSelf.onmousemove = null;
                     documentSelf.onmouseup = null;
                     documentSelf.ondragstart = null;
                     documentSelf.onselectstart = null;
                     documentSelf.onselect = null;
-                    if (target.classList.contains("protyle-action__drag") && nodeElement) {
-                        focusBlock(nodeElement);
-                        updateTransaction(protyle, nodeElement, html);
-                    }
                     nodeElement.classList.remove("iframe--drag");
-                    target.parentElement.parentElement.classList.remove("img--drag");
+                    imgElement.classList.remove("img--drag");
+                    if (!moved) return;
+                    if (!apply || protyle.disabled || !dragElement.isConnected || !nodeElement.contains(dragElement)) {
+                        restore();
+                        return;
+                    }
+                    updateTransaction(protyle, nodeElement, html);
+                    focusBlock(nodeElement);
                 };
+                const lock = new MutationObserver(() => {
+                    if (protyle.disabled || protyle.wysiwyg.element.dataset.readonly === "true") cancel();
+                });
+                lock.observe(protyle.wysiwyg.element, {attributeFilter: ["data-readonly"]});
+                protyle.wysiwyg.element.addEventListener("cancel-media-resize", cancel);
+                window.addEventListener("keydown", escape, true);
+                window.addEventListener("blur", cancel);
+                documentSelf.onmouseup = () => finish(true);
                 return;
             }
             // table cell select
@@ -1210,6 +1326,7 @@ export class WYSIWYG {
                 tableBlockElement = nodeElement;
                 if (tableBlockElement) {
                     tableBlockElement.querySelector(".table__select").removeAttribute("style");
+                    tableBlockElement.querySelector(".table__resize")?.removeAttribute("style");
                     window.scribli.menus.menu.remove();
                     hideElements(["toolbar"], protyle);
                     if (target.classList.contains("table__select")) {
@@ -1220,10 +1337,16 @@ export class WYSIWYG {
                 }
             }
             // table col resize
-            if (!protyle.disabled && target.classList.contains("table__resize")) {
-                if (!nodeElement) {
+            if (target.classList.contains("table__resize")) {
+                if (!nodeElement || protyle.disabled || window.scribli.config.readonly || event.button !== 0) {
                     return;
                 }
+                const colIndex = Number(target.dataset.colIndex);
+                const table = nodeElement.querySelector("table");
+                const colElement = table?.querySelectorAll("col")[colIndex];
+                if (!colElement || table.contentEditable !== "true") return;
+                event.preventDefault();
+                target.removeAttribute("style");
                 const html = nodeElement.outerHTML;
                 // 
                 if (getSelection().rangeCount > 0) {
@@ -1233,28 +1356,38 @@ export class WYSIWYG {
                 nodeElement.firstElementChild.style.webkitUserModify = "read-only";
                 nodeElement.style.cursor = "col-resize";
                 protyle.wysiwyg.element.classList.add("protyle-wysiwyg--hiderange");
-                target.removeAttribute("style");
                 const x = event.clientX;
-                const colIndex = parseInt(target.getAttribute("data-col-index"));
-                const colElement = nodeElement.querySelectorAll("table col")[colIndex] as HTMLElement;
-                if (colElement.style.minWidth) {
-                    colElement.style.width = (nodeElement.querySelectorAll("table td, table th")[colIndex] as HTMLElement).offsetWidth + "px";
-                    colElement.style.minWidth = "";
-                }
-                nodeElement.querySelectorAll("tr").forEach((trItem: HTMLTableRowElement) => {
-                    trItem.cells[colIndex].style.width = "";
-                });
-                const oldWidth = colElement.clientWidth;
+                const oldWidth = colElement.getBoundingClientRect().width;
+                const widths = [colElement, ...Array.from(table.rows, row => row.cells[colIndex])]
+                    .filter(item => item && (item === colElement || item.style.width))
+                    .map(item => ({item, style: item.getAttribute("style")}));
                 const hasScroll = nodeElement.firstElementChild.clientWidth < nodeElement.firstElementChild.scrollWidth;
+                let changed = false;
+                const restore = () => widths.forEach(({item, style}) => {
+                    if (style === null) item.removeAttribute("style");
+                    else item.setAttribute("style", style);
+                });
                 documentSelf.onmousemove = (moveEvent: MouseEvent) => {
-                    if (nodeElement.style.textAlign === "center" && !hasScroll) {
-                        colElement.style.width = (oldWidth + (moveEvent.clientX - x) * 2) + "px";
-                    } else {
-                        colElement.style.width = (oldWidth + (moveEvent.clientX - x)) + "px";
+                    const delta = (moveEvent.clientX - x) * (nodeElement.style.textAlign === "center" && !hasScroll ? 2 : 1);
+                    changed = delta !== 0;
+                    if (!changed) {
+                        restore();
+                        return;
                     }
+                    widths.forEach(({item}) => item.style.width = "");
+                    colElement.style.minWidth = "";
+                    colElement.style.width = `${Math.max(24, Math.round(oldWidth + delta))}px`;
                 };
-
-                documentSelf.onmouseup = () => {
+                const cancel = () => finish(false);
+                const escape = (key: KeyboardEvent) => {
+                    if (key.key !== "Escape") return;
+                    key.preventDefault();
+                    key.stopImmediatePropagation();
+                    cancel();
+                };
+                const finish = (commit: boolean) => {
+                    window.removeEventListener("keydown", escape, true);
+                    window.removeEventListener("blur", cancel);
                     // @ts-ignore
                     nodeElement.firstElementChild.style.webkitUserModify = "";
                     nodeElement.style.cursor = "";
@@ -1264,10 +1397,14 @@ export class WYSIWYG {
                     documentSelf.ondragstart = null;
                     documentSelf.onselectstart = null;
                     documentSelf.onselect = null;
-                    if (nodeElement) {
+                    if (commit && changed && !protyle.disabled && !window.scribli.config.readonly &&
+                        protyle.wysiwyg.element.contains(colElement)) {
                         updateTransaction(protyle, nodeElement, html);
-                    }
+                    } else restore();
                 };
+                window.addEventListener("keydown", escape, true);
+                window.addEventListener("blur", cancel);
+                documentSelf.onmouseup = () => finish(true);
                 return;
             }
 
@@ -1595,10 +1732,11 @@ export class WYSIWYG {
                                 id: "mergeCell",
                                 label: window.scribli.languages.mergeCell,
                                 click: () => {
-                                    if (tableBlockElement) {
+                                    if (tableBlockElement && !protyle.disabled && !window.scribli.config.readonly &&
+                                        this.element.contains(tableBlockElement)) {
                                         const selectCellElements: HTMLTableCellElement[] = [];
                                         const colIndexList: number[] = [];
-                                        const colCount = tableBlockElement.querySelectorAll("th").length;
+                                        const colCount = tableBlockElement.querySelector("table").rows[0].cells.length;
                                         let fnNoneMax = 0;
                                         const scrollLeft = tableBlockElement.firstElementChild.scrollLeft;
                                         const scrollTop = tableBlockElement.querySelector("table").scrollTop;
@@ -1643,6 +1781,7 @@ export class WYSIWYG {
                                             }
                                         });
                                         tableSelectElement.removeAttribute("style");
+                                        if (selectCellElements.length < 2) return;
                                         const oldHTML = tableBlockElement.outerHTML;
                                         let cellElement = selectCellElements[0];
                                         let colSpan = cellElement.colSpan;
@@ -2052,7 +2191,7 @@ export class WYSIWYG {
             let selectElements = Array.from(protyle.wysiwyg.element.querySelectorAll(".protyle-wysiwyg--select"));
             const cloneElement = range.cloneContents();
             if (selectElements.length === 0 && range.toString() === "" && !cloneElement.querySelector("img") &&
-                !selectImgElement && !selectAVElement && !selectTableElement) {
+                !selectImgElement && !selectAVElement && !selectTableElement && !selectTableRange) {
                 nodeElement.classList.add("protyle-wysiwyg--select");
                 selectElements = [nodeElement];
             }
@@ -2060,6 +2199,16 @@ export class WYSIWYG {
             let textPlain = "";
             let isInCodeBlock = false;
             let needClipboardWrite = false;
+            const cutSelection = selectElements;
+            let finishTableCut: () => void;
+            const cutFocus = document.activeElement;
+            const canCut = () => {
+                const selected = this.element.querySelectorAll(".protyle-wysiwyg--select");
+                if (!protyle.disabled && this.element.isConnected && document.activeElement === cutFocus &&
+                    selected.length === cutSelection.length && cutSelection.every((item, index) => item === selected[index])) return true;
+                showMessage(window.scribli.languages.cutSelectionChanged);
+                return false;
+            };
             if (selectElements.length > 0) {
                 if (selectElements[0].getAttribute("data-type") === "NodeListItem" &&
                     selectElements[0].parentElement.classList.contains("list") &&
@@ -2077,20 +2226,10 @@ export class WYSIWYG {
                 for (let i = 0; i < selectElements.length; i++) {
                     const item = getTopAloneElement(selectElements[i]);
                     let itemHTML = "";
-                    if (item.getAttribute("data-type") === "NodeHeading" && item.getAttribute("fold") === "1") {
+                    if (needsFoldedHTML(item)) {
                         needClipboardWrite = true;
-                        const response = await fetchSyncPost("/api/block/getHeadingChildrenDOM", {
-                            id: item.getAttribute("data-node-id"),
-                            removeFoldAttr: false
-                        });
-                        itemHTML = response.data;
-                    } else if (item.getAttribute("data-type") !== "NodeBlockQueryEmbed" && item.querySelector('[data-type="NodeHeading"][fold="1"]')) {
-                        needClipboardWrite = true;
-                        const response = await fetchSyncPost("/api/block/getBlockDOM", {
-                            id: item.getAttribute("data-node-id"),
-                            notebook: protyle.notebookId,
-                        });
-                        itemHTML = response.data.dom;
+                        itemHTML = await foldedClipboardHTML(item, protyle.notebookId);
+                        if (!itemHTML || !canCut()) return;
                     } else {
                         itemHTML = removeEmbed(item);
                     }
@@ -2110,52 +2249,45 @@ export class WYSIWYG {
                         html += itemHTML;
                     }
                 }
-                const nextElement = getNextBlock(selectElements[selectElements.length - 1]);
-                removeBlock(protyle, nodeElement, range, "remove");
-                if (nextElement) {
-                    focusBlock(nextElement);
-                }
             } else if (selectAVElement) {
                 needClipboardWrite = true;
                 const cellsValue = await updateCellsValue(protyle, nodeElement);
                 html = JSON.stringify(cellsValue.json);
                 textPlain = cellsValue.text;
-            } else if (selectTableElement) {
-                const selectCellElements: HTMLTableCellElement[] = [];
-                const scrollLeft = nodeElement.firstElementChild.scrollLeft;
-                const scrollTop = nodeElement.querySelector("table").scrollTop;
-                const tableSelectElement = nodeElement.querySelector(".table__select") as HTMLElement;
-                const tableElement = nodeElement.querySelector("table");
-                nodeElement.querySelectorAll("th, td").forEach((item: HTMLTableCellElement) => {
-                    if (!item.classList.contains("fn__none") && isIncludeCell({
-                        tableSelectElement,
-                        scrollLeft,
-                        scrollTop,
-                        item,
-                    })) {
-                        selectCellElements.push(item);
-                    }
-                });
-                tableSelectElement.removeAttribute("style");
-                if (getSelection().rangeCount > 0) {
-                    const range = getSelection().getRangeAt(0);
-                    if (nodeElement.contains(range.startContainer)) {
-                        range.insertNode(document.createElement("wbr"));
-                    }
-                }
-                const oldHTML = nodeElement.outerHTML;
-                nodeElement.querySelector("wbr")?.remove();
-                nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-                if (selectCellElements.length > 0) {
-                    html = getTableRangeHTML(tableElement, selectCellElements[0], selectCellElements[selectCellElements.length - 1]);
-                } else {
-                    html = "<table></table>";
-                }
-                selectCellElements.forEach((item) => {
-                    item.innerHTML = "";
-                });
+            } else if (selectTableElement || selectTableRange) {
+                const block = tableRangeElement || nodeElement;
+                const table = block.querySelector("table");
+                const cells = selectTableElement ? selectedTableCells(block) :
+                    getTableRangeCells(table, tableRangeStartCell, tableRangeEndCell).map(item => item.cell);
+                if (!cells.length) return;
+                html = selectTableElement ? getTableRangeHTML(table, cells[0], cells[cells.length - 1], cells) :
+                    getTableRangeHTML(table, tableRangeStartCell, tableRangeEndCell);
+                if (!html) return;
                 textPlain = protyle.lute.HTML2Md(html);
-                updateTransaction(protyle, nodeElement, oldHTML);
+                const before = table.innerHTML;
+                const selection = range.cloneRange();
+                needClipboardWrite = true;
+                finishTableCut = () => {
+                    if (!canCut()) return;
+                    const current = getSelection();
+                    const selected = selectTableElement ? selectedTableCells(block) : [];
+                    const unchanged = selectTableElement ? selected.length === cells.length && cells.every((cell, i) => selected[i] === cell) :
+                        current.rangeCount && current.getRangeAt(0).compareBoundaryPoints(Range.START_TO_START, selection) === 0 &&
+                        current.getRangeAt(0).compareBoundaryPoints(Range.END_TO_END, selection) === 0;
+                    if (!unchanged || window.scribli.config.readonly || !this.element.contains(table) || table.innerHTML !== before ||
+                        cells.some(cell => !table.contains(cell))) {
+                        showMessage(window.scribli.languages.cutSelectionChanged);
+                        return;
+                    }
+                    block.querySelector(".table__select")?.removeAttribute("style");
+                    if (cells.every(cell => !cell.hasChildNodes())) return;
+                    const oldHTML = block.outerHTML;
+                    cells.forEach(cell => cell.replaceChildren());
+                    range.selectNodeContents(cells[0]);
+                    range.collapse(true);
+                    focusByRange(range);
+                    updateTransaction(protyle, block, oldHTML);
+                };
             } else {
                 const id = nodeElement.getAttribute("data-node-id");
                 setInsertWbrHTML(nodeElement, range, protyle);
@@ -2200,25 +2332,14 @@ export class WYSIWYG {
                     range.deleteContents();
                     tempElement.append(newSpanElement);
                 } else {
-                    if (selectTableRange || cloneElement.querySelectorAll("td, th").length > 0) {
+                    if (cloneElement.querySelectorAll("td, th").length > 0) {
                         const tableScrollLeft = nodeElement.firstElementChild.scrollLeft;
                         const tableScrollTop = nodeElement.firstElementChild.scrollTop;
                         const contentScrollTop = protyle.contentElement.scrollTop;
-                        if (selectTableRange) {
-                            const tableElement = tableRangeElement.querySelector("table");
-                            const newTableHTML = getTableRangeHTML(tableElement, tableRangeStartCell, tableRangeEndCell);
-                            tempElement.innerHTML = newTableHTML;
-                            textPlain = protyle.lute.HTML2Md(newTableHTML);
-                            const wbrElement = document.createElement("wbr");
-                            range.insertNode(wbrElement);
-                            range.setStartAfter(wbrElement);
-                            range.extractContents();
-                        } else {
-                            const wbrElement = document.createElement("wbr");
-                            range.insertNode(wbrElement);
-                            range.setStartAfter(wbrElement);
-                            tempElement.append(range.extractContents());
-                        }
+                        const wbrElement = document.createElement("wbr");
+                        range.insertNode(wbrElement);
+                        range.setStartAfter(wbrElement);
+                        tempElement.append(range.extractContents());
                         nodeElement.outerHTML = protyle.lute.SpinBlockDOM(nodeElement.outerHTML);
                         nodeElement = protyle.wysiwyg.element.querySelector(`[data-node-id="${id}"]`) as HTMLElement;
                         mathRender(nodeElement);
@@ -2329,9 +2450,16 @@ export class WYSIWYG {
                             ["text/html"]: textHTML,
                         })]);
                     } catch (e) {
-                        console.log("Cut write clipboard error:", e);
+                        showMessage(window.scribli.languages.clipboardWriteFailed, 6000, "error");
+                        return;
                     }
                 }
+            }
+            finishTableCut?.();
+            if (cutSelection.length && canCut()) {
+                const nextElement = getNextBlock(selectElements[selectElements.length - 1]);
+                await removeBlock(protyle, nodeElement, range, "remove");
+                if (nextElement && !nodeElement.isConnected && nextElement.isConnected) focusBlock(nextElement);
             }
         });
 
@@ -2634,12 +2762,14 @@ export class WYSIWYG {
                 event.stopPropagation();
                 return;
             }
-            if (!hasClosestByAttribute(event.target, "contenteditable", "true")) {
+            // Chromium can deliver paste to the editing host rather than the paragraph.
+            const target = event.target === this.element ? getSelection().anchorNode : event.target;
+            if (!this.element.contains(target) || !hasClosestByAttribute(target, "contenteditable", "true")) {
                 event.stopPropagation();
                 event.preventDefault();
                 return;
             }
-            const blockElement = hasClosestBlock(event.target);
+            const blockElement = hasClosestBlock(target);
             if (blockElement && !getContenteditableElement(blockElement)) {
                 event.stopPropagation();
                 event.preventDefault();
@@ -2763,6 +2893,8 @@ export class WYSIWYG {
         });
 
         this.element.addEventListener("keyup", (event) => {
+            if (event.target instanceof HTMLMediaElement) return;
+            if ((event.target as HTMLElement).matches('.code-block > .protyle-action > [role=button], [data-type="NodeMathBlock"], .render-node > .protyle-icons > [role="button"]')) return;
             const range = getEditorRange(this.element).cloneRange();
             const nodeElement = hasClosestBlock(range.startContainer);
 
@@ -2842,26 +2974,7 @@ export class WYSIWYG {
             }
             const target = event.target as HTMLElement;
             if (target.classList.contains("sb__resize")) {
-                const doOperations: IOperation[] = [];
-                const undoOperations: IOperation[] = [];
-                Array.from(target.parentElement.children).forEach((item: HTMLElement) => {
-                    if (!item.style.width && !item.style.flex) {
-                        return;
-                    }
-                    if (!item.style.width && !item.style.flex) {
-                        return;
-                    }
-                    const oldHTML = item.outerHTML;
-                    item.style.width = "";
-                    item.style.flex = "";
-                    const id = item.getAttribute("data-node-id");
-                    doOperations.push({action: "update", id, data: item.outerHTML});
-                    undoOperations.push({action: "update", id, data: oldHTML});
-                });
-
-                if (doOperations.length > 0) {
-                    transaction(protyle, doOperations, undoOperations);
-                }
+                resetColumnWidths(protyle, target);
                 event.stopPropagation();
                 event.preventDefault();
                 return;
@@ -3173,6 +3286,8 @@ export class WYSIWYG {
             const openFloatElement = hasClosestByAttribute(event.target, "data-action", "openFloat");
             if (openFloatElement) {
                 const id = openFloatElement.getAttribute("data-id");
+                if (!id) return;
+                cancelPendingPopoverHide();
                 window.scribli.blockPanels.push(new BlockPanel({
                     app: protyle.app,
                     isBacklink: false,
@@ -3406,6 +3521,9 @@ export class WYSIWYG {
             }
 
             setTimeout(() => {
+                // A shortcut can open an inline editor before this click is processed.
+                const panel = document.activeElement?.closest(".protyle-util:not(.fn__none), .b3-dialog--open");
+                if (!this.element.isConnected || (panel && !panel.contains(this.element))) return;
                 let newRange = getEditorRange(this.element);
                 if (event.target.classList.contains("protyle-wysiwyg") || event.target.parentElement.classList.contains("table")) {
                     const rect = this.element.getBoundingClientRect();

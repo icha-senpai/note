@@ -101,7 +101,19 @@ func fullReindexAssetContent(c *gin.Context) {
 	ret := gulu.Ret.NewResult()
 	defer c.JSON(http.StatusOK, ret)
 
-	model.ReindexAssetContent()
+	if c.Query("wait") != "true" {
+		model.ReindexAssetContent()
+		return
+	}
+	release, err := util.TryWorkspaceWrite()
+	if err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+		return
+	}
+	defer release()
+	if err = model.RebuildAssetContentIndex(); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+	}
 }
 
 func getImageOCRText(c *gin.Context) {

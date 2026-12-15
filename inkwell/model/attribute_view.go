@@ -20,9 +20,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -666,13 +669,15 @@ func applyFilterDefaultValues(filters []*av.ViewFilter, attrView *av.AttributeVi
 }
 
 func (tx *Transaction) doSortAttrViewGroup(operation *Operation) (ret *TxErr) {
-	if err := sortAttributeViewGroup(operation.AvID, operation.BlockID, operation.PreviousID, operation.ID); nil != err {
+	if err := tx.sortAttributeViewGroup(operation); nil != err {
 		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
 	}
 	return
 }
 
-func sortAttributeViewGroup(avID, blockID, previousGroupID, groupID string) (err error) {
+func (tx *Transaction) sortAttributeViewGroup(operation *Operation) (err error) {
+	avID, blockID := operation.AvID, operation.BlockID
+	previousGroupID, groupID := operation.PreviousID, operation.ID
 	attrView, err := av.ParseAttributeView(avID)
 	if err != nil {
 		logging.LogErrorf("parse attribute view [%s] failed: %s", avID, err)
@@ -684,6 +689,25 @@ func sortAttributeViewGroup(avID, blockID, previousGroupID, groupID string) (err
 		return err
 	}
 
+	if !matchesGroupView(operation, view) {
+		return av.ErrDatabaseChanged
+	}
+	if groups := reconcileValueGroups(attrView, view); groups != nil {
+		view.Groups = groups
+	}
+	if prior := operation.groupUndo; tx.isReplay && prior != nil {
+		if prior.viewID != view.ID || prior.group.Field != view.Group.Field {
+			return av.ErrDatabaseChanged
+		}
+		view.Group.Order = prior.group.Order
+		for _, g := range view.Groups {
+			if state := prior.states[g.GetGroupValue()]; state != nil && state.ID == g.ID {
+				g.GroupSort = state.Sort
+			}
+		}
+		return av.SaveAttributeView(attrView)
+	}
+	tx.rememberGroups(operation, view, operation.Action)
 	sortGroupViews(attrView, view)
 
 	var groupView *av.View
@@ -695,8 +719,8 @@ func sortAttributeViewGroup(avID, blockID, previousGroupID, groupID string) (err
 			break
 		}
 	}
-	if nil == groupView {
-		return
+	if groupView == nil || previousGroupID == groupID || previousGroupID != "" && view.GetGroupByID(previousGroupID) == nil {
+		return av.ErrDatabaseChanged
 	}
 	view.Group.Order = av.GroupOrderMan
 
@@ -717,14 +741,59 @@ func sortAttributeViewGroup(avID, blockID, previousGroupID, groupID string) (err
 	return
 }
 
+type groupUndoState struct {
+	viewID string
+	group  *av.ViewGroup
+	states map[string]*GroupState
+}
+
+func matchesGroupView(op *Operation, view *av.View) bool {
+	if !view.IsGroupView() || op.ViewID != "" && op.ViewID != view.ID || op.KeyID != "" && op.KeyID != view.Group.Field {
+		return false
+	}
+	if expected, ok := op.Context["expectedGroup"].(string); ok {
+		var group av.ViewGroup
+		return gulu.JSON.UnmarshalJSON([]byte(expected), &group) == nil && reflect.DeepEqual(view.Group, &group)
+	}
+	return true
+}
+
+// Rendered groups expose effective visibility, not whether a visible group was
+// explicitly shown or automatic. Capture that distinction before the write.
+func (tx *Transaction) rememberGroups(op *Operation, view *av.View, inverse string) {
+	if tx.isReplay || !view.IsGroupView() {
+		return
+	}
+	for _, undo := range tx.UndoOperations {
+		if undo.Action != inverse || undo.AvID != op.AvID || undo.BlockID != op.BlockID || undo.ID != op.ID || undo.groupUndo != nil {
+			continue
+		}
+		group := *view.Group
+		state := &groupUndoState{viewID: view.ID, group: &group, states: make(map[string]*GroupState)}
+		for _, g := range view.Groups {
+			if op.Action == "hideAttrViewGroup" && op.ID != g.ID {
+				continue
+			}
+			entry := &GroupState{ID: g.ID, Hidden: g.GroupHidden, Folded: g.GroupFolded, Sort: g.GroupSort}
+			if inverse == "setAttrViewGroup" {
+				entry.ItemIDs = slices.Clone(g.GroupItemIDs)
+			}
+			state.states[g.GetGroupValue()] = entry
+		}
+		undo.groupUndo = state
+		return
+	}
+}
+
 func (tx *Transaction) doRemoveAttrViewGroup(operation *Operation) (ret *TxErr) {
-	if err := removeAttributeViewGroup(operation.AvID, operation.BlockID); nil != err {
+	if err := tx.removeAttributeViewGroup(operation); nil != err {
 		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
 	}
 	return
 }
 
-func removeAttributeViewGroup(avID, blockID string) (err error) {
+func (tx *Transaction) removeAttributeViewGroup(operation *Operation) (err error) {
+	avID, blockID := operation.AvID, operation.BlockID
 	attrView, err := av.ParseAttributeView(avID)
 	if err != nil {
 		return err
@@ -735,6 +804,10 @@ func removeAttributeViewGroup(avID, blockID string) (err error) {
 		return err
 	}
 
+	if !matchesGroupView(operation, view) || view.LayoutType == av.LayoutTypeKanban {
+		return av.ErrDatabaseChanged
+	}
+	tx.rememberGroups(operation, view, "setAttrViewGroup")
 	removeAttributeViewGroup0(view)
 	err = av.SaveAttributeView(attrView)
 	if err != nil {
@@ -799,13 +872,14 @@ func syncAttrViewTableColWidth(operation *Operation) (err error) {
 }
 
 func (tx *Transaction) doHideAttrViewGroup(operation *Operation) (ret *TxErr) {
-	if err := hideAttributeViewGroup(operation.AvID, operation.BlockID, operation.ID, int(operation.Data.(float64))); nil != err {
+	if err := tx.changeGroupVisibility(operation, false); nil != err {
 		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
 	}
 	return
 }
 
-func hideAttributeViewGroup(avID, blockID, groupID string, hidden int) (err error) {
+func (tx *Transaction) changeGroupVisibility(operation *Operation, all bool) (err error) {
+	avID, blockID := operation.AvID, operation.BlockID
 	attrView, err := av.ParseAttributeView(avID)
 	if err != nil {
 		return
@@ -816,11 +890,40 @@ func hideAttributeViewGroup(avID, blockID, groupID string, hidden int) (err erro
 		return
 	}
 
-	for _, group := range view.Groups {
-		if group.ID == groupID {
-			group.GroupHidden = hidden
-			break
+	if !matchesGroupView(operation, view) {
+		return av.ErrDatabaseChanged
+	}
+	if groups := reconcileValueGroups(attrView, view); groups != nil {
+		view.Groups = groups
+	}
+	tx.rememberGroups(operation, view, operation.Action)
+	if prior := operation.groupUndo; tx.isReplay && prior != nil {
+		if view.ID != prior.viewID || view.Group.Field != prior.group.Field {
+			return av.ErrDatabaseChanged
 		}
+		for _, g := range view.Groups {
+			if state := prior.states[g.GetGroupValue()]; state != nil && state.ID == g.ID {
+				g.GroupHidden = state.Hidden
+			}
+		}
+	} else if all {
+		hide, ok := operation.Data.(bool)
+		if !ok {
+			return errors.New("invalid group visibility")
+		}
+		for _, g := range view.Groups {
+			g.GroupHidden = 0
+			if hide {
+				g.GroupHidden = 2
+			}
+		}
+	} else {
+		group := view.GetGroupByID(operation.ID)
+		hidden, ok := operation.Data.(float64)
+		if group == nil || !ok || hidden != 0 && hidden != 1 && hidden != 2 {
+			return av.ErrDatabaseChanged
+		}
+		group.GroupHidden = int(hidden)
 	}
 
 	err = av.SaveAttributeView(attrView)
@@ -832,35 +935,8 @@ func hideAttributeViewGroup(avID, blockID, groupID string, hidden int) (err erro
 }
 
 func (tx *Transaction) doHideAttrViewAllGroups(operation *Operation) (ret *TxErr) {
-	if err := hideAttributeViewAllGroups(operation.AvID, operation.BlockID, operation.Data.(bool)); nil != err {
+	if err := tx.changeGroupVisibility(operation, true); nil != err {
 		return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
-	}
-	return
-}
-
-func hideAttributeViewAllGroups(avID, blockID string, hidden bool) (err error) {
-	attrView, err := av.ParseAttributeView(avID)
-	if err != nil {
-		return
-	}
-
-	view, err := getAttrViewViewByBlockID(attrView, blockID)
-	if err != nil {
-		return
-	}
-
-	for _, group := range view.Groups {
-		if hidden {
-			group.GroupHidden = 2
-		} else {
-			group.GroupHidden = 0
-		}
-	}
-
-	err = av.SaveAttributeView(attrView)
-	if err != nil {
-		logging.LogErrorf("save attribute view [%s] failed: %s", avID, err)
-		return
 	}
 	return
 }
@@ -883,16 +959,14 @@ func foldAttrViewGroup(avID, blockID, groupID string, folded bool) (err error) {
 		return err
 	}
 
-	if !view.IsGroupView() {
-		return
+	if groups := reconcileValueGroups(attrView, view); groups != nil {
+		view.Groups = groups
 	}
-
-	for _, group := range view.Groups {
-		if group.ID == groupID {
-			group.GroupFolded = folded
-			break
-		}
+	group := view.GetGroupByID(groupID)
+	if group == nil {
+		return av.ErrDatabaseChanged
 	}
+	group.GroupFolded = folded
 
 	err = av.SaveAttributeView(attrView)
 	if err != nil {
@@ -903,6 +977,26 @@ func foldAttrViewGroup(avID, blockID, groupID string, folded bool) (err error) {
 }
 
 func (tx *Transaction) doSetAttrViewGroup(operation *Operation) (ret *TxErr) {
+	if prior := operation.groupUndo; tx.isReplay && prior != nil {
+		db, err := av.ParseAttributeView(operation.AvID)
+		if err == nil {
+			view := db.GetView(prior.viewID)
+			_, keyErr := db.GetKey(prior.group.Field)
+			if view == nil || view.IsGroupView() || keyErr != nil {
+				err = av.ErrDatabaseChanged
+			} else {
+				group := *prior.group
+				view.Group = &group
+				genAttrViewGroups(view, db)
+				setAttrViewGroupStates(view, prior.states)
+				err = av.SaveAttributeView(db)
+			}
+		}
+		if err != nil {
+			return &TxErr{code: TxErrHandleAttributeView, id: operation.AvID, msg: err.Error()}
+		}
+		return nil
+	}
 	data, err := gulu.JSON.MarshalJSON(operation.Data)
 	if nil != err {
 		logging.LogErrorf("marshal operation data failed: %s", err)
@@ -922,6 +1016,13 @@ func (tx *Transaction) doSetAttrViewGroup(operation *Operation) (ret *TxErr) {
 }
 
 func SetAttributeViewGroup(avID, blockID string, group *av.ViewGroup) (err error) {
+	return SetAttributeViewGroupIfCurrent(avID, blockID, group, "", nil)
+}
+
+func SetAttributeViewGroupIfCurrent(avID, blockID string, group *av.ViewGroup, viewID string, expected *av.ViewGroup) (err error) {
+	if group == nil || group.Method == av.GroupMethodRangeNum && !validGroupRange(group.Range) {
+		return errors.New("invalid group range")
+	}
 	attrView, err := av.ParseAttributeView(avID)
 	if err != nil {
 		return err
@@ -932,6 +1033,15 @@ func SetAttributeViewGroup(avID, blockID string, group *av.ViewGroup) (err error
 		return err
 	}
 
+	if viewID != "" && (view.ID != viewID || !reflect.DeepEqual(view.Group, expected)) {
+		return av.ErrDatabaseChanged
+	}
+	if group.Method == av.GroupMethodRangeNum {
+		column, lookupErr := attrView.GetKeyValues(group.Field)
+		if lookupErr != nil || column.Key.Type != av.KeyTypeNumber {
+			return errors.New("numeric grouping requires a number field")
+		}
+	}
 	setAttributeViewGroup(attrView, view, group)
 
 	err = av.SaveAttributeView(attrView)
@@ -2580,6 +2690,217 @@ func GetBlockAttributeViewKeys(nodeID string) (ret []*BlockAttributeViewKeys) {
 	return
 }
 
+func validGroupRange(r *av.GroupRange) bool {
+	return r != nil && r.NumEnd > r.NumStart && r.NumStep > 0 &&
+		!math.IsInf(r.NumEnd-r.NumStart, 0) && !math.IsInf(r.NumStep, 0) &&
+		r.NumStart+r.NumStep > r.NumStart && r.NumEnd-r.NumStep < r.NumEnd
+}
+
+// Calculate from decimal input, not repeated float additions. The final
+// interval includes the configured maximum, even for a partial last step.
+func numberGroupName(r *av.GroupRange, value float64) string {
+	if !validGroupRange(r) || value < r.NumStart || value > r.NumEnd || math.IsNaN(value) {
+		return groupValueNotInRange
+	}
+	decimal := func(n float64) *big.Rat {
+		v, _ := new(big.Rat).SetString(strconv.FormatFloat(n, 'f', -1, 64))
+		return v
+	}
+	start, step := decimal(r.NumStart), decimal(r.NumStep)
+	offset := new(big.Rat).Sub(decimal(value), start)
+	offset.Quo(offset, step)
+	index := new(big.Int).Quo(offset.Num(), offset.Denom())
+	if value == r.NumEnd && offset.IsInt() {
+		index.Sub(index, big.NewInt(1))
+	}
+	start.Add(start, new(big.Rat).Mul(new(big.Rat).SetInt(index), step))
+	left, _ := start.Float64()
+	right, _ := start.Add(start, step).Float64()
+	return strconv.FormatFloat(left, 'f', -1, 64) + " - " + strconv.FormatFloat(min(right, r.NumEnd), 'f', -1, 64)
+}
+
+func dateGroupName(method av.GroupMethod, date, today time.Time) string {
+	switch method {
+	case av.GroupMethodDateDay:
+		return date.Format("2006-01-02")
+	case av.GroupMethodDateWeek:
+		year, week := date.ISOWeek()
+		return fmt.Sprintf("%d-W%02d", year, week)
+	case av.GroupMethodDateYear:
+		return date.Format("2006")
+	case av.GroupMethodDateRelative:
+		switch {
+		case date.Before(today.AddDate(0, 0, -30)):
+		case date.Before(today.AddDate(0, 0, -7)):
+			return groupValueLast30Days
+		case date.Before(today.AddDate(0, 0, -1)):
+			return groupValueLast7Days
+		case date.Before(today):
+			return groupValueYesterday
+		case date.Before(today.AddDate(0, 0, 1)):
+			return groupValueToday
+		case date.Before(today.AddDate(0, 0, 2)):
+			return groupValueTomorrow
+		case date.Before(today.AddDate(0, 0, 8)):
+			return groupValueNext7Days
+		case date.Before(today.AddDate(0, 0, 31)):
+			return groupValueNext30Days
+		}
+	}
+	return date.Format("2006-01")
+}
+
+func newAttributeViewGroup(layout av.LayoutType, key *av.Key, name string) *av.View {
+	var group *av.View
+	switch layout {
+	case av.LayoutTypeTable, av.LayoutTypeCalendar:
+		group = av.NewTableView()
+	case av.LayoutTypeGallery:
+		group = av.NewGalleryView()
+	case av.LayoutTypeKanban:
+		group = av.NewKanbanView()
+	default:
+		return nil
+	}
+	group.Name, group.GroupHidden, group.GroupKey, group.GroupSort = "", 1, key, -1
+	group.GroupVal = &av.Value{Type: av.KeyTypeText, Text: &av.ValueText{Content: name}}
+	if key.Type == av.KeyTypeCheckbox {
+		group.GroupVal = &av.Value{Type: av.KeyTypeCheckbox, Checkbox: &av.ValueCheckbox{Checked: name == av.CheckboxCheckedStr}}
+	}
+	if key.Type == av.KeyTypeSelect || key.Type == av.KeyTypeMSelect {
+		if option := key.GetOption(name); option != nil {
+			group.GroupVal = &av.Value{Type: av.KeyTypeSelect, MSelect: []*av.ValueSelect{{Content: option.Name, Color: option.Color}}}
+		}
+	}
+	return group
+}
+
+// The cell is authoritative. Keep manual order within each group, appending
+// arrivals in record order. Never mutate the stored view during a read.
+func reconcileValueGroups(db *av.AttributeView, view *av.View) []*av.View {
+	if !view.IsGroupView() || len(view.Groups) == 0 {
+		return nil
+	}
+	column, err := db.GetKeyValues(view.Group.Field)
+	if err != nil || column.Key.Formula != "" {
+		return nil
+	}
+	key := column.Key
+	method := view.Group.Method
+	if method != av.GroupMethodValue && !(method == av.GroupMethodRangeNum && key.Type == av.KeyTypeNumber && validGroupRange(view.Group.Range)) &&
+		!(isGroupByDate(view) && key.Type == av.KeyTypeDate) {
+		return nil
+	}
+	switch key.Type {
+	case av.KeyTypeDate:
+		if !isGroupByDate(view) {
+			return nil
+		}
+	case av.KeyTypeCheckbox, av.KeyTypeSelect, av.KeyTypeMSelect, av.KeyTypeText, av.KeyTypeEmail, av.KeyTypePhone, av.KeyTypeURL, av.KeyTypeNumber:
+	default:
+		return nil
+	}
+	records := db.GetBlockKeyValues()
+	if records == nil {
+		return nil
+	}
+	values := make(map[string]*av.Value, len(column.Values))
+	for _, cell := range column.Values {
+		if cell == nil || cell.Type != key.Type || values[cell.BlockID] != nil || slices.Contains(cell.MSelect, nil) {
+			return nil
+		}
+		values[cell.BlockID] = cell
+	}
+	targets := map[string][]string{}
+	var order []string
+	add := func(name, id string) {
+		if len(targets[name]) == 0 {
+			order = append(order, name)
+		}
+		targets[name] = append(targets[name], id)
+	}
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	for _, record := range records.Values {
+		if record == nil {
+			return nil
+		}
+		cell := values[record.BlockID]
+		switch {
+		case key.Type == av.KeyTypeCheckbox:
+			add(cell.String(false), record.BlockID)
+		case cell.IsBlank():
+			add(groupValueDefault, record.BlockID)
+		case method == av.GroupMethodRangeNum:
+			add(numberGroupName(view.Group.Range, cell.Number.Content), record.BlockID)
+		case key.Type == av.KeyTypeDate:
+			add(dateGroupName(method, time.UnixMilli(cell.Date.Content), today), record.BlockID)
+		case key.Type == av.KeyTypeSelect || key.Type == av.KeyTypeMSelect:
+			for _, option := range cell.MSelect {
+				add(option.Content, record.BlockID)
+			}
+		default:
+			add(cell.String(false), record.BlockID)
+		}
+	}
+	groups := make([]*av.View, 0, len(view.Groups))
+	used := make(map[string]bool, len(view.Groups))
+	changed := false
+	for _, group := range view.Groups {
+		if group == nil {
+			return nil
+		}
+		name := group.GetGroupValue()
+		used[group.ID] = true
+		wanted := make(map[string]bool, len(targets[name]))
+		for _, id := range targets[name] {
+			wanted[id] = true
+		}
+		ids := make([]string, 0, len(wanted))
+		for _, list := range [][]string{group.GroupItemIDs, targets[name]} {
+			for _, id := range list {
+				if wanted[id] {
+					ids = append(ids, id)
+					delete(wanted, id)
+				}
+			}
+		}
+		copyGroup := *group
+		copyGroup.GroupItemIDs = ids
+		changed = changed || group.GroupItemIDs == nil || !slices.Equal(ids, group.GroupItemIDs)
+		groups = append(groups, &copyGroup)
+		delete(targets, name)
+	}
+	for _, name := range order {
+		if len(targets[name]) == 0 {
+			continue
+		}
+		group := newAttributeViewGroup(view.LayoutType, key, name)
+		if group == nil {
+			return nil
+		}
+		// A missing group has no saved ID. Paging and the first explicit fold
+		// must resolve the same group without a write on every read.
+		if ast.IsNodeIDPattern(view.ID) {
+			for salt := 0; ; salt++ {
+				hash := resourceHash([]byte(fmt.Sprintf("%s:%s:%d:%s", view.ID, key.ID, salt, name)))
+				group.ID = view.ID[:15] + hash[:7]
+				if !used[group.ID] {
+					used[group.ID] = true
+					break
+				}
+			}
+		}
+		group.GroupSort, group.GroupItemIDs = len(groups), targets[name]
+		groups = append(groups, group)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return groups
+}
+
 func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 	if !view.IsGroupView() {
 		return
@@ -2600,7 +2921,6 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 		return
 	}
 
-	var rangeStart, rangeEnd float64
 	switch group.Method {
 	case av.GroupMethodValue:
 		if av.GroupOrderMan != group.Order {
@@ -2609,13 +2929,12 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 			})
 		}
 	case av.GroupMethodRangeNum:
-		if nil == group.Range {
+		if !validGroupRange(group.Range) || groupKey.Type != av.KeyTypeNumber {
 			return
 		}
-
-		rangeStart, rangeEnd = group.Range.NumStart, group.Range.NumStart+group.Range.NumStep
 		sort.SliceStable(items, func(i, j int) bool {
-			return items[i].GetValue(group.Field).Number.Content < items[j].GetValue(group.Field).Number.Content
+			left, right := items[i].GetValue(group.Field), items[j].GetValue(group.Field)
+			return !left.IsBlank() && (right.IsBlank() || left.Number.Content < right.Number.Content)
 		})
 	case av.GroupMethodDateDay, av.GroupMethodDateWeek, av.GroupMethodDateMonth, av.GroupMethodDateYear, av.GroupMethodDateRelative:
 		date := func(item av.Item) int64 {
@@ -2647,6 +2966,10 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 	groupItemsMap := map[string][]av.Item{}
 	for _, item := range items {
 		value := item.GetValue(group.Field)
+		if groupKey.Type == av.KeyTypeCheckbox && value.IsBlank() {
+			groupItemsMap[""] = append(groupItemsMap[""], item)
+			continue
+		}
 		if value.IsBlank() {
 			groupItemsMap[groupValueDefault] = append(groupItemsMap[groupValueDefault], item)
 			continue
@@ -2673,19 +2996,7 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 
 			groupVal = value.String(false)
 		case av.GroupMethodRangeNum:
-			if group.Range.NumStart > value.Number.Content || group.Range.NumEnd < value.Number.Content {
-				groupVal = groupValueNotInRange
-				break
-			}
-
-			for rangeEnd <= group.Range.NumEnd && rangeEnd <= value.Number.Content {
-				rangeStart += group.Range.NumStep
-				rangeEnd += group.Range.NumStep
-			}
-
-			if rangeStart <= value.Number.Content && rangeEnd > value.Number.Content {
-				groupVal = fmt.Sprintf("%s - %s", strconv.FormatFloat(rangeStart, 'f', -1, 64), strconv.FormatFloat(rangeEnd, 'f', -1, 64))
-			}
+			groupVal = numberGroupName(group.Range, value.Number.Content)
 		case av.GroupMethodDateDay, av.GroupMethodDateWeek, av.GroupMethodDateMonth, av.GroupMethodDateYear, av.GroupMethodDateRelative:
 			var contentTime time.Time
 			switch value.Type {
@@ -2696,38 +3007,7 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 			case av.KeyTypeUpdated:
 				contentTime = time.UnixMilli(value.Updated.Content)
 			}
-			switch group.Method {
-			case av.GroupMethodDateDay:
-				groupVal = contentTime.Format("2006-01-02")
-			case av.GroupMethodDateWeek:
-				year, week := contentTime.ISOWeek()
-				groupVal = fmt.Sprintf("%d-W%02d", year, week)
-			case av.GroupMethodDateMonth:
-				groupVal = contentTime.Format("2006-01")
-			case av.GroupMethodDateYear:
-				groupVal = contentTime.Format("2006")
-			case av.GroupMethodDateRelative:
-
-				if contentTime.Before(todayStart.AddDate(0, 0, -30)) {
-					groupVal = contentTime.Format("2006-01")
-				} else if contentTime.Before(todayStart.AddDate(0, 0, -7)) {
-					groupVal = groupValueLast30Days
-				} else if contentTime.Before(todayStart.AddDate(0, 0, -1)) {
-					groupVal = groupValueLast7Days
-				} else if contentTime.Before(todayStart) {
-					groupVal = groupValueYesterday
-				} else if (contentTime.After(todayStart) || contentTime.Equal(todayStart)) && contentTime.Before(todayStart.AddDate(0, 0, 1)) {
-					groupVal = groupValueToday
-				} else if contentTime.After(todayStart.AddDate(0, 0, 30)) {
-					groupVal = contentTime.Format("2006-01")
-				} else if contentTime.After(todayStart.AddDate(0, 0, 7)) {
-					groupVal = groupValueNext30Days
-				} else if contentTime.Equal(todayStart.AddDate(0, 0, 2)) || contentTime.After(todayStart.AddDate(0, 0, 2)) {
-					groupVal = groupValueNext7Days
-				} else {
-					groupVal = groupValueTomorrow
-				}
-			}
+			groupVal = dateGroupName(group.Method, contentTime, todayStart)
 		}
 
 		groupItemsMap[groupVal] = append(groupItemsMap[groupVal], item)
@@ -2757,18 +3037,8 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 	}
 
 	for groupValue, groupItems := range groupItemsMap {
-		var v *av.View
-		switch view.LayoutType {
-		case av.LayoutTypeTable, av.LayoutTypeCalendar:
-			v = av.NewTableView()
-			v.Table = av.NewLayoutTable()
-		case av.LayoutTypeGallery:
-			v = av.NewGalleryView()
-			v.Gallery = av.NewLayoutGallery()
-		case av.LayoutTypeKanban:
-			v = av.NewKanbanView()
-			v.Kanban = av.NewLayoutKanban()
-		default:
+		v := newAttributeViewGroup(view.LayoutType, groupKey, groupValue)
+		if v == nil {
 			logging.LogWarnf("unknown layout type [%s] for group view", view.LayoutType)
 			return
 		}
@@ -2778,17 +3048,7 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 			v.GroupItemIDs = append(v.GroupItemIDs, item.GetID())
 		}
 
-		v.Name = ""
-		v.GroupHidden = 1
-		v.GroupKey = groupKey
-		v.GroupVal = &av.Value{Type: av.KeyTypeText, Text: &av.ValueText{Content: groupValue}}
-		if av.KeyTypeSelect == groupKey.Type || av.KeyTypeMSelect == groupKey.Type {
-			if opt := groupKey.GetOption(groupValue); nil != opt {
-				v.GroupVal.Text = nil
-				v.GroupVal.Type = av.KeyTypeSelect
-				v.GroupVal.MSelect = []*av.ValueSelect{{Content: opt.Name, Color: opt.Color}}
-			}
-		} else if av.KeyTypeRelation == groupKey.Type {
+		if av.KeyTypeRelation == groupKey.Type {
 			if relationDestAv != nil && groupValueDefault != groupValue {
 				v.GroupVal.Text = nil
 				v.GroupVal.Type = av.KeyTypeRelation
@@ -2798,15 +3058,7 @@ func genAttrViewGroups(view *av.View, attrView *av.AttributeView) {
 					v.GroupVal.Relation.Contents = []*av.Value{destBlock}
 				}
 			}
-		} else if av.KeyTypeCheckbox == groupKey.Type {
-			v.GroupVal.Text = nil
-			v.GroupVal.Type = av.KeyTypeCheckbox
-			v.GroupVal.Checkbox = &av.ValueCheckbox{}
-			if "" != groupValue {
-				v.GroupVal.Checkbox.Checked = true
-			}
 		}
-		v.GroupSort = -1
 		view.Groups = append(view.Groups, v)
 	}
 

@@ -688,6 +688,17 @@ func setUILayout(c *gin.Context) {
 		return
 	}
 
+	// Restore folder expansion before changing the active layout, so a storage failure leaves it untouched.
+	if paths, ok := arg["filesPaths"]; ok {
+		if _, valid := paths.([]any); !valid {
+			ret.Code, ret.Msg = -1, "Invalid layout folder paths"
+			return
+		}
+		if _, err = model.SetLocalStorageVals(map[string]any{"local-filespaths": paths}); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+			return
+		}
+	}
 	model.Conf.SetUILayout(uiLayout)
 	model.Conf.Save()
 }

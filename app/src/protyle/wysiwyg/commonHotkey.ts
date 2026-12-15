@@ -1,4 +1,5 @@
 import {matchHotKey} from "../util/hotKey";
+import {showMessage} from "../../dialog/message";
 import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {isMac, writeText} from "../util/compatibility";
 import {focusBlock, getSelectionOffset, setFirstNodeRange, setLastNodeRange,} from "../util/selection";
@@ -441,7 +442,21 @@ export const goEnd = (protyle: IProtyle) => {
     }
 };
 
+export const setMediaPlaying = (media: HTMLMediaElement, playing: boolean) => {
+    if (!media.isConnected) return;
+    if (!playing) {
+        media.pause();
+        return;
+    }
+    void media.play().catch(error => {
+        if (media.isConnected && error.name !== "AbortError") {
+            showMessage(window.scribli.languages.mediaPlaybackFailed, 4000, "error");
+        }
+    });
+};
+
 export const alignImgCenter = (protyle: IProtyle, nodeElement: Element, assetElements: Element[], id: string, html: string) => {
+    if (protyle.disabled || !nodeElement.isConnected || !assetElements.some((item: HTMLElement) => item.style.minWidth !== "calc(100% - 0.1em)")) return;
     nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
     assetElements.forEach((item: HTMLElement) => {
         item.style.minWidth = "calc(100% - 0.1em)";
@@ -450,9 +465,11 @@ export const alignImgCenter = (protyle: IProtyle, nodeElement: Element, assetEle
 };
 
 export const alignImgLeft = (protyle: IProtyle, nodeElement: Element, assetElements: Element[], id: string, html: string) => {
+    if (protyle.disabled || !nodeElement.isConnected || !assetElements.some((item: HTMLElement) => !!item.style.minWidth)) return;
     nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
     assetElements.forEach((item: HTMLElement) => {
-        item.removeAttribute("style");
+        item.style.minWidth = "";
+        if (!item.style.length) item.removeAttribute("style");
     });
     updateTransaction(protyle, nodeElement, html);
 };

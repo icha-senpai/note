@@ -118,7 +118,17 @@ func flushTx(tx *Transaction) {
 	defer logging.Recover()
 
 	start := time.Now()
-	if txErr := performTx(tx); nil != txErr {
+	txErr := performTx(tx)
+	if tx.completion != nil {
+		tx.completion <- txErr
+		if txErr != nil && (txErr.code == TxErrHandleAttributeView ||
+			(len(tx.DoOperations) == 1 && tx.DoOperations[0].Action == "moveOutlineHeading" &&
+				(txErr.code == TxErrCodePushMsg || txErr.code == TxErrCodeBlockNotFound))) {
+			txFailures.Add(1)
+			return // The waiting request reports the rejection to the editor.
+		}
+	}
+	if nil != txErr {
 		if txErr.code != TxErrCodeSkipTx {
 			txFailures.Add(1)
 		}
@@ -156,6 +166,18 @@ func flushTx(tx *Transaction) {
 			logging.LogWarnf("op tx [%dms]", elapsed)
 		}
 	}
+}
+
+// Preserve timestamp ordering while waiting for the actual edit result.
+func PerformQueuedEdit(tx *Transaction) error {
+	tx.completion = make(chan *TxErr, 1)
+	if err := PerformTransactions(&[]*Transaction{tx}); err != nil {
+		return err
+	}
+	if result := <-tx.completion; result != nil && result.code != TxErrCodeSkipTx {
+		return result
+	}
+	return nil
 }
 
 func PerformTransactions(transactions *[]*Transaction) error {
@@ -2038,6 +2060,11 @@ func (tx *Transaction) doSetAttrs(operation *Operation) (ret *TxErr) {
 }
 
 type Operation struct {
+	// Only the local undo log can supply this pre-edit layout.
+	groupUndo     *groupUndoState
+	outlineLevel  int
+	outlineBefore string
+
 	Action     string   `json:"action"`
 	Data       any      `json:"data"`
 	ID         string   `json:"id"`
@@ -2049,8 +2076,11 @@ type Operation struct {
 	BlockIDs   []string `json:"blockIDs"`
 	BlockID    string   `json:"blockID"`
 
-	DeckID string      `json:"deckID"`
-	Tree   *parse.Tree `json:"-"`
+	DeckID           string `json:"deckID"`
+	ExpectedSchedule string `json:"-"`
+	removeDeck       bool
+	expectedDeckName string
+	Tree             *parse.Tree `json:"-"`
 
 	AvID              string           `json:"avID"`
 	SrcIDs            []string         `json:"srcIDs"`
@@ -2074,6 +2104,8 @@ type Operation struct {
 }
 
 type Transaction struct {
+	completion chan *TxErr
+
 	createOnly     bool
 	embedWrite     *embedWrite
 	study          *studyMutation

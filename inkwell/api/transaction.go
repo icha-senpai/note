@@ -76,7 +76,12 @@ func performTransactions(c *gin.Context) {
 		transaction.MarkFromAPI()
 	}
 
-	if err = model.PerformTransactions(&transactions); err != nil {
+	if len(transactions) == 1 && (shouldBroadcastAttrViewTransactions(transactions) || model.IsMoveOutlineHeading(&transactions)) {
+		err = model.PerformQueuedEdit(transactions[0])
+	} else {
+		err = model.PerformTransactions(&transactions)
+	}
+	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
 		return
@@ -86,14 +91,20 @@ func performTransactions(c *gin.Context) {
 
 	pushTransactions(app, session, transactions)
 
-	if model.IsMoveOutlineHeading(&transactions) {
-		if retData := transactions[0].DoOperations[0].RetData; nil != retData {
-			util.PushReloadDoc(retData.(string))
+	reloadMovedOutlines(transactions)
+	elapsed := time.Since(start).Milliseconds()
+	c.Header("Server-Timing", fmt.Sprintf("total;dur=%d", elapsed))
+}
+
+func reloadMovedOutlines(transactions []*model.Transaction) {
+	for _, tx := range transactions {
+		for _, op := range tx.DoOperations {
+			if id, ok := op.RetData.(string); op.Action == "moveOutlineHeading" && ok && id != "" {
+				util.PushReloadDoc(id)
+			}
 		}
 	}
 
-	elapsed := time.Since(start).Milliseconds()
-	c.Header("Server-Timing", fmt.Sprintf("total;dur=%d", elapsed))
 }
 
 func pushTransactions(app, session string, transactions []*model.Transaction) {
@@ -306,6 +317,7 @@ func clearHistory(c *gin.Context) {
 }
 
 func pushUndoTransactions(app, session string, transactions []*model.Transaction, isReplay, includeSelf bool) {
+	defer reloadMovedOutlines(transactions)
 	pushMode := util.PushModeBroadcastExcludeSelf
 	if includeSelf {
 		pushMode = util.PushModeBroadcast

@@ -1,0 +1,15 @@
+# Pending future work: migration and source fidelity
+
+Deferred 2026-12-15. The active priority is desktop usability and control verification. These proposals are not shipped features or blockers for the UI audit. See [current import behavior](IMPORT-MIGRATION.md) and [release acceptance](RELEASE-ACCEPTANCE.md) for the existing baseline.
+
+## Proposed order and completion checks
+
+1. **Excel and Google Sheets.** Translate compatible conditional formatting, cross-record totals, cross-sheet references, more formulas and charts. Verify that edits recalculate the right records after sorting and reopening. Preserve incompatible expressions, styling and macro-bearing originals without executing macros.
+2. **Protection and recovery.** Support encrypted whole-notebook migration with private assets and staging. Resume interrupted notebook imports without duplicates. Add reviewed removal of imported Anki cards and reconciliation of shared attachments. Prove that unrelated reviews, shared files and later edits survive, stale plans fail, and locked data does not leak.
+3. **Live source features.** Synchronize Obsidian frontmatter and nested properties with native fields without losing YAML. Evaluate local equivalents for common plugin queries. Add timed Evernote reminders, richer formatting and supported encrypted-section handling. Give Trello and Notion records editable discussions with preserved authorship, activity and supported automation rules. Test conflicts and offline use.
+4. **Study and spatial layout.** Add reusable Anki note types, editable templates, further filters, media review and closer scheduling fidelity. Improve OneNote object conversion, Canvas positioning, handwriting and protected-section support. Check real samples, source preservation and independent edits.
+5. **Other source behavior.** Reconstruct Notion formula, rollup, filter and sort definitions when supplied. Improve Airtable field, attachment, relationship and interface mapping. Translate compatible SQLite constraints, compound validation and views. Handle mixed and nested ZIPs with aggregate expansion limits and explicit source retention.
+6. **Reconciliation.** Compare original and imported counts, identities, relationships and files. Report converted, approximated, skipped, unresolved and retained content with actionable reasons. Keep original files available. Never infer missing source rules, pen dynamics or identities from appearance alone.
+7. **Candidate verification.** Run focused fixtures, then full Inkwell, sync, frontend, typecheck, lint, four production bundles and desktop workflows in development and packaged Windows builds. Verify startup, an isolated prior-workspace copy, binary hashes, notices and release documentation. Record the exact build and unresolved limits; packaging is not approval to install, sign or publish.
+
+For each resumed item, document UI, HTTP and MCP behavior and recovery boundaries. Separate functionality Scribli can implement from data the originating export never contained. Use generated fixtures and authorized samples in disposable workspaces.

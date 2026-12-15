@@ -73,7 +73,13 @@ func setNotebookIcon(c *gin.Context) {
 	) {
 		return
 	}
-	model.SetBoxIcon(boxID, icon)
+	if util.InvalidIDPattern(boxID, ret) {
+		return
+	}
+	if err := model.SetBoxIcon(boxID, icon); err != nil {
+		ret.Code = -1
+		ret.Msg = err.Error()
+	}
 }
 
 func changeSortNotebook(c *gin.Context) {
@@ -90,7 +96,9 @@ func changeSortNotebook(c *gin.Context) {
 	for _, p := range idsArg {
 		ids = append(ids, p.(string))
 	}
-	model.ChangeBoxSort(ids)
+	if err := model.ChangeBoxSort(ids); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+	}
 }
 
 func renameNotebook(c *gin.Context) {

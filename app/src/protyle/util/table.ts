@@ -15,11 +15,16 @@ import {escapeAttr, escapeHtml} from "../../util/escape";
 const scrollToView = (nodeElement: Element, rowElement: HTMLElement, protyle: IProtyle) => {
     if (nodeElement.getAttribute("custom-pinthead") === "true") {
         const tableElement = nodeElement.querySelector("table");
-        if (tableElement.clientHeight + tableElement.scrollTop < rowElement.offsetTop + rowElement.clientHeight) {
-            tableElement.scrollTop = rowElement.offsetTop - tableElement.clientHeight + rowElement.clientHeight + 1;
-        } else if (tableElement.scrollTop > rowElement.offsetTop - rowElement.clientHeight) {
-            tableElement.scrollTop = rowElement.offsetTop - rowElement.clientHeight + 1;
+        const bounds = tableElement.getBoundingClientRect();
+        const rect = rowElement.getBoundingClientRect();
+        const header = tableElement.tHead;
+        const top = bounds.top + (header && !header.contains(rowElement) ? header.offsetHeight + 1 : 0);
+        if (rect.top < top) {
+            tableElement.scrollTop -= Math.ceil(top - rect.top);
+        } else if (rect.bottom > bounds.bottom) {
+            tableElement.scrollTop += Math.ceil(rect.bottom - bounds.bottom);
         }
+        rowElement.scrollIntoView({block: "nearest", inline: "nearest"});
     } else {
         scrollCenter(protyle, rowElement);
     }
@@ -49,6 +54,7 @@ export const updateTableResizeHandle = (block: HTMLElement, cell: HTMLTableCellE
     const right = rect.right - clientX > 0 && rect.right - clientX < 3;
     const left = clientX - rect.left > 0 && clientX - rect.left < 3 && !!cell.previousElementSibling;
     if (!right && !left) {
+        if (resize.getAttribute("style")) resize.removeAttribute("style");
         return;
     }
     const tableHeight = colgroup.clientHeight;
@@ -151,19 +157,32 @@ export const openTableRowHeightDialog = (protyle: IProtyle, nodeElement: Element
     });
 };
 
-const goPreviousCell = (cellElement: HTMLElement, range: Range, isSelected = true) => {
-    let previousElement = cellElement.previousElementSibling;
-    if (!previousElement) {
-        if (cellElement.parentElement.previousElementSibling) {
-            previousElement = cellElement.parentElement.previousElementSibling.lastElementChild;
-        } else if (cellElement.parentElement.parentElement.tagName === "TBODY" &&
-            cellElement.parentElement.parentElement.previousElementSibling) {
-            previousElement = cellElement.parentElement
-                .parentElement.previousElementSibling.lastElementChild.lastElementChild;
-        } else {
-            previousElement = null;
+const adjacentCell = (cell: HTMLTableCellElement, direction: "next" | "previous" | "up" | "down") => {
+    const table = cell.closest("table");
+    if (!table) return;
+    // Tab walks rendered cells in document order, including across row groups.
+    if (direction === "next" || direction === "previous") {
+        const step = direction === "next" ? 1 : -1;
+        let col = cell.cellIndex + step;
+        for (let row = (cell.parentElement as HTMLTableRowElement).rowIndex; table.rows[row]; row += step) {
+            const cells = table.rows[row].cells;
+            for (; cells[col]; col += step) {
+                if (!cells[col].classList.contains("fn__none")) return cells[col];
+            }
+            col = step === 1 ? 0 : (table.rows[row - 1]?.cells.length || 0) - 1;
         }
+        return;
     }
+    const {cellInfos} = buildTableGrid(table);
+    const current = cellInfos.find(item => item.cell === cell);
+    if (!current) return;
+    const row = direction === "up" ? current.row - 1 : current.row + current.rowspan;
+    return cellInfos.find(item => item.row <= row && row < item.row + item.rowspan &&
+        item.col <= current.col && current.col < item.col + item.colspan)?.cell;
+};
+
+const goPreviousCell = (cellElement: HTMLTableCellElement, range: Range, isSelected = true) => {
+    const previousElement = adjacentCell(cellElement, "previous");
     if (previousElement) {
         range.selectNodeContents(previousElement);
         if (!isSelected) {
@@ -244,7 +263,7 @@ export const insertRowAbove = (protyle: IProtyle, range: Range, cellElement: HTM
     for (let m = 0; m < cellElement.parentElement.childElementCount; m++) {
         const currentCellElement = cellElement.parentElement.children[m] as HTMLTableCellElement;
         const className = currentCellElement.className;
-        if (className === "fn__none") {
+        if (currentCellElement.classList.contains("fn__none")) {
             hasNone = true;
         }
         const classAttr = className ? ` class="${className}"` : "";
@@ -259,7 +278,7 @@ export const insertRowAbove = (protyle: IProtyle, range: Range, cellElement: HTM
             rowCount++;
             Array.from(previousTrElement.children).forEach((cell: HTMLTableCellElement) => {
                 if (cell.rowSpan >= rowCount && cell.rowSpan > 1) {
-                    cell.rowSpan = cell.rowSpan + 1;
+                    cell.rowSpan += count;
                 }
             });
             previousTrElement = previousTrElement.previousElementSibling;
@@ -315,12 +334,12 @@ export const insertColumn = (protyle: IProtyle, nodeElement: Element, cellElemen
 };
 
 export const deleteRow = (protyle: IProtyle, range: Range, cellElement: HTMLElement, nodeElement: Element) => {
-    if (cellElement.parentElement.parentElement.tagName !== "THEAD") {
+    if (cellElement.parentElement.parentElement.tagName !== "THEAD" && independentTableRow(cellElement.parentElement)) {
         const wbrElement = document.createElement("wbr");
         range.insertNode(wbrElement);
         const html = nodeElement.outerHTML;
         wbrElement.remove();
-        const index = getColIndex(cellElement);
+        const above = adjacentCell(cellElement as HTMLTableCellElement, "up");
         const tbodyElement = cellElement.parentElement.parentElement;
         let previousTrElement = tbodyElement.previousElementSibling.lastElementChild as HTMLTableRowElement;
         if (cellElement.parentElement.previousElementSibling) {
@@ -332,7 +351,7 @@ export const deleteRow = (protyle: IProtyle, range: Range, cellElement: HTMLElem
         } else {
             cellElement.parentElement.remove();
         }
-        range.selectNodeContents(previousTrElement.cells[index]);
+        range.selectNodeContents(above || previousTrElement.cells[0]);
         range.collapse(true);
         focusByRange(range);
         scrollToView(nodeElement, previousTrElement, protyle);
@@ -372,9 +391,35 @@ export const deleteColumn = (protyle: IProtyle, range: Range, nodeElement: Eleme
     focusByRange(range);
 };
 
+export const startsTableRow = (row: Element) => {
+    // A hidden placeholder not accounted for by a horizontal merge belongs to a row above.
+    const cells = Array.from((row as HTMLTableRowElement).cells).filter(cell => !cell.classList.contains("fn__none"));
+    return cells.reduce((count, cell) => count + cell.colSpan, 0) === row.childElementCount;
+};
+
+export const independentTableRow = (row: Element) => startsTableRow(row) &&
+    Array.from((row as HTMLTableRowElement).cells).every(cell => cell.classList.contains("fn__none") || cell.rowSpan === 1);
+
+export const canMoveTableRow = (row: HTMLElement, step: -1 | 1) => {
+    const table = row.closest("table");
+    const neighbor = table?.rows[(row as HTMLTableRowElement).rowIndex + step];
+    if (!neighbor || (step === -1 && row.parentElement.tagName === "THEAD")) return false;
+    return independentTableRow(row) && independentTableRow(neighbor);
+};
+
+export const changeRowCells = (row: Element, tag: "th" | "td") => {
+    Array.from(row.children).forEach(cell => {
+        if (cell.localName === tag) return;
+        const replacement = document.createElement(tag);
+        Array.from(cell.attributes).forEach(attr => replacement.setAttribute(attr.name, attr.value));
+        replacement.append(...Array.from(cell.childNodes));
+        cell.replaceWith(replacement);
+    });
+};
+
 export const moveRowToUp = (protyle: IProtyle, range: Range, cellElement: HTMLElement, nodeElement: Element) => {
     const rowElement = cellElement.parentElement;
-    if (rowElement.parentElement.tagName === "THEAD") {
+    if (protyle.disabled || window.scribli.config.readonly || !nodeElement.contains(cellElement) || !canMoveTableRow(rowElement, -1)) {
         return;
     }
     range.insertNode(document.createElement("wbr"));
@@ -382,17 +427,9 @@ export const moveRowToUp = (protyle: IProtyle, range: Range, cellElement: HTMLEl
     if (rowElement.previousElementSibling) {
         rowElement.after(rowElement.previousElementSibling);
     } else {
-        const headElement = rowElement.parentElement.previousElementSibling.firstElementChild;
-        headElement.querySelectorAll("th").forEach(item => {
-            const tdElement = document.createElement("td");
-            tdElement.innerHTML = item.innerHTML;
-            item.parentNode.replaceChild(tdElement, item);
-        });
-        rowElement.querySelectorAll("td").forEach(item => {
-            const thElement = document.createElement("th");
-            thElement.innerHTML = item.innerHTML;
-            item.parentNode.replaceChild(thElement, item);
-        });
+        const headElement = rowElement.parentElement.previousElementSibling.lastElementChild;
+        changeRowCells(headElement, "td");
+        changeRowCells(rowElement, "th");
         rowElement.after(headElement);
         rowElement.parentElement.previousElementSibling.append(rowElement);
     }
@@ -403,8 +440,7 @@ export const moveRowToUp = (protyle: IProtyle, range: Range, cellElement: HTMLEl
 
 export const moveRowToDown = (protyle: IProtyle, range: Range, cellElement: HTMLElement, nodeElement: Element) => {
     const rowElement = cellElement.parentElement;
-    if ((rowElement.parentElement.tagName === "TBODY" && !rowElement.nextElementSibling) ||
-        (rowElement.parentElement.tagName === "THEAD" && !rowElement.parentElement.nextElementSibling)) {
+    if (protyle.disabled || window.scribli.config.readonly || !nodeElement.contains(cellElement) || !canMoveTableRow(rowElement, 1)) {
         return;
     }
     range.insertNode(document.createElement("wbr"));
@@ -413,16 +449,8 @@ export const moveRowToDown = (protyle: IProtyle, range: Range, cellElement: HTML
         rowElement.before(rowElement.nextElementSibling);
     } else {
         const firstRowElement = rowElement.parentElement.nextElementSibling.firstElementChild;
-        firstRowElement.querySelectorAll("td").forEach(item => {
-            const thElement = document.createElement("th");
-            thElement.innerHTML = item.innerHTML;
-            item.parentNode.replaceChild(thElement, item);
-        });
-        rowElement.querySelectorAll("th").forEach(item => {
-            const tdElement = document.createElement("td");
-            tdElement.innerHTML = item.innerHTML;
-            item.parentNode.replaceChild(tdElement, item);
-        });
+        changeRowCells(firstRowElement, "th");
+        changeRowCells(rowElement, "td");
         rowElement.after(firstRowElement);
         rowElement.parentElement.nextElementSibling.insertAdjacentElement("afterbegin", rowElement);
     }
@@ -432,7 +460,7 @@ export const moveRowToDown = (protyle: IProtyle, range: Range, cellElement: HTML
 };
 
 export const moveColumnToLeft = (protyle: IProtyle, range: Range, cellElement: HTMLElement, nodeElement: Element) => {
-    if (!cellElement.previousElementSibling) {
+    if (protyle.disabled || window.scribli.config.readonly || !nodeElement.contains(cellElement) || !cellElement.previousElementSibling) {
         return;
     }
     range.insertNode(document.createElement("wbr"));
@@ -458,7 +486,7 @@ export const moveColumnToLeft = (protyle: IProtyle, range: Range, cellElement: H
 };
 
 export const moveColumnToRight = (protyle: IProtyle, range: Range, cellElement: HTMLElement, nodeElement: Element) => {
-    if (!cellElement.nextElementSibling) {
+    if (protyle.disabled || window.scribli.config.readonly || !nodeElement.contains(cellElement) || !cellElement.nextElementSibling) {
         return;
     }
     range.insertNode(document.createElement("wbr"));
@@ -529,22 +557,14 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
     if (!nodeElement.classList.contains("protyle-wysiwyg--select") && !hasClosestByClassName(nodeElement, "protyle-wysiwyg--select")) {
         if (isNotCtrl(event) && !event.shiftKey && !event.altKey && event.key === "Enter") {
             event.preventDefault();
-            const trElement = cellElement.parentElement as HTMLTableRowElement;
-            if ((!trElement.nextElementSibling && trElement.parentElement.tagName === "TBODY") ||
-                (trElement.parentElement.tagName === "THEAD" && !trElement.parentElement.nextElementSibling)) {
+            const below = adjacentCell(cellElement, "down");
+            if (!below) {
                 insertEmptyBlock(protyle, "afterend", nodeElement.getAttribute("data-node-id"));
                 return true;
             }
-            let nextElement = trElement.nextElementSibling as HTMLTableRowElement;
-            if (!nextElement) {
-                nextElement = trElement.parentElement.nextElementSibling.firstChild as HTMLTableRowElement;
-            }
-            if (!nextElement) {
-                return true;
-            }
-            range.selectNodeContents(nextElement.cells[getColIndex(cellElement)]);
+            range.selectNodeContents(below);
             range.collapse(true);
-            scrollCenter(protyle);
+            scrollToView(nodeElement, below, protyle);
             return true;
         }
         if (event.key === "ArrowRight" && range.toString() === "" &&
@@ -557,27 +577,20 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
         }
         if (event.key === "Tab" && isNotCtrl(event)) {
             if (event.shiftKey) {
-                goPreviousCell(cellElement, range);
+                const previous = goPreviousCell(cellElement, range);
+                if (previous) scrollToView(nodeElement, previous, protyle);
                 event.preventDefault();
                 return true;
             }
 
-            let nextElement = cellElement.nextElementSibling;
-            if (!nextElement) {
-                if (cellElement.parentElement.nextElementSibling) {
-                    nextElement = cellElement.parentElement.nextElementSibling.firstElementChild;
-                } else if (cellElement.parentElement.parentElement.tagName === "THEAD" &&
-                    cellElement.parentElement.parentElement.nextElementSibling) {
-                    nextElement =
-                        cellElement.parentElement.parentElement.nextElementSibling.firstElementChild.firstElementChild;
-                } else {
-                    nextElement = null;
-                }
-            }
+            const nextElement = adjacentCell(cellElement, "next");
             if (nextElement) {
                 range.selectNodeContents(nextElement);
+                focusByRange(range);
+                scrollToView(nodeElement, nextElement, protyle);
             } else {
-                insertRow(protyle, range, cellElement.parentElement.firstElementChild as HTMLTableCellElement, nodeElement);
+                const rows = cellElement.closest("table").rows;
+                insertRow(protyle, range, rows[rows.length - 1].cells[0], nodeElement);
             }
             event.preventDefault();
             return true;
@@ -605,33 +618,12 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
                     return false;
                 }
             }
-            const trElement = cellElement.parentElement as HTMLTableRowElement;
-            let previousElement = trElement.previousElementSibling as HTMLTableRowElement;
-            if (!previousElement) {
-                previousElement = trElement.parentElement.previousElementSibling.lastElementChild as HTMLTableRowElement;
-            }
-            if (!previousElement || previousElement?.tagName === "COL") {
-                return false;
-            }
-            const currentColIndex = getColIndex(cellElement);
-            let newCellElement = previousElement.cells[currentColIndex];
-            while (previousElement) {
-                let i = 0;
-                while (newCellElement && newCellElement.classList.contains("fn__none")) {
-                    i++;
-                    newCellElement = newCellElement.previousElementSibling as HTMLTableCellElement;
-                }
-                if (newCellElement.colSpan < 2 && i !== 0) {
-                    previousElement = previousElement.previousElementSibling as HTMLTableRowElement;
-                    newCellElement = previousElement.cells[currentColIndex];
-                } else if (newCellElement.colSpan > i) {
-                    break;
-                }
-            }
+            const newCellElement = adjacentCell(cellElement, "up");
+            if (!newCellElement) return false;
 
             range.selectNodeContents(newCellElement);
             range.collapse(false);
-            scrollCenter(protyle);
+            scrollToView(nodeElement, newCellElement, protyle);
             event.preventDefault();
             return true;
         }
@@ -656,30 +648,11 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
                     return false;
                 }
             }
-            const trElement = cellElement.parentElement as HTMLTableRowElement;
-            if ((!trElement.nextElementSibling && trElement.parentElement.tagName === "TBODY") ||
-                (trElement.parentElement.tagName === "THEAD" && !trElement.parentElement.nextElementSibling)) {
-                return false;
-            }
-            let nextElement = trElement.nextElementSibling as HTMLTableRowElement;
-            if (!nextElement) {
-                nextElement = trElement.parentElement.nextElementSibling.firstChild as HTMLTableRowElement;
-            }
-            if (!nextElement) {
-                return false;
-            }
-            let rowSpan = cellElement.rowSpan;
-            while (rowSpan > 1) {
-                rowSpan--;
-                nextElement = nextElement.nextElementSibling as HTMLTableRowElement;
-            }
-            let nextCellElement = nextElement.cells[getColIndex(cellElement)];
-            while (nextCellElement.classList.contains("fn__none") && nextCellElement.nextElementSibling) {
-                nextCellElement = nextCellElement.previousElementSibling as HTMLTableCellElement;
-            }
+            const nextCellElement = adjacentCell(cellElement, "down");
+            if (!nextCellElement) return false;
             range.selectNodeContents(nextCellElement);
             range.collapse(true);
-            scrollCenter(protyle);
+            scrollToView(nodeElement, nextCellElement, protyle);
             event.preventDefault();
             return true;
         }
@@ -714,58 +687,15 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
     }
 
     const tableElement = nodeElement.querySelector("table");
-    const hasNone = cellElement.parentElement.querySelector(".fn__none");
-    let hasColSpan = false;
-    let hasRowSpan = false;
-    Array.from(cellElement.parentElement.children).forEach((item: HTMLTableCellElement) => {
-        if (item.colSpan > 1) {
-            hasColSpan = true;
-        }
-        if (item.rowSpan > 1) {
-            hasRowSpan = true;
-        }
-    });
-    let previousHasNone: false | Element = false;
-    let previousHasColSpan = false;
-    let previousHasRowSpan = false;
-    let previousRowElement = cellElement.parentElement.previousElementSibling;
-    if (!previousRowElement && cellElement.parentElement.parentElement.tagName === "TBODY") {
-        previousRowElement = tableElement.querySelector("thead").lastElementChild;
-    }
-    if (previousRowElement) {
-        previousHasNone = previousRowElement.querySelector(".fn__none");
-        Array.from(previousRowElement.children).forEach((item: HTMLTableCellElement) => {
-            if (item.colSpan > 1) {
-                previousHasColSpan = true;
-            }
-            if (item.rowSpan > 1) {
-                previousHasRowSpan = true;
-            }
-        });
-    }
-    let nextHasNone: false | Element = false;
-    let nextHasColSpan = false;
-    let nextHasRowSpan = false;
     let nextRowElement = cellElement.parentElement.nextElementSibling;
     if (!nextRowElement && cellElement.parentElement.parentElement.tagName === "THEAD") {
         nextRowElement = tableElement.querySelector("tbody")?.firstElementChild;
-    }
-    if (nextRowElement) {
-        nextHasNone = nextRowElement.querySelector(".fn__none");
-        Array.from(nextRowElement.children).forEach((item: HTMLTableCellElement) => {
-            if (item.colSpan > 1) {
-                nextHasColSpan = true;
-            }
-            if (item.rowSpan > 1) {
-                nextHasRowSpan = true;
-            }
-        });
     }
     const colIndex = getColIndex(cellElement);
     let colIsPure = true;
     Array.from(tableElement.rows).find(item => {
         const cellElement = item.cells[colIndex];
-        if (cellElement.classList.contains("fn__none") || cellElement.colSpan > 1 || cellElement.rowSpan > 1) {
+        if (!cellElement || cellElement.classList.contains("fn__none") || cellElement.colSpan > 1 || cellElement.rowSpan > 1) {
             colIsPure = false;
             return true;
         }
@@ -787,19 +717,13 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
         }
     });
     if (matchHotKey(window.scribli.config.keymap.editor.table.moveToUp.custom, event)) {
-        if ((!hasNone || (hasNone && !hasRowSpan && hasColSpan)) &&
-            (!previousHasNone || (previousHasNone && !previousHasRowSpan && previousHasColSpan))) {
-            moveRowToUp(protyle, range, cellElement, nodeElement);
-        }
+        moveRowToUp(protyle, range, cellElement, nodeElement);
         event.preventDefault();
         return true;
     }
 
     if (matchHotKey(window.scribli.config.keymap.editor.table.moveToDown.custom, event)) {
-        if ((!hasNone || (hasNone && !hasRowSpan && hasColSpan)) &&
-            (!nextHasNone || (nextHasNone && !nextHasRowSpan && nextHasColSpan))) {
-            moveRowToDown(protyle, range, cellElement, nodeElement);
-        }
+        moveRowToDown(protyle, range, cellElement, nodeElement);
         event.preventDefault();
         return true;
     }
@@ -828,7 +752,7 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
     }
 
     if (matchHotKey(window.scribli.config.keymap.editor.table.insertRowBelow.custom, event)) {
-        if (!nextHasNone || (nextHasNone && !nextHasRowSpan && nextHasColSpan)) {
+        if (!nextRowElement || startsTableRow(nextRowElement)) {
             insertRow(protyle, range, cellElement, nodeElement);
         }
         event.preventDefault();
@@ -852,10 +776,7 @@ export const fixTable = (protyle: IProtyle, event: KeyboardEvent, range: Range) 
     }
 
     if (matchHotKey(window.scribli.config.keymap.editor.table["delete-row"].custom, event)) {
-        if ((!hasNone && !hasRowSpan) || //
-            (hasNone && !hasRowSpan && hasColSpan)) {
-            deleteRow(protyle, range, cellElement, nodeElement);
-        }
+        deleteRow(protyle, range, cellElement, nodeElement);
         event.preventDefault();
         event.stopPropagation();
         return true;
@@ -920,7 +841,13 @@ export const clearTableCell = (protyle: IProtyle, tableBlockElement: HTMLElement
 };
 
 export const updateTableTitle = (protyle: IProtyle, nodeElement: Element) => {
+    const editable = () => !protyle.disabled && !window.scribli.config.readonly && nodeElement.isConnected &&
+        protyle.wysiwyg.element.contains(nodeElement);
+    if (!editable()) return;
     const captionElement = nodeElement.querySelector("caption");
+    const original = captionElement?.textContent || "";
+    const position = captionElement?.style.captionSide || "top";
+    const originalCaption = captionElement?.outerHTML;
     window.scribli.menus.menu.remove();
     const dialog = new Dialog({
         title: window.scribli.languages.table,
@@ -932,22 +859,22 @@ export const updateTableTitle = (protyle: IProtyle, nodeElement: Element) => {
         <input class="b3-text-field fn__block">
     </label>
     <div class="fn__hr--b"></div>
-    <label>
+    <div role="radiogroup" aria-label="${window.scribli.languages.position}">
         <div>${window.scribli.languages.position}</div>
         <div class="fn__hr"></div>
-        <select class="b3-select fn__block">
-            <option value="top">${window.scribli.languages.up}</option>
-            <option value="bottom" ${captionElement?.style.captionSide === "bottom" ? "selected" : ""}>${window.scribli.languages.down}</option>
-        </select>
-    </label>
+        <div class="fn__flex">
+            <label><input type="radio" name="captionSide" value="top" ${position !== "bottom" ? "checked" : ""}> ${window.scribli.languages.captionAbove}</label>
+            <div class="fn__space"></div>
+            <label><input type="radio" name="captionSide" value="bottom" ${position === "bottom" ? "checked" : ""}> ${window.scribli.languages.captionBelow}</label>
+        </div>
+    </div>
+    <div role="alert" class="fn__none ft__error" style="margin-top:12px;word-break:normal;overflow-wrap:anywhere;line-height:1.45">${window.scribli.languages.captionChanged}</div>
 </div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
     <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
-</div>
-<div>`,
+</div>`,
     });
-    const html = nodeElement.outerHTML;
     const inputElement = dialog.element.querySelector(".b3-text-field") as HTMLInputElement;
     const btnsElement = dialog.element.querySelectorAll(".b3-button");
     dialog.bindInput(inputElement, () => {
@@ -958,7 +885,20 @@ export const updateTableTitle = (protyle: IProtyle, nodeElement: Element) => {
     });
     btnsElement[1].addEventListener("click", () => {
         const title = inputElement.value.trim();
-        const location = (dialog.element.querySelector("select") as HTMLSelectElement).value;
+        const location = dialog.element.querySelector<HTMLInputElement>("input[name=captionSide]:checked").value;
+        const current = nodeElement.querySelector("caption");
+        if (!editable() || current !== captionElement || current?.outerHTML !== originalCaption) {
+            dialog.element.querySelector('[role="alert"]').classList.remove("fn__none");
+            (btnsElement[1] as HTMLButtonElement).disabled = true;
+            inputElement.focus();
+            inputElement.select();
+            return;
+        }
+        if (title === original && (!title || location === position)) {
+            dialog.destroy();
+            return;
+        }
+        const previous = nodeElement.outerHTML;
         if (title) {
             const html = `<caption contenteditable="false" ${location === "bottom" ? 'style="caption-side: bottom;"' : ""}>${Lute.EscapeHTMLStr(title)}</caption>`;
             if (captionElement) {
@@ -973,7 +913,7 @@ export const updateTableTitle = (protyle: IProtyle, nodeElement: Element) => {
             }
             nodeElement.removeAttribute("caption");
         }
-        updateTransaction(protyle, nodeElement, html);
+        updateTransaction(protyle, nodeElement, previous);
         dialog.destroy();
     });
     inputElement.value = captionElement?.textContent || "";
@@ -1101,12 +1041,34 @@ export const getTableRangeCells = (tableElement: HTMLElement, startCell?: HTMLEl
     return ret;
 };
 
-export const getTableRangeHTML = (tableElement: HTMLElement, startCell: HTMLElement, endCell: HTMLElement) => {
+export const selectedTableCells = (block: Element) => {
+    const table = block.querySelector("table");
+    const tableSelectElement = block.querySelector<HTMLElement>(".table__select");
+    if (!tableSelectElement?.clientWidth || !table) return [];
+    const scrollLeft = block.firstElementChild.scrollLeft;
+    const scrollTop = table.scrollTop;
+    return Array.from(table.querySelectorAll<HTMLTableCellElement>("th, td")).filter(item =>
+        item.closest("table") === table && !item.classList.contains("fn__none") &&
+        isIncludeCell({tableSelectElement, scrollLeft, scrollTop, item}));
+};
+
+export const getTableRangeHTML = (tableElement: HTMLElement, startCell: HTMLElement, endCell: HTMLElement, selected?: HTMLTableCellElement[]) => {
     const {cellInfos, sectionOfRow, rowCount} = buildTableGrid(tableElement);
 
     const bounds = getTableRangeBounds(cellInfos, rowCount, startCell, endCell);
     if (!bounds) {
         return "";
+    }
+    // A vertical merge on the right can leave the final visible cell in an earlier column.
+    if (selected) {
+        const cells = new Set(selected);
+        for (const item of cellInfos) {
+            if (!cells.has(item.cell)) continue;
+            bounds.rowStart = Math.min(bounds.rowStart, item.row);
+            bounds.rowEnd = Math.max(bounds.rowEnd, item.row + item.rowspan - 1);
+            bounds.colStart = Math.min(bounds.colStart, item.col);
+            bounds.colEnd = Math.max(bounds.colEnd, item.col + item.colspan - 1);
+        }
     }
 
     const selRowStart = bounds.rowStart;

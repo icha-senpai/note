@@ -92,7 +92,7 @@ body {
     &.body--win32 .fullscreen {
       & > .protyle-breadcrumb,
       & > .block__icons {
-        padding-right: 168px;
+        padding-right: var(--window-controls-width, 194px);
       }
     }
 

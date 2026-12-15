@@ -3,7 +3,7 @@ import {Model} from "../Model";
 import {Tree} from "../../util/Tree";
 import {setPanelFocus} from "../util";
 import {getDockByType} from "../tabUtil";
-import {fetchPost} from "../../util/fetch";
+import {bindTreeKeys, refreshTree} from "./refreshTree";
 import {updateHotkeyAfterTip} from "../../protyle/util/compatibility";
 import {openGlobalSearch} from "../../search/util";
 import {MenuItem} from "../../menus/Menu";
@@ -15,7 +15,6 @@ import {applyTagOrder, manualTagSort, recentTagSort} from "./tagOrder";
 import {decodeHTML} from "../../util/escape";
 
 export class Tag extends Model {
-    private openNodes: string[];
     public tree: Tree;
     private element: Element;
 
@@ -70,6 +69,7 @@ export class Tag extends Model {
             blockExtHTML: window.scribli.config.readonly ? undefined : '<span class="b3-list-item__action"><svg><use xlink:href="#iconMore"></use></svg></span>',
             topExtHTML: window.scribli.config.readonly ? undefined : '<span class="b3-list-item__action"><svg><use xlink:href="#iconMore"></use></svg></span>'
         });
+        bindTreeKeys(this.tree.element);
         this.element.querySelector('[data-type="collapse"]').addEventListener("click", () => {
             this.tree.collapseAll();
         });
@@ -86,7 +86,7 @@ export class Tag extends Model {
                         case "min":
                             getDockByType("tag").toggleModel("tag", false, true);
                             break;
-                        case "sort":
+                        case "sort": {
                             window.scribli.menus.menu.remove();
                             window.scribli.menus.menu.append(new MenuItem({
                                 icon: window.scribli.config.tag.sort === 0 ? "iconSelect" : undefined,
@@ -146,10 +146,12 @@ export class Tag extends Model {
                                     },
                                 }).element);
                             }
-                            window.scribli.menus.menu.popup({x: event.clientX, y: event.clientY});
+                            const rect = target.getBoundingClientRect();
+                            window.scribli.menus.menu.popup({x: event.detail ? event.clientX : rect.left, y: event.detail ? event.clientY : rect.bottom});
                             event.preventDefault();
                             event.stopPropagation();
                             break;
+                        }
                         case "refresh":
                             this.update();
                             break;
@@ -190,30 +192,18 @@ export class Tag extends Model {
     }
 
     public update(ignoreMaxListHint = true) {
-        const element = this.element.querySelector('.block__icon[data-type="refresh"] svg');
-        if (element.classList.contains("fn__rotate")) {
-            return;
-        }
-        element.classList.add("fn__rotate");
-        fetchPost("/api/tag/getTag", {
+        refreshTree(this.element, "/api/tag/getTag", {
             sort: window.scribli.config.tag.sort,
             app: Constants.SCRIBLI_APPID,
             ignoreMaxListHint
         }, response => {
-            if (this.openNodes) {
-                this.openNodes = this.tree.getExpandIds();
-            }
+            const openNodes = this.tree.element.querySelector("li[data-treetype]") ? this.tree.getExpandIds() : undefined;
             applyTagOrder(response.data, window.scribli.config.tag.sort, decodeHTML);
             this.tree.updateData(response.data);
             if (response.data.length === 0) {
                 this.tree.element.querySelector(".b3-list--empty").textContent = window.scribli.languages.tagEmptyAction;
             }
-            if (this.openNodes) {
-                this.tree.setExpandIds(this.openNodes);
-            } else {
-                this.openNodes = this.tree.getExpandIds();
-            }
-            element.classList.remove("fn__rotate");
-        });
+            if (openNodes) this.tree.setExpandIds(openNodes);
+        }, () => this.update());
     }
 }

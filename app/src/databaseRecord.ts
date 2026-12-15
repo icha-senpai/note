@@ -218,12 +218,14 @@ const editor = (row: HTMLElement, f: Field, value: unknown, change: (v: unknown)
     }
 };
 
-export const openRecordPage = async (box: string, recordID: string, host?: HTMLElement, forceInline = false) => {
+export const openRecordPage = async (box: string, recordID: string, host?: HTMLElement, forceInline = false, opener?: () => HTMLElement, locked?: () => boolean) => {
     const lang = window.scribli.languages;
+    const readOnly = () => window.scribli.config.readonly || locked?.();
     const [, id, itemID] = recordID.split(":");
     let dialog: Dialog;
     let root: HTMLElement;
     let closed = false;
+    let reopening = false;
     const close = (e: CustomEvent<string>) => {
         if (e.detail === box) {
             closed = true;
@@ -244,13 +246,14 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
                 closed = true;
                 root?.replaceChildren();
                 window.removeEventListener("scribli:closeNotebook", close);
+                if (!reopening && document.activeElement === document.body) opener?.()?.focus();
             }
         });
         return dialog.element.querySelector<HTMLElement>("[data-record-root]");
     };
     try {
         const [{database: db}, {record, revision}] = await Promise.all([request(box, id, "describe_database"), request(box, id, "record", {itemID})]);
-        if (closed || host && !host.isConnected) return;
+        if (closed || host && !host.isConnected || opener && document.activeElement !== opener()) return;
         if (db.revision !== record.revision) throw new Error(lang.recordChanged);
         root = surface(record.layout.mode);
         root.className = "record-page";
@@ -258,13 +261,21 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
         const reload = () => {
             root.replaceChildren();
             delete root.dataset.record;
+            reopening = true;
             dialog?.destroy();
-            void openRecordPage(box, recordID, host, forceInline);
+            opener?.()?.focus();
+            void openRecordPage(box, recordID, host, forceInline, opener, locked);
         };
-        add(root, "h2", record.title || itemID);
+        const heading = add(root, "h2", record.title || itemID);
+        if (opener) {
+            heading.tabIndex = -1;
+            heading.focus();
+        }
         button(root, lang.refresh, reload);
-        button(root, lang.databaseObjectProperties, () => openKnowledge(box, "", recordID));
-        if (record.source) button(root, lang.databaseSourceProperties, () => openKnowledge(box, "", record.source));
+        if (!readOnly()) {
+            button(root, lang.databaseObjectProperties, () => openKnowledge(box, "", recordID));
+            if (record.source) button(root, lang.databaseSourceProperties, () => openKnowledge(box, "", record.source));
+        }
         const tabs = add(root, "div");
         const panels = new Map<string, HTMLElement>();
         const rows = new Map<string, HTMLElement>();
@@ -304,14 +315,14 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
                 row.hidden = !cell.visible;
                 rows.set(p.id, row);
                 add(row, "strong", field.name + (p.required ? " *" : ""));
-                if (!cell.editable || window.scribli.config.readonly) add(row, "span", cell.error || format(cell.value));
+                if (!cell.editable || readOnly()) add(row, "span", cell.error || format(cell.value));
                 else editor(row, field, cell.value, value => { edits.set(p.id, value); refresh(); });
             }
         }
         tabs.hidden = panels.size < 2;
         const review = add(root, "div");
         review.setAttribute("role", "status");
-        for (const rule of record.buttons || []) {
+        for (const rule of readOnly() ? [] : record.buttons || []) {
             button(actions, rule.name, async () => {
                 const token = ++version;
                 review.replaceChildren();
@@ -329,6 +340,10 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
                     }
                     if (!changes.length) return;
                     button(review, `${lang.run} (${changes.length})`, async () => {
+                        if (readOnly()) {
+                            review.textContent = lang.recordReadOnly;
+                            return;
+                        }
                         root.inert = true;
                         try {
                             if (rule.native) await request(box, id, "apply_cells", {batch: {...batch, plan: result.batch.plan}});
@@ -343,7 +358,7 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
                 }
             });
         }
-        if (!window.scribli.config.readonly) button(root, lang.databaseBatchPreview, async () => {
+        if (!readOnly()) button(root, lang.databaseBatchPreview, async () => {
             const changes = Array.from(edits).filter(([key]) => !rows.get(key).hidden).map(([keyID, value]) =>
                 value == null ? {itemID, keyID, clear: true} : {itemID, keyID, value});
             const token = ++version;
@@ -360,6 +375,10 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
                 for (const delta of preview.changes) add(review, "div", `${fields.get(delta.keyID).name}: ${format(delta.before)} -> ${format(delta.after)}`);
                 if (!preview.changes.length) return;
                 const apply = button(review, `${lang.apply} (${preview.changes.length})`, async () => {
+                    if (readOnly()) {
+                        review.textContent = lang.recordReadOnly;
+                        return;
+                    }
                     apply.disabled = true;
                     root.inert = true;
                     try {
@@ -378,11 +397,19 @@ export const openRecordPage = async (box: string, recordID: string, host?: HTMLE
             const forward = link.from === recordID;
             const row = add(root, "div");
             button(row, `${forward ? link.fieldName : link.backName || link.fieldName}: ${forward ? link.toTitle : link.fromTitle}`,
-                () => openRecordPage(box, forward ? link.to : link.from));
-            button(row, lang.databaseObjectProperties, () => openKnowledge(box, "", link.id));
+                () => openRecordPage(box, forward ? link.to : link.from, undefined, false, undefined, locked));
+            if (!readOnly()) button(row, lang.databaseObjectProperties, () => openKnowledge(box, "", link.id));
         }
     } catch (e) {
-        if (!closed && (!host || host.isConnected)) add(root || surface("dialog"), "div", e.message).className = "ft__error";
+        if (!closed && (!host || host.isConnected) && (!opener || document.activeElement === opener() || root)) {
+            const error = add(root || surface("dialog"), "div", e.message);
+            error.className = "ft__error";
+            error.setAttribute("role", "alert");
+            if (opener) {
+                error.tabIndex = -1;
+                error.focus();
+            }
+        }
     } finally {
         if (!dialog) window.removeEventListener("scribli:closeNotebook", close);
     }

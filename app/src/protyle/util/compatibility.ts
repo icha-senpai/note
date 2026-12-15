@@ -68,7 +68,7 @@ export const getTextScribliFromTextHTML = (html: string) => {
     };
 };
 
-export const saveExportFile = async (uri: string, msgId?: string) => {
+export const saveExportFile = async (uri: string, msgId?: string, inlineErrors = false) => {
     if (!uri) {
         return;
     }
@@ -117,6 +117,7 @@ export const saveExportFile = async (uri: string, msgId?: string) => {
         if (msgId) {
             hideMessage(msgId);
         }
+        if (inlineErrors) throw e;
         showMessage("saveExportFile failed: " + e);
     }
     /// #else
@@ -131,6 +132,7 @@ export const saveExportFile = async (uri: string, msgId?: string) => {
         if (msgId) {
             hideMessage(msgId);
         }
+        if (inlineErrors) throw e;
         showMessage("saveExportFile failed: " + e);
     }
     /// #endif
@@ -163,6 +165,9 @@ export const getLocalFiles = async () => {
         }
     } else {
         const xmlString = await fetchSyncPost("/api/clipboard/readFilePaths", {});
+        if (xmlString.code !== 0 || !Array.isArray(xmlString.data)) {
+            throw new Error(window.scribli.languages.clipboardReadFailed);
+        }
         if (xmlString.data.length > 0) {
             localFiles = xmlString.data;
         }
@@ -212,26 +217,39 @@ export const readClipboard = async () => {
     }
 };
 
-export const writeText = (text: string) => {
+export const writeTextChecked = async (text: string): Promise<boolean> => {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch {
+            return false;
+        }
+    }
     let range: Range;
     if (getSelection().rangeCount > 0) {
         range = getSelection().getRangeAt(0).cloneRange();
     }
+    const textElement = document.createElement("textarea");
     try {
-        navigator.clipboard.writeText(text);
-    } catch (e) {
-        const textElement = document.createElement("textarea");
         textElement.value = text;
         textElement.style.position = "fixed";  //avoid scrolling to bottom
         document.body.appendChild(textElement);
         textElement.focus();
         textElement.select();
-        document.execCommand("copy");
-        document.body.removeChild(textElement);
+        return document.execCommand("copy");
+    } catch {
+        return false;
+    } finally {
+        textElement.remove();
         if (range) {
             focusByRange(range);
         }
     }
+};
+
+export const writeText = (text: string) => {
+    void writeTextChecked(text);
 };
 
 export const copyPlainText = (text: string) => {

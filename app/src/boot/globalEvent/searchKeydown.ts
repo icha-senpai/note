@@ -27,11 +27,10 @@ const revealSearchGroup = (item: HTMLElement) => {
 };
 
 export const searchKeydown = (app: App, event: KeyboardEvent) => {
-    if (getSelection().rangeCount === 0) {
-        return false;
-    }
-    const range = getSelection().getRangeAt(0);
-    if (hasClosestByClassName(range.startContainer, "protyle", true)) {
+    const target = event.target as HTMLElement;
+    const origin = target.closest?.("#searchUnRefList, #searchInput, #replaceInput, #searchAssetInput")
+        ? target : getSelection().anchorNode;
+    if (!origin || target.closest?.("button, [role='button']") || hasClosestByClassName(origin, "protyle", true)) {
         return false;
     }
     let element: HTMLElement;
@@ -40,7 +39,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
     let unRefEdit;
     let config: Config.IUILayoutTabSearchConfig;
     window.scribli.dialogs.find((item) => {
-        if (item.element.contains(range.startContainer) && item.element.querySelector("#searchList")) {
+        if (item.element.contains(origin) && item.element.querySelector("#searchList")) {
             element = item.element.querySelector(".b3-dialog__body");
             dialog = item;
             config = dialog.data;
@@ -51,7 +50,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
     });
     if (!element) {
         getAllModels().search.find((item) => {
-            if (item.element.contains(range.startContainer)) {
+            if (item.element.contains(origin)) {
                 element = item.element;
                 edit = item.editors.edit;
                 config = item.config;
@@ -96,6 +95,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
         return false;
     }
     if (currentList.getAttribute("data-type") === "search-new") {
+        if (targetId === "replaceInput") return event.key === "Enter";
         if (event.key === "Enter" && config.method === 0) {
             newFile(app, searchInputElement.value);
             return true;
@@ -222,7 +222,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
     if (event.key === "Enter") {
         if (searchType !== "asset") {
             if (targetId === "replaceInput") {
-                replace(element, config, edit, false);
+                if (!event.repeat && !event.isComposing) replace(element, config, edit, false);
             } else {
                 openSearchEditor({
                     rootId: currentList.getAttribute("data-root-id"),
@@ -244,6 +244,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
     }
     const lineHeight = 28;
     const assetPreviewElement = assetsElement.querySelector("#searchAssetPreview");
+    const assetQuery = assetsElement.querySelector<HTMLInputElement>("#searchAssetInput")?.value;
     if (event.key === "ArrowDown") {
         currentList.classList.remove("b3-list-item--focus");
         if (!currentList.nextElementSibling) {
@@ -266,7 +267,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
             listElement.scrollTop = currentList.offsetTop - listElement.clientHeight + lineHeight;
         }
         if (searchType === "asset") {
-            renderPreview(assetPreviewElement, currentList.dataset.id, searchInputElement.value, assetLocal.method);
+            renderPreview(assetPreviewElement, currentList.dataset.id, assetQuery, assetLocal.method);
         } else if (searchType === "doc") {
             getArticle({
                 id: currentList.getAttribute("data-node-id"),
@@ -304,7 +305,7 @@ export const searchKeydown = (app: App, event: KeyboardEvent) => {
             listElement.scrollTop = currentList.offsetTop - lineHeight * 2;
         }
         if (searchType === "asset") {
-            renderPreview(assetPreviewElement, currentList.dataset.id, searchInputElement.value, assetLocal.method);
+            renderPreview(assetPreviewElement, currentList.dataset.id, assetQuery, assetLocal.method);
         } else if (searchType === "doc") {
             getArticle({
                 id: currentList.getAttribute("data-node-id"),

@@ -5,7 +5,7 @@ import {initWindowOpenOverride, isWindows, setStorageVal} from "../protyle/util/
 import {initNativeDialogOverride} from "../protyle/util/compatibility";
 /// #endif
 /// #if !BROWSER
-import {ipcRenderer, webFrame} from "electron";
+import {ipcRenderer} from "electron";
 import * as fs from "fs";
 import * as path from "path";
 import {afterExport} from "../protyle/export/util";
@@ -22,14 +22,14 @@ import {isWindow, setToolbarLeftMac} from "../util/functions";
 import {initStatus} from "../layout/status";
 import {showMessage} from "../dialog/message";
 import {replaceLocalPath} from "../editor/rename";
-import {initBar} from "../layout/topBar";
+import {initBar, initZoom} from "../layout/topBar";
 import {openChangelog} from "./openChangelog";
 import {App} from "../index";
 import {initWindowEvent} from "./globalEvent/event";
 import {sendGlobalShortcut} from "./globalEvent/keydown";
-import {closeWindow} from "../window/closeWin";
+import {closeWindow, prepareWindowClose} from "../window/closeWin";
 import {correctHotkey} from "./globalEvent/commonHotkey";
-import {recordBeforeResizeTop} from "../protyle/util/resize";
+import {recordBeforeResizeTop, scheduleEditorPadding} from "../protyle/util/resize";
 import {processScribliUri} from "../util/uri";
 import {getAllEditor} from "../layout/getAll";
 import {openDesktopOnboarding} from "../onboarding";
@@ -43,16 +43,7 @@ export const onGetConfig = (isStart: boolean, app: App) => {
         workspaceDir: window.scribli.config.system.workspaceDir,
         port: location.port
     });
-    webFrame.setZoomFactor(window.scribli.storage[Constants.LOCAL_ZOOM]);
-    const position = Constants.SIZE_ZOOM.find((item) => item.zoom === window.scribli.storage[Constants.LOCAL_ZOOM]).position;
-    ipcRenderer.send(Constants.SCRIBLI_CMD, {
-        cmd: "setTrafficLightPosition",
-        zoom: window.scribli.storage[Constants.LOCAL_ZOOM],
-        position: {
-            x: position.x,
-            y: (window.scribli.config.appearance.hideToolbar ? 5 * window.scribli.storage[Constants.LOCAL_ZOOM] : 0) + position.y
-        },
-    });
+    initZoom();
     /// #endif
     if (!window.scribli.config.uiLayout || (window.scribli.config.uiLayout && !window.scribli.config.uiLayout.left)) {
         window.scribli.config.uiLayout = Constants.SCRIBLI_EMPTY_LAYOUT;
@@ -95,6 +86,7 @@ export const onGetConfig = (isStart: boolean, app: App) => {
             recordBeforeResizeTop();
             firstResize = false;
         }
+        scheduleEditorPadding();
         window.clearTimeout(resizeTimeout);
         resizeTimeout = window.setTimeout(() => {
             adjustLayout();
@@ -124,23 +116,34 @@ export const initWindow = async (app: App) => {
         cmd: "setSpellCheckerLanguages",
         languages: window.scribli.config.editor.spellcheckLanguages
     });
-    const winOnClose = (close = false) => {
-        exportLayout({
-            cb() {
-                if (window.scribli.config.appearance.closeButtonBehavior === 1 && !close) {
-                    if ("windows" === window.scribli.config.system.os) {
-                        ipcRenderer.send(Constants.SCRIBLI_CONFIG_TRAY, {
-                            languages: window.scribli.languages["_trayMenu"],
-                        });
+    let preparingClose = false;
+    const winOnClose = async (close = false) => {
+        if (preparingClose) return;
+        preparingClose = true;
+        const wasInert = document.body.inert;
+        try {
+            document.body.inert = true;
+            const editors = getAllEditor().map(item => item?.protyle).filter(Boolean);
+            if (!await prepareWindowClose(editors, true)) return;
+            await exportLayout({
+                requireSave: true,
+                errorExit: true,
+                cb() {
+                    if (window.scribli.config.appearance.closeButtonBehavior !== 1 || close) {
+                        void exitScribli();
+                    } else if (window.scribli.config.system.os === "windows") {
+                        ipcRenderer.send(Constants.SCRIBLI_CONFIG_TRAY, {languages: window.scribli.languages["_trayMenu"]});
                     } else {
                         ipcRenderer.send(Constants.SCRIBLI_CMD, "closeButtonBehavior");
                     }
-                } else {
-                    exitScribli();
                 }
-            },
-            errorExit: true
-        });
+            });
+        } catch {
+            showMessage(window.scribli.languages.windowSaveFailed, 6000, "error");
+        } finally {
+            document.body.inert = wasInert;
+            preparingClose = false;
+        }
     };
 
     ipcRenderer.send(Constants.SCRIBLI_EVENT);
@@ -161,9 +164,13 @@ export const initWindow = async (app: App) => {
             setToolbarLeftMac(window.scribli.storage[Constants.LOCAL_ZOOM]);
             setTabPosition();
         } else if (cmd === "maximize") {
+            const transferFocus = document.activeElement?.id === "maxWindow";
             document.body.classList.add("body--maximize");
+            if (transferFocus) document.getElementById("restoreWindow")?.focus();
         } else if (cmd === "unmaximize") {
+            const transferFocus = document.activeElement?.id === "restoreWindow";
             document.body.classList.remove("body--maximize");
+            if (transferFocus) document.getElementById("maxWindow")?.focus();
         }
     });
     if (!isWindow()) {
@@ -299,21 +306,26 @@ ${response.data.replace("%pages", "<span class=totalPages></span>").replace("%pa
         });
         document.body.insertAdjacentHTML("beforeend", `<div class="toolbar__window">
 <div class="toolbar__window-drag"></div>
-<div class="toolbar__item ariaLabel" aria-label="${window.scribli.languages[isAlwaysOnTop ? "unpin" : "pin"]}" id="pinWindow">
+<button type="button" class="toolbar__item ariaLabel" aria-pressed="${isAlwaysOnTop}" aria-label="${window.scribli.languages.windowAlwaysOnTop}" id="pinWindow">
     <svg>
         <use xlink:href="#icon${isAlwaysOnTop ? "Unpin" : "Pin"}"></use>
     </svg>
-</div></div>`);
+</button></div>`);
         const pinElement = document.getElementById("pinWindow");
-        pinElement.addEventListener("click", () => {
-            if (pinElement.getAttribute("aria-label") === window.scribli.languages.pin) {
-                pinElement.querySelector("use").setAttribute("xlink:href", "#iconUnpin");
-                pinElement.setAttribute("aria-label", window.scribli.languages.unpin);
-                ipcRenderer.send(Constants.SCRIBLI_CMD, "setAlwaysOnTopTrue");
-            } else {
-                pinElement.querySelector("use").setAttribute("xlink:href", "#iconPin");
-                pinElement.setAttribute("aria-label", window.scribli.languages.pin);
-                ipcRenderer.send(Constants.SCRIBLI_CMD, "setAlwaysOnTopFalse");
+        pinElement.addEventListener("click", async () => {
+            if (pinElement.hasAttribute("aria-busy")) return;
+            pinElement.setAttribute("aria-busy", "true");
+            try {
+                const pinned = pinElement.getAttribute("aria-pressed") === "true";
+                ipcRenderer.send(Constants.SCRIBLI_CMD, pinned ? "setAlwaysOnTopFalse" : "setAlwaysOnTopTrue");
+                const actual = await ipcRenderer.invoke(Constants.SCRIBLI_GET, {cmd: "isAlwaysOnTop"});
+                pinElement.querySelector("use").setAttribute("xlink:href", actual ? "#iconUnpin" : "#iconPin");
+                pinElement.setAttribute("aria-pressed", String(actual));
+                if (actual === pinned) showMessage(window.scribli.languages.windowPinFailed, 5000, "error");
+            } catch {
+                showMessage(window.scribli.languages.windowPinFailed, 5000, "error");
+            } finally {
+                pinElement.removeAttribute("aria-busy");
             }
         });
     }
@@ -335,26 +347,26 @@ ${response.data.replace("%pages", "<span class=totalPages></span>").replace("%pa
     if ("darwin" !== window.scribli.config.system.os) {
         document.body.classList.add("body--win32");
 
-        const controlsHTML = `<div class="toolbar__item ariaLabel toolbar__item--win" aria-label="${window.scribli.languages.min}" id="minWindow">
+        const controlsHTML = `<button type="button" class="toolbar__item ariaLabel toolbar__item--win" aria-label="${window.scribli.languages.minimizeWindow}" id="minWindow">
     <svg>
         <use xlink:href="#iconMin"></use>
     </svg>
-</div>
-<div aria-label="${window.scribli.languages.max}" class="ariaLabel toolbar__item toolbar__item--win" id="maxWindow">
+</button>
+<button type="button" aria-label="${window.scribli.languages.maximizeWindow}" class="ariaLabel toolbar__item toolbar__item--win" id="maxWindow">
     <svg>
         <use xlink:href="#iconMax"></use>
     </svg>
-</div>
-<div aria-label="${window.scribli.languages.restore}" class="ariaLabel toolbar__item toolbar__item--win" id="restoreWindow">
+</button>
+<button type="button" aria-label="${window.scribli.languages.restore}" class="ariaLabel toolbar__item toolbar__item--win" id="restoreWindow">
     <svg>
         <use xlink:href="#iconRestore"></use>
     </svg>
-</div>
-<div aria-label="${window.scribli.languages.close}" class="ariaLabel toolbar__item toolbar__item--close" id="closeWindow">
+</button>
+<button type="button" aria-label="${window.scribli.languages.close}" class="ariaLabel toolbar__item toolbar__item--close" id="closeWindow">
     <svg>
         <use xlink:href="#iconClose"></use>
     </svg>
-</div>`;
+</button>`;
         if (isWindow()) {
             document.querySelector(".toolbar__window").insertAdjacentHTML("beforeend", controlsHTML);
         } else {

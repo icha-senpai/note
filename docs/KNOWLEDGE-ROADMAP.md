@@ -2,6 +2,8 @@
 
 See [release acceptance](RELEASE-ACCEPTANCE.md) for the requirement map, evidence and remaining checks.
 
+The [migration and source-fidelity backlog](PENDING-MIGRATION-WORK.md) is deferred future work. The current priority is the [desktop UI audit](DESKTOP-UI-AUDIT.md).
+
 Approved direction, not a shipped feature list. The [database plan](DATABASE-ROADMAP.md) remains in scope. Notebooks, documents and blocks are first-class sources of knowledge, not implementation details of a database.
 
 ## Decisions

@@ -4,6 +4,24 @@ import {createSettingSaveQueue} from "./saveQueue";
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
+test("retrying a settings batch does not replay a rejected picker choice", async () => {
+    let reject: (error: Error) => void;
+    let config = {accent: "blue", size: 12};
+    const queue = createSettingSaveQueue({
+        read: () => config,
+        save: data => data.accent === "green" ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve(data),
+        apply: data => { config = data; },
+        status() {},
+    });
+    const color = queue.patchConfirmed("accent", "green");
+    queue.patch("size", 18);
+    reject(new Error("not saved"));
+    await assert.rejects(color, /not saved/);
+    queue.retry();
+    await tick();
+    assert.deepEqual(config, {accent: "blue", size: 18});
+});
+
 test("related settings are sent together in one request", async () => {
     const requests: Array<{mode: number, modeOS: boolean}> = [];
     const queue = createSettingSaveQueue({

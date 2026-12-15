@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -248,6 +249,12 @@ func SearchDocs(keyword string, flashcard bool, excludeIDs []string) (ret []map[
 	}
 
 	for _, rootBlock := range rootBlocks {
+		// Exact ID lookups bypass the keyword query's subtree exclusions.
+		if ast.IsNodeIDPattern(keyword) && slices.ContainsFunc(excludeIDs, func(id string) bool {
+			return id != "" && strings.Contains(rootBlock.Path, id)
+		}) {
+			continue
+		}
 		b := boxes[rootBlock.Box]
 		if nil == b {
 			continue
@@ -2289,17 +2296,26 @@ func moveSorts(rootID, fromBox, toBox string) {
 
 }
 
-func ChangeFileTreeSort(boxID string, paths []string) {
+func ChangeFileTreeSort(boxID string, paths []string) error {
 	if 1 > len(paths) {
-		return
+		return nil
 	}
 
 	FlushTxQueue()
 	box := Conf.Box(boxID)
+	if box == nil {
+		return errors.New(Conf.Language(0))
+	}
 	sortIDs := map[string]int{}
 	max := 0
 	for i, p := range paths {
+		if path.Dir(p) != path.Dir(paths[0]) {
+			return errors.New("documents no longer share a folder")
+		}
 		id := util.GetTreeID(p)
+		if sortIDs[id] != 0 {
+			return errors.New("duplicate document in sort order")
+		}
 		sortIDs[id] = i + 1
 		if i == len(paths)-1 {
 			max = i + 2
@@ -2312,6 +2328,7 @@ func ChangeFileTreeSort(boxID string, paths []string) {
 	files, err := os.ReadDir(absParentPath)
 	if err != nil {
 		logging.LogErrorf("read dir [%s] failed: %s", absParentPath, err)
+		return err
 	}
 
 	sortFolderIDs := map[string]int{}
@@ -2328,27 +2345,33 @@ func ChangeFileTreeSort(boxID string, paths []string) {
 		}
 		sortFolderIDs[id] = val
 	}
+	for id := range sortIDs {
+		if sortFolderIDs[id] == 0 {
+			return errors.New("document list changed; reload before sorting")
+		}
+	}
 
 	confDir := filepath.Join(util.DataDir, box.ID, ".scribli")
 	if err = os.MkdirAll(confDir, 0755); err != nil {
 		logging.LogErrorf("create conf dir failed: %s", err)
-		return
+		return err
 	}
 	confPath := filepath.Join(confDir, "sort.json")
 	fullSortIDs, err := readSortConfMap(confPath)
 	if err != nil {
-		return
+		return err
 	}
 
 	maps.Copy(fullSortIDs, sortFolderIDs)
 
 	if err = writeSortConfMap(confPath, fullSortIDs); err != nil {
-		return
+		return err
 	}
 
 	IncSync()
 
 	pushFiletreeSortChanged(sortFolderIDs)
+	return nil
 }
 
 func (box *Box) fillSort(files *[]*File) {

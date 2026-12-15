@@ -1,9 +1,10 @@
-import {hasClosestByClassName} from "../util/hasClosest";
+import {dismissTagList, genTagList} from "../../util/noRelyPCFunction";
 import {getRandom, isMobile} from "../../util/functions";
 import {hideElements} from "../ui/hideElements";
 import {uploadFiles} from "../upload";
-import {fetchPost} from "../../util/fetch";
-import {getRandomEmoji, openEmojiPanel, unicode2Emoji, updateFileTreeEmoji, updateOutlineEmoji} from "../../emoji";
+import {fetchSyncPost} from "../../util/fetch";
+import {hideMessage, showMessage} from "../../dialog/message";
+import {openEmojiPanel, unicode2Emoji} from "../../emoji";
 import {upDownHint} from "../../util/upDownHint";
 import {openGlobalSearch} from "../../search/util";
 import {Dialog} from "../../dialog";
@@ -11,7 +12,7 @@ import {Constants} from "../../constants";
 import {assetMenu} from "../../menus/protyle";
 import {previewImages} from "../preview/image";
 import {Menu} from "../../plugin/Menu";
-import {escapeHtml} from "../../util/escape";
+import {escapeAttr, escapeHtml} from "../../util/escape";
 
 const bgs = [
     "background:radial-gradient(black 3px, transparent 4px),radial-gradient(black 3px, transparent 4px),linear-gradient(#fff 4px, transparent 0),linear-gradient(45deg, transparent 74px, transparent 75px, #a4a4a4 75px, #a4a4a4 76px, transparent 77px, transparent 109px),linear-gradient(-45deg, transparent 75px, transparent 76px, #a4a4a4 76px, #a4a4a4 77px, transparent 78px, transparent 109px),#fff;background-size: 109px 109px, 109px 109px,100% 6px, 109px 109px, 109px 109px;background-position: 54px 55px, 0px 0px, 0px 0px, 0px 0px, 0px 0px;",
@@ -99,6 +100,18 @@ export class Background {
     private tagsElement: HTMLElement;
     private transparentData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
     private dragOccurred = false;
+    private savingTags = false;
+    private cancelTagDrag?: () => void;
+    private tagError?: string;
+    private savingCover = false;
+    private coverRequest = 0;
+    private cancelPosition?: () => void;
+
+    public cancelHeaderEdit() {
+        this.cancelTagDrag?.();
+        this.coverRequest++;
+        this.cancelPosition?.();
+    }
 
     constructor(protyle: IProtyle) {
         this.element = document.createElement("div");
@@ -139,50 +152,150 @@ export class Background {
 </div>`;
         this.tagsElement = this.element.querySelector(".b3-chips") as HTMLElement;
         this.iconElement = this.element.querySelector(".protyle-background__icon") as HTMLElement;
+        this.iconElement.tabIndex = 0;
+        this.iconElement.setAttribute("role", "button");
+        this.iconElement.setAttribute("aria-label", window.scribli.languages.emoji);
+        this.iconElement.onkeydown = event => {
+            if (!["Enter", " "].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) this.iconElement.click();
+        };
         this.imgElement = this.element.querySelector(".protyle-background__img img") as HTMLImageElement;
         this.actionElements = this.element.querySelectorAll(".protyle-background__action:not(.fn__flex-center) .b3-button");
 
+        const img = this.imgElement;
+        const controls = img.parentElement.querySelectorAll<HTMLElement>(".protyle-icons");
+        const positionButton = controls[0].querySelector<HTMLElement>('[data-type="position"]');
+        const lang = window.scribli.languages;
+        let coverError: string;
+        const snapshot = () => ({id: protyle.block.rootID, cover: this.ial["title-img"] || ""});
+        const saveCover = async (style: string, before = snapshot(), error?: Element) => {
+            if (this.savingCover) return false;
+            const fail = (message: string) => {
+                if (error) error.textContent = message;
+                else coverError = showMessage(message, 4000, "error", coverError);
+                return false;
+            };
+            const valid = () => this.element.isConnected && !protyle.disabled && before.id === protyle.block.rootID &&
+                before.cover === (this.ial["title-img"] || "");
+            if (!valid()) return fail(lang.coverChanged);
+            this.coverRequest++;
+            if (coverError) {
+                hideMessage(coverError);
+                coverError = undefined;
+            }
+            if (style === before.cover) return true;
+            this.savingCover = true;
+            this.element.setAttribute("aria-busy", "true");
+            try {
+                const result = await fetchSyncPost("/api/attr/setBlockAttrs", {
+                    id: before.id, attrs: {"title-img": style}
+                }, undefined, true);
+                if (result.code) return fail(result.msg || lang.coverSaveFailed);
+                if (this.element.isConnected && before.id === protyle.block.rootID &&
+                    (this.ial["title-img"] || "") === before.cover) {
+                    if (style) this.ial["title-img"] = style;
+                    else delete this.ial["title-img"];
+                    this.render(this.ial, before.id);
+                }
+                return true;
+            } catch {
+                return fail(lang.coverSaveFailed);
+            } finally {
+                this.savingCover = false;
+                this.element.removeAttribute("aria-busy");
+            }
+        };
+        const upload = (files: FileList | File[], input?: HTMLInputElement) => {
+            if (protyle.disabled || this.savingCover || !files[0]?.type.startsWith("image/")) return;
+            const before = snapshot();
+            const request = ++this.coverRequest;
+            uploadFiles(protyle, [files[0]], input, responseText => {
+                if (request !== this.coverRequest) return;
+                try {
+                    const result = JSON.parse(responseText);
+                    const url = Object.values(result.data?.succMap || {})[0];
+                    if (result.code || !url) throw new Error();
+                    void saveCover(`background-image:url("${url}")`, before);
+                } catch {
+                    coverError = showMessage(lang.coverSaveFailed, 4000, "error", coverError);
+                }
+            });
+        };
+        const setPosition = (value: number) => {
+            img.style.objectPosition = `center ${Math.min(100, Math.max(0, value)).toFixed(2)}%`;
+        };
+        const positionY = () => {
+            const offset = img.style.objectPosition.split(" ")[1];
+            const overflow = img.naturalHeight * img.clientWidth / img.naturalWidth - img.clientHeight;
+            if (offset?.endsWith("px") && overflow > 0) return -parseFloat(offset) / overflow * 100;
+            return offset?.endsWith("%") ? parseFloat(offset) : 50;
+        };
+        controls.forEach(group => group.querySelectorAll<HTMLElement>("[data-type]").forEach(button => {
+            button.tabIndex = 0;
+            button.setAttribute("role", "button");
+            button.onkeydown = event => {
+                if (!["Enter", " "].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat) button.click();
+            };
+        }));
+        let endDrag: () => void;
+        const exitPosition = () => {
+            endDrag?.();
+            this.cancelPosition = undefined;
+            img.style.cursor = "";
+            controls[0].classList.remove("fn__none");
+            controls[1].classList.add("fn__none");
+            controls[2].classList.add("fn__none");
+        };
+        this.element.addEventListener("keydown", event => {
+            if (!this.cancelPosition || !["Escape", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.key === "Escape" || protyle.disabled) {
+                this.cancelPosition();
+                positionButton.focus();
+                return;
+            }
+            const delta = (event.shiftKey ? 10 : 1) * (event.key === "ArrowUp" ? -1 : 1);
+            setPosition(event.key === "Home" ? 0 : event.key === "End" ? 100 : positionY() + delta);
+        });
         this.element.addEventListener("dragover", async (event) => {
             event.preventDefault();
         });
-        this.element.addEventListener("drop", async (event: DragEvent & { target: HTMLElement }) => {
-            if (event.dataTransfer.types[0] === "Files" && event.dataTransfer.files[0].type.indexOf("image") !== -1) {
-                uploadFiles(protyle, [event.dataTransfer.files[0]], undefined, (responseText) => {
-                    const response = JSON.parse(responseText);
-                    const style = `background-image:url("${response.data.succMap[Object.keys(response.data.succMap)[0]]}")`;
-                    this.ial["title-img"] = style;
-                    this.render(this.ial, protyle.block.rootID);
-                    fetchPost("/api/attr/setBlockAttrs", {
-                        id: protyle.block.rootID,
-                        attrs: {"title-img": style}
-                    });
-                });
-            }
+        this.element.addEventListener("drop", event => {
+            if (!event.dataTransfer.files.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            upload(event.dataTransfer.files);
         });
         this.imgElement.addEventListener("mousedown", (event: MouseEvent & { target: HTMLElement }) => {
             event.preventDefault();
-            if (!this.element.firstElementChild.querySelector(".protyle-icons").classList.contains("fn__none")) {
+            if (!this.cancelPosition || protyle.disabled || event.button !== 0) {
                 return;
             }
             const y = event.clientY;
             const documentSelf = document;
             const height = this.imgElement.naturalHeight * this.imgElement.clientWidth / this.imgElement.naturalWidth - this.imgElement.clientHeight;
-            let originalPositionY = parseFloat(this.imgElement.style.objectPosition.substring(7)) || 50;
-            if (this.imgElement.style.objectPosition.endsWith("px")) {
-                originalPositionY = -parseInt(this.imgElement.style.objectPosition.substring(7)) / height * 100;
-            }
+            if (!Number.isFinite(height) || height <= 0) return;
+            const originalPositionY = positionY();
             documentSelf.onmousemove = (moveEvent: MouseEvent) => {
-                this.imgElement.style.objectPosition = `center ${((y - moveEvent.clientY) / height * 100 + originalPositionY).toFixed(2)}%`;
-                event.preventDefault();
+                if (protyle.disabled) return this.cancelPosition?.();
+                setPosition((y - moveEvent.clientY) / height * 100 + originalPositionY);
+                moveEvent.preventDefault();
             };
 
-            documentSelf.onmouseup = () => {
+            endDrag = () => {
+                window.removeEventListener("blur", endDrag);
                 documentSelf.onmousemove = null;
                 documentSelf.onmouseup = null;
-                documentSelf.ondragstart = null;
-                documentSelf.onselectstart = null;
-                documentSelf.onselect = null;
+                endDrag = undefined;
             };
+            documentSelf.onmouseup = endDrag;
+            window.addEventListener("blur", endDrag);
         });
         this.element.querySelector("input").addEventListener("change", (event: InputEvent & {
             target: HTMLInputElement
@@ -190,16 +303,7 @@ export class Background {
             if (event.target.files.length === 0) {
                 return;
             }
-            uploadFiles(protyle, event.target.files, event.target, (responseText) => {
-                const response = JSON.parse(responseText);
-                const style = `background-image:url("${response.data.succMap[Object.keys(response.data.succMap)[0]]}")`;
-                this.ial["title-img"] = style;
-                this.render(this.ial, protyle.block.rootID);
-                fetchPost("/api/attr/setBlockAttrs", {
-                    id: protyle.block.rootID,
-                    attrs: {"title-img": style}
-                });
-            });
+            upload(event.target.files, event.target);
         });
         this.element.addEventListener("click", (event) => {
             if (this.dragOccurred) {
@@ -221,68 +325,75 @@ export class Background {
                     window.scribli.menus.menu.remove();
                     break;
                 } else if (type === "position" && !protyle.disabled) {
+                    this.coverRequest++;
+                    const initial = img.style.objectPosition;
+                    this.cancelPosition = () => {
+                        exitPosition();
+                        img.style.objectPosition = initial;
+                    };
                     const iconElements = this.element.firstElementChild.querySelectorAll(".protyle-icons");
                     iconElements[0].classList.add("fn__none");
                     iconElements[1].classList.remove("fn__none");
                     iconElements[2].classList.remove("fn__none");
                     this.imgElement.style.cursor = "move";
+                    controls[2].querySelector<HTMLElement>('[data-type="confirm"]').focus();
                     event.preventDefault();
                     event.stopPropagation();
                     break;
                 } else if (type === "cancel" || type === "confirm") {
-                    this.imgElement.style.cursor = "";
-                    const iconElements = this.element.firstElementChild.querySelectorAll(".protyle-icons");
-                    iconElements[0].classList.remove("fn__none");
-                    iconElements[1].classList.add("fn__none");
-                    iconElements[2].classList.add("fn__none");
-                    if (type === "confirm") {
-                        const style = `background-image:url("${this.imgElement.getAttribute("src")}");object-position:${this.imgElement.style.objectPosition}`;
-                        this.ial["title-img"] = style;
-                        fetchPost("/api/attr/setBlockAttrs", {
-                            id: protyle.block.rootID,
-                            attrs: {"title-img": style}
-                        });
-                    } else {
-                        this.render(this.ial, protyle.block.rootID);
+                    const draft = img.style.objectPosition;
+                    this.cancelPosition?.();
+                    if (type === "confirm" && !protyle.disabled && draft !== img.style.objectPosition) {
+                        void saveCover(`background-image:url("${img.getAttribute("src")}");object-position:${draft}`);
                     }
+                    positionButton.focus();
                     event.preventDefault();
                     event.stopPropagation();
                     break;
-                } else if (type === "open-emoji" && !protyle.disabled) {
-                    const rect = this.iconElement.getBoundingClientRect();
-                    openEmojiPanel(protyle.block.rootID, "doc", {
+                } else if ((type === "open-emoji" || type === "icon") && !protyle.disabled) {
+                    const rect = target.getBoundingClientRect();
+                    const id = protyle.block.rootID;
+                    const before = this.ial.icon;
+                    openEmojiPanel(id, "doc", {
                         x: rect.left,
                         y: rect.bottom,
                         h: rect.height,
                         w: rect.width
-                    }, undefined, target.querySelector("img"));
+                    }, emoji => {
+                        if (!this.element.isConnected || protyle.block.rootID !== id) return;
+                        if (this.ial.icon === before) {
+                            this.ial.icon = emoji;
+                            this.render(this.ial, id);
+                        }
+                        protyle.model?.parent.setDocIcon(emoji);
+                    }, target.querySelector("img"), undefined, () => !protyle.disabled &&
+                        this.element.isConnected && protyle.block.rootID === id && this.ial.icon === before);
                     event.preventDefault();
                     event.stopPropagation();
                     break;
                 } else if (type === "show-random" && !protyle.disabled) {
+                    const before = snapshot();
                     const dialog = new Dialog({
                         title: window.scribli.languages.builtIn,
                         content: "",
-                        width: isMobile() ? "92vw" : "912px",
+                        width: "min(92vw, 912px)",
                         height: isMobile() ? "80vh" : "70vh",
                     });
                     dialog.element.setAttribute("data-key", Constants.DIALOG_BACKGROUNDRANDOM);
 
                     let html = "";
                     bgs.forEach((item: string, index: number) => {
-                        html += `<div data-index="${index}" style="height: 128px;${item}" class="b3-card"></div>`;
+                        html += `<button aria-label="${lang.builtIn} ${index + 1}" data-index="${index}" style="height: 128px;${item}" class="b3-card"></button>`;
                     });
                     dialog.element.querySelector(".b3-dialog__body").innerHTML = `<div class="b3-cards" style="padding: 16px">${html}</div>`;
-                    dialog.element.addEventListener("click", (event) => {
+                    dialog.element.addEventListener("click", async (event) => {
                         const target = event.target as HTMLElement;
                         if (target.classList.contains("b3-card")) {
-                            this.ial["title-img"] = bgs[parseInt(target.getAttribute("data-index"))];
-                            this.render(this.ial, protyle.block.rootID);
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id: protyle.block.rootID,
-                                attrs: {"title-img": this.ial["title-img"]}
-                            });
-                            dialog.destroy();
+                            if (this.savingCover) return;
+                            dialog.setCloseDisabled(true);
+                            const saved = await saveCover(bgs[Number(target.dataset.index)], before);
+                            dialog.setCloseDisabled(false);
+                            if (saved) dialog.destroy();
                         }
                     });
 
@@ -290,63 +401,25 @@ export class Background {
                     event.stopPropagation();
                     break;
                 } else if (type === "random" && !protyle.disabled) {
-                    this.ial["title-img"] = bgs[getRandom(0, bgs.length - 1)];
-                    this.render(this.ial, protyle.block.rootID);
-                    fetchPost("/api/attr/setBlockAttrs", {
-                        id: protyle.block.rootID,
-                        attrs: {"title-img": this.ial["title-img"]}
-                    });
+                    void saveCover(bgs[getRandom(0, bgs.length - 1)]);
                     event.preventDefault();
                     event.stopPropagation();
                     break;
                 } else if (type === "asset" && !protyle.disabled) {
+                    const before = snapshot();
                     const rect = target.getBoundingClientRect();
                     assetMenu(protyle, {
                         x: target.parentElement.getBoundingClientRect().right,
                         y: rect.bottom + 8,
                         isLeft: true,
                     }, (url) => {
-                        this.ial["title-img"] = `background-image:url("${url}")`;
-                        this.render(this.ial, protyle.block.rootID);
-                        fetchPost("/api/attr/setBlockAttrs", {
-                            id: protyle.block.rootID,
-                            attrs: {"title-img": this.ial["title-img"]}
-                        });
+                        void saveCover(`background-image:url("${url}")`, before);
                     }, Constants.SCRIBLI_ASSETS_IMAGE);
                     event.preventDefault();
                     event.stopPropagation();
                     break;
                 } else if (type === "remove" && !protyle.disabled) {
-                    delete this.ial["title-img"];
-                    this.render(this.ial, protyle.block.rootID);
-                    fetchPost("/api/attr/setBlockAttrs", {
-                        id: protyle.block.rootID,
-                        attrs: {"title-img": ""}
-                    });
-                    event.preventDefault();
-                    event.stopPropagation();
-                    break;
-                } else if (type === "icon" && !protyle.disabled) {
-                    const emoji = getRandomEmoji();
-                    if (emoji) {
-                        updateFileTreeEmoji(emoji, protyle.block.rootID);
-                        updateOutlineEmoji(emoji, protyle.block.rootID);
-                        fetchPost("/api/attr/setBlockAttrs", {
-                            id: protyle.block.rootID,
-                            attrs: {"icon": emoji}
-                        });
-                        if (protyle.model) {
-                            protyle.model.parent.setDocIcon(emoji);
-                        }
-                        this.iconElement.classList.remove("fn__none");
-                        const rect = this.iconElement.getBoundingClientRect();
-                        openEmojiPanel(protyle.block.rootID, "doc", {
-                            x: rect.left,
-                            y: rect.bottom,
-                            h: rect.height,
-                            w: rect.width
-                        });
-                    }
+                    void saveCover("");
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -356,11 +429,13 @@ export class Background {
                     event.stopPropagation();
                     break;
                 } else if (type === "link" && !protyle.disabled) {
+                    const before = snapshot();
                     const dialog = new Dialog({
                         title: window.scribli.languages.link,
-                        width: isMobile() ? "92vw" : "520px",
+                        width: "min(92vw, 520px)",
                         content: `<div class="b3-dialog__content">
-        <input class="b3-text-field fn__block" value="${this.imgElement.src.startsWith("data:") ? "" : this.imgElement.getAttribute("src")}">
+        <input class="b3-text-field fn__block" aria-label="${lang.imageURL}">
+        <div class="ft__error ft__breakword" role="alert"></div>
 </div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
@@ -368,21 +443,37 @@ export class Background {
 </div>`,
                     });
                     dialog.element.setAttribute("data-key", Constants.DIALOG_BACKGROUNDLINK);
-                    const btnsElement = dialog.element.querySelectorAll(".b3-button");
+                    const btnsElement = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-button");
+                    const input = dialog.element.querySelector("input");
+                    const error = dialog.element.querySelector('[role="alert"]');
+                    input.value = img.src.startsWith("data:") ? "" : img.getAttribute("src");
                     btnsElement[0].addEventListener("click", () => {
                         dialog.destroy();
                     });
-                    btnsElement[1].addEventListener("click", () => {
-                        const style = `background-image:url("${dialog.element.querySelector("input").value}");`;
-                        this.ial["title-img"] = style;
-                        this.render(this.ial, protyle.block.rootID);
-                        fetchPost("/api/attr/setBlockAttrs", {
-                            id: protyle.block.rootID,
-                            attrs: {"title-img": this.ial["title-img"]}
-                        });
-                        dialog.destroy();
+                    btnsElement[1].addEventListener("click", async () => {
+                        const url = input.value.trim();
+                        if (!url || url.includes('"')) {
+                            error.textContent = lang.coverUrlRequired;
+                            input.focus();
+                            return;
+                        }
+                        if (url === img.getAttribute("src")) return dialog.destroy();
+                        dialog.setCloseDisabled(true);
+                        input.disabled = btnsElement[0].disabled = btnsElement[1].disabled = true;
+                        const saved = await saveCover(`background-image:url("${url}")`, before, error);
+                        dialog.setCloseDisabled(false);
+                        if (saved) return dialog.destroy();
+                        input.disabled = btnsElement[0].disabled = btnsElement[1].disabled = false;
+                        btnsElement[1].textContent = lang.retry;
+                        input.focus();
                     });
-                    dialog.element.querySelector("input").focus();
+                    input.onkeydown = key => {
+                        if (key.key !== "Enter" || key.isComposing) return;
+                        key.preventDefault();
+                        key.stopPropagation();
+                        btnsElement[1].click();
+                    };
+                    input.select();
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -392,8 +483,8 @@ export class Background {
                     event.stopPropagation();
                     break;
                 } else if (type === "remove-tag" && !protyle.disabled) {
-                    target.parentElement.remove();
-                    this.removeTag(protyle);
+                    const name = target.parentElement.textContent.trim();
+                    void this.saveTags(protyle, this.getTags().filter(tag => tag !== name));
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -402,28 +493,38 @@ export class Background {
             }
         });
 
+        this.tagsElement.addEventListener("keydown", event => {
+            const chip = (event.target as HTMLElement).closest<HTMLElement>(".b3-chip");
+            if (!chip) return;
+            const tags = this.getTags();
+            const index = tags.indexOf(chip.textContent.trim());
+            if (index < 0) return;
+            if (["Enter", " "].includes(event.key) && event.target === chip) {
+                if (!event.repeat) chip.click();
+            } else if (!protyle.disabled && (event.key === "Delete" ||
+                (event.target !== chip && ["Enter", " "].includes(event.key)))) {
+                if (!event.repeat) {
+                    tags.splice(index, 1);
+                    void this.saveTags(protyle, tags, Math.min(index, tags.length - 1));
+                }
+            } else if (!protyle.disabled && event.altKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+                const next = index + (event.key === "ArrowLeft" ? -1 : 1);
+                if (next >= 0 && next < tags.length) {
+                    [tags[index], tags[next]] = [tags[next], tags[index]];
+                    void this.saveTags(protyle, tags, next);
+                }
+            } else return;
+            event.preventDefault();
+            event.stopPropagation();
+        });
         this.element.addEventListener("mousedown", (event: MouseEvent) => {
             this.dragOccurred = false;
-            if (protyle.disabled) return;
+            if (protyle.disabled || this.savingTags || event.button !== 0) return;
 
             const target = event.target as HTMLElement;
-            const isCloseBtn = !!target.closest(".b3-chip__close");
-            let chipElement = target.closest(".b3-chip") as HTMLElement;
-
-            if (!chipElement && target.closest(".b3-chips__doctag")) {
-                const rects = Array.from(this.element.querySelectorAll(".b3-chip")).map(el => ({
-                    el: el as HTMLElement,
-                    rect: el.getBoundingClientRect()
-                }));
-                if (rects.length > 0) {
-                    chipElement = rects.reduce((prev, curr) => {
-                        return Math.abs(curr.rect.left + curr.rect.width / 2 - event.clientX) <
-                        Math.abs(prev.rect.left + prev.rect.width / 2 - event.clientX) ? curr : prev;
-                    }).el;
-                }
-            }
-
-            if (!chipElement) return;
+            const chipElement = target.closest<HTMLElement>(".b3-chip");
+            if (!chipElement || target.closest(".b3-chip__close")) return;
+            const sibling = chipElement.nextElementSibling;
 
             event.preventDefault();
 
@@ -487,60 +588,76 @@ export class Background {
                 }
             };
 
-            const onMouseUp = (upEvent: MouseEvent) => {
-                document.onmousemove = null;
-                document.onmouseup = null;
-                document.body.style.cursor = "";
-
+            const cancel = () => {
+                this.cancelTagDrag = undefined;
+                document.removeEventListener("mousemove", onMouseMove);
+                document.removeEventListener("mouseup", onMouseUp);
+                window.removeEventListener("blur", cancel);
+                window.removeEventListener("keydown", escape, true);
                 if (isDragging) {
                     this.dragOccurred = true;
-                    upEvent.preventDefault();
-                    upEvent.stopPropagation();
-
-                    if (dragClone) {
-                        dragClone.remove();
-                        dragClone = null;
-                    }
+                    document.body.style.cursor = "";
+                    dragClone?.remove();
                     chipElement.classList.remove("b3-chip--dragging");
-
-                    const tags = this.getTags();
-                    const tagsString = tags.toString();
-                    if (tagsString !== this.ial.tags) {
-                        this.ial.tags = tagsString;
-                        fetchPost("/api/attr/setBlockAttrs", {
-                            id: protyle.block.rootID,
-                            attrs: {"tags": tagsString}
-                        });
-                    }
-                } else if (isCloseBtn) {
-                    target.closest(".b3-chip__close").dispatchEvent(new MouseEvent("click", {bubbles: true}));
+                    if (sibling?.isConnected) sibling.before(chipElement);
                 }
             };
-
-            document.onmousemove = (e) => onMouseMove(e as MouseEvent);
-            document.onmouseup = (e) => onMouseUp(e as MouseEvent);
+            const escape = (key: KeyboardEvent) => {
+                if (key.key !== "Escape") return;
+                key.preventDefault();
+                key.stopPropagation();
+                cancel();
+            };
+            const onMouseUp = (upEvent: MouseEvent) => {
+                const tags = this.getTags();
+                cancel();
+                if (isDragging && this.tagsElement.contains(upEvent.target as Node)) void this.saveTags(protyle, tags);
+            };
+            this.cancelTagDrag = cancel;
+            document.addEventListener("mousemove", onMouseMove);
+            document.addEventListener("mouseup", onMouseUp);
+            window.addEventListener("blur", cancel);
+            window.addEventListener("keydown", escape, true);
         });
     }
 
-    private removeTag(protyle: IProtyle, cb?: () => void) {
-        const tags = this.getTags();
-        fetchPost("/api/attr/setBlockAttrs", {
-            id: protyle.block.rootID,
-            attrs: {"tags": tags.toString()}
-        }, () => {
-            if (cb) {
-                cb();
+    private async saveTags(protyle: IProtyle, tags: string[], focus?: number, status?: Element) {
+        const id = protyle.block.rootID;
+        if (this.savingTags || protyle.disabled || !this.element.isConnected || id !== this.element.dataset.nodeId) return false;
+        const before = this.ial.tags || "";
+        const value = tags.join(",");
+        if (value === before) return true;
+        this.savingTags = true;
+        this.tagsElement.setAttribute("aria-busy", "true");
+        const focused = document.activeElement;
+        if (this.tagError) hideMessage(this.tagError);
+        try {
+            const result = await fetchSyncPost("/api/attr/setBlockAttrs", {id, attrs: {tags: value}}, undefined, true);
+            if (result.code) throw new Error(result.msg);
+            if (id !== protyle.block.rootID || !this.element.isConnected) return false;
+            if ((this.ial.tags || "") === before) {
+                if (value) this.ial.tags = value;
+                else delete this.ial.tags;
+                this.render(this.ial, id);
             }
-        });
-        if (tags.length === 0) {
-            delete this.ial.tags;
-        } else {
-            this.ial.tags = tags.toString();
+            if (focus !== undefined && (document.activeElement === focused || document.activeElement === document.body)) {
+                (this.tagsElement.querySelectorAll<HTMLElement>(".b3-chip")[focus] || this.actionElements[0] as HTMLElement).focus();
+            }
+            return true;
+        } catch {
+            const message = window.scribli.languages.docTagSaveFailed;
+            if (status?.isConnected) status.textContent = message;
+            else this.tagError = showMessage(message, 4000, "error");
+            return false;
+        } finally {
+            this.savingTags = false;
+            this.tagsElement.removeAttribute("aria-busy");
         }
-        this.render(this.ial, protyle.block.rootID);
     }
 
     public render(ial: Record<string, string>, rootId: string) {
+        this.cancelTagDrag?.();
+        this.cancelPosition?.();
         const img = ial["title-img"];
         const icon = ial.icon;
         const tags = ial.tags;
@@ -552,7 +669,7 @@ export class Background {
                 if (!item.replace(/ /g, "")) {
                     return;
                 }
-                html += `<div class="b3-chip b3-chip--middle b3-chip--pointer" data-type="open-search">${escapeHtml(item)}<svg class="b3-chip__close" data-type="remove-tag"><use xlink:href="#iconClose"></use></svg></div>`;
+                html += `<div class="b3-chip b3-chip--middle b3-chip--pointer" role="button" tabindex="0" aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight Delete" data-type="open-search">${escapeHtml(item)}<svg class="b3-chip__close" role="button" tabindex="0" aria-label="${window.scribli.languages.remove} ${escapeAttr(escapeHtml(item))}" data-type="remove-tag"><use xlink:href="#iconClose"></use></svg></div>`;
             });
             this.tagsElement.innerHTML = `${html}
 <div class="protyle-background__action fn__flex-center">
@@ -606,122 +723,108 @@ export class Background {
 
     private openTag(protyle: IProtyle, target: HTMLElement) {
         window.scribli.menus.menu.remove();
-        const menu = new Menu();
+        const id = protyle.block.rootID;
+        const lang = window.scribli.languages;
+        const listID = `tags-${Lute.NewNodeID()}`;
+        const menu = new Menu("doc-tags");
         menu.addItem({
             iconHTML: "",
             type: "empty",
             label: `<div class="fn__flex-column b3-menu__filter">
-    <input class="b3-text-field fn__flex-shrink" placeholder="${window.scribli.languages.tag}"/>
+    <input class="b3-text-field fn__flex-shrink" aria-label="${lang.addTag}" placeholder="${lang.tag}" role="combobox" aria-controls="${listID}" aria-expanded="false"/>
+    <div role="status" style="white-space:normal"></div>
     <div class="fn__hr"></div>
-    <div class="b3-list fn__flex-1 b3-list--background">
-        <img style="margin: 0 auto;display: block;width: 64px;height: 64px" src="/stage/loading-pure.svg">
-    </div>
+    <div id="${listID}" role="listbox" aria-multiselectable="true" class="b3-list fn__flex-1 b3-list--background" style="overflow:auto;max-height:42vh"></div>
 </div>`,
             bind: (element) => {
                 const listElement = element.querySelector(".b3-list--background");
-                fetchPost("/api/search/searchTag", {
-                    k: "",
-                }, (response) => {
-                    let html = "";
-                    const currentTags = this.getTags();
-                    response.data.tags.forEach((item: string, index: number) => {
-                        html += `<div class="b3-list-item b3-list-item--narrow${index === 0 ? " b3-list-item--focus" : ""}">
-    <div class="fn__flex-1">${item}</div>
-    ${currentTags.includes(Lute.UnEscapeHTMLStr(item)) ? '<svg class="b3-menu__checked"><use xlink:href="#iconSelect"></use></svg>' : ""}
-</div>`;
-                    });
-                    listElement.innerHTML = html;
-                });
                 const inputElement = element.querySelector("input");
+                const status = element.querySelector('[role="status"]');
+                let failed = false;
+                const current = () => inputElement.isConnected && id === protyle.block.rootID;
+                const search = () => {
+                    failed = false;
+                    status.textContent = lang.loading;
+                    inputElement.removeAttribute("aria-activedescendant");
+                    inputElement.setAttribute("aria-expanded", "false");
+                    genTagList(listElement, inputElement.value.trim(), error => {
+                        if (!current()) return;
+                        failed = error;
+                        status.textContent = error ? lang.tagLookupFailed : listElement.childElementCount ? "" : lang.emptyContent;
+                        const tags = this.getTags();
+                        listElement.querySelectorAll<HTMLElement>(".b3-list-item").forEach((row, index) => {
+                            const label = (row.querySelector("mark") && row.dataset.type === "new" ?
+                                row.querySelector("mark") : row).textContent.trim();
+                            row.dataset.tag = label;
+                            row.id = `${listID}-${index}`;
+                            row.classList.add("b3-list-item--narrow");
+                            row.setAttribute("role", "option");
+                            row.setAttribute("aria-selected", String(tags.includes(label)));
+                            if (tags.includes(label)) row.insertAdjacentHTML("beforeend", '<svg class="b3-menu__checked"><use xlink:href="#iconSelect"></use></svg>');
+                            if (row.classList.contains("b3-list-item--focus")) inputElement.setAttribute("aria-activedescendant", row.id);
+                        });
+                        inputElement.setAttribute("aria-expanded", String(!!listElement.childElementCount));
+                        window.scribli.menus.menu.resetPosition();
+                    });
+                };
+                const toggle = async (tag: string) => {
+                    if (!tag || !current() || protyle.disabled || this.savingTags || listElement.hasAttribute("aria-busy")) return;
+                    if (tag.includes(",")) {
+                        status.textContent = lang.docTagComma;
+                        return;
+                    }
+                    const tags = this.getTags();
+                    const next = tags.includes(tag) ? tags.filter(item => item !== tag) : [...tags, tag];
+                    inputElement.readOnly = true;
+                    status.textContent = lang.loading;
+                    const saved = await this.saveTags(protyle, next, undefined, status);
+                    if (!current()) return;
+                    inputElement.readOnly = false;
+                    inputElement.focus();
+                    if (!saved) return;
+                    inputElement.value = "";
+                    search();
+                };
                 inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
                     event.stopPropagation();
-                    if (event.isComposing) {
-                        return;
-                    }
-                    upDownHint(listElement, event);
+                    if (event.isComposing) return;
                     if (event.key === "Enter") {
-                        const currentElement = listElement.querySelector(".b3-list-item--focus") as HTMLElement;
-                        this.addTags(currentElement ?
-                            (currentElement.dataset.type === "new" ? currentElement.querySelector("mark").textContent.trim() : currentElement.textContent.trim()) :
-                            inputElement.value.trim(), protyle, () => {
-                            inputElement.value = "";
-                            inputElement.dispatchEvent(new CustomEvent("input"));
-                        });
+                        event.preventDefault();
+                        const row = listElement.querySelector<HTMLElement>(".b3-list-item--focus");
+                        if (!event.repeat) void toggle(row?.dataset.tag || inputElement.value.trim());
                     } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        dismissTagList(listElement);
                         window.scribli.menus.menu.remove();
+                        this.element.querySelector<HTMLElement>('[data-type="tag"]:not(.fn__none)')?.focus();
+                    } else if (event.key === "ArrowDown" && failed) {
+                        event.preventDefault();
+                        search();
+                    } else if (!inputElement.readOnly) {
+                        const row = upDownHint(listElement, event);
+                        if (row) inputElement.setAttribute("aria-activedescendant", row.id);
                     }
                 });
-                inputElement.addEventListener("input", (event) => {
+                inputElement.addEventListener("input", (event: InputEvent) => {
                     event.stopPropagation();
-                    fetchPost("/api/search/searchTag", {
-                        k: inputElement.value.trim(),
-                    }, (response) => {
-                        let searchHTML = "";
-                        let hasKey = false;
-                        const currentTags = this.getTags();
-                        response.data.tags.forEach((item: string, index: number) => {
-                            searchHTML += `<div class="b3-list-item b3-list-item--narrow${index === 0 ? " b3-list-item--focus" : ""}">
-    <div class="fn__flex-1">${item}</div>
-    ${currentTags.includes(Lute.UnEscapeHTMLStr(item.replace(/<mark>/g, "").replace(/<\/mark>/g, ""))) ? '<svg class="b3-menu__checked"><use xlink:href="#iconSelect"></use></svg>' : ""}
-</div>`;
-                            if (item === `<mark>${response.data.k}</mark>`) {
-                                hasKey = true;
-                            }
-                        });
-                        if (!hasKey && response.data.k) {
-                            searchHTML = `<div data-type="new" class="b3-list-item b3-list-item--narrow${searchHTML ? "" : " b3-list-item--focus"}"><div class="fn__flex-1">${window.scribli.languages.new} <mark>${escapeHtml(response.data.k)}</mark></div></div>` + searchHTML;
-                        }
-                        listElement.innerHTML = searchHTML;
-                    });
+                    if (!event.isComposing) search();
                 });
+                inputElement.addEventListener("compositionend", search);
                 listElement.addEventListener("click", (event) => {
-                    const target = event.target as HTMLElement;
-                    const listItemElement = hasClosestByClassName(target, "b3-list-item");
-                    if (!listItemElement) {
-                        return;
-                    }
-                    this.addTags(listItemElement.dataset.type === "new" ? listItemElement.querySelector("mark").textContent.trim() : listItemElement.textContent.trim(),
-                        protyle, () => {
-                            inputElement.value = "";
-                            inputElement.dispatchEvent(new CustomEvent("input"));
-                            inputElement.focus();
-                        });
+                    event.stopPropagation();
+                    void toggle((event.target as HTMLElement).closest<HTMLElement>("[data-tag]")?.dataset.tag);
                 });
+                search();
             }
         });
         const itemsElement = menu.element.querySelector(".b3-menu__items");
-        itemsElement.setAttribute("style", "overflow: initial");
+        itemsElement.setAttribute("style", "overflow: initial;width:min(320px, 88vw)");
         const rect = target.getBoundingClientRect();
         menu.open({x: rect.left, y: rect.top + rect.height});
         menu.element.querySelector("input").focus();
     }
 
-    private getTags(removeTag?: string) {
-        const tags: string[] = [];
-        this.tagsElement.querySelectorAll(".b3-chip").forEach(item => {
-            const tagText = item.textContent.trim();
-            if (removeTag && tagText === removeTag) {
-                item.remove();
-            }
-            tags.push(tagText);
-        });
-        return tags;
-    }
-
-    private addTags(tag: string, protyle: IProtyle, cb: () => void) {
-        const tags = this.getTags(tag);
-        if (tags.includes(tag)) {
-            this.removeTag(protyle, cb);
-            return;
-        }
-        tags.push(tag);
-        fetchPost("/api/attr/setBlockAttrs", {
-            id: protyle.block.rootID,
-            attrs: {"tags": tags.toString()}
-        }, () => {
-            cb();
-        });
-        this.ial.tags = tags.toString();
-        this.render(this.ial, protyle.block.rootID);
+    private getTags() {
+        return Array.from(this.tagsElement.querySelectorAll(".b3-chip"), chip => chip.textContent.trim());
     }
 }

@@ -73,9 +73,21 @@
   .writing-layout__sample[data-writing-spacing="#{$key}"] p { line-height: $height; }
 }
 
+.reusable-uses [data-list] button {
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  max-width: 100%;
+}
+
 .reusable-editor {
   select { max-width: 100%; margin: 8px 0; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24vh; overflow: auto; }
+}
+
+.protyle-wysiwyg[data-readonly="true"] .reusable-placement [data-passage-edit] {
+  display: none;
 }
 
 .protyle-wysiwyg .reusable-placement {
@@ -83,7 +95,7 @@
   padding-inline-start: 12px;
   overflow-wrap: anywhere;
 
-  > div:first-child {
+  > .fn__flex {
     align-items: center;
     gap: 6px;
     font-size: 13px;
@@ -92,6 +104,47 @@
 }
 
 .writing-desk {
+  header select, header label, aside input, aside button, section input, section select {
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  [data-results] {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+
+  [role="status"] {
+    overflow-wrap: anywhere;
+    max-height: 15vh;
+    overflow: auto;
+  }
+
+  @media (max-width: 760px) {
+    .writing-desk__row > * {
+      max-width: 100%;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    header {
+      max-height: 24vh;
+      overflow: auto;
+    }
+
+    &.writing-desk--split {
+      aside, main {
+        display: none;
+      }
+    }
+
+    aside, main {
+      min-width: 0;
+      padding: 8px;
+    }
+  }
+
   [data-library] fieldset {
     border-top: 1px solid var(--b3-border-color);
     margin: 12px 0;
@@ -145,6 +198,10 @@
 
   &.writing-desk--split {
     grid-template-columns: minmax(170px, 20%) minmax(0, 1fr) minmax(0, 1fr);
+
+    @media (max-width: 760px) {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   display: grid;
@@ -354,6 +411,15 @@
   ~ textarea { margin-block: 12px; resize: vertical; }
 }
 .database-catalog {
+  .database-batch-preview {
+    table { table-layout: fixed; }
+    thead th:first-child { width: 40%; }
+  }
+
+  body:has(#message .b3-snackbar:not([data-closing])) & .database-batch-preview:not(:empty) {
+    padding-bottom: 80px;
+  }
+
   .database-spatial__frame {
     max-height: 42vh;
     overflow: auto;
@@ -977,6 +1043,26 @@
   &__action {
     overflow: auto;
     border-bottom: 1px solid var(--b3-border-color);
+    flex-shrink: 0;
+    max-height: 45%;
+
+    > .block__icons {
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px 10px;
+      box-sizing: border-box;
+
+      > .fn__space { display: none; }
+      > .b3-form__icon, > .b3-select { flex: 1 1 150px; min-width: 0; }
+      > .b3-form__icon:has([data-type="repoSearch"]) { flex-basis: 238px; }
+      > .b3-form__icon input { width: 100%; }
+      > label { white-space: nowrap; }
+      > button.block__icon {
+        border: 0;
+        background: transparent;
+        &:enabled:hover { background: var(--b3-list-icon-hover); }
+      }
+    }
   }
 
   &__text {
@@ -991,10 +1077,26 @@
 
   &__repo {
     display: flex;
+    min-width: 0;
     flex-direction: column;
     height: 100%;
     box-sizing: border-box;
     border-radius: 0 0 var(--b3-border-radius-b) var(--b3-border-radius-b);
+
+    [data-type="repoitem"], [data-type="searchFileItem"] {
+      > button.b3-list-item__action {
+        display: flex;
+        border: 0;
+        background: transparent;
+        color: var(--b3-theme-on-surface);
+        &:hover { background: var(--b3-list-icon-hover); }
+      }
+
+      > :focus-visible {
+        outline: 2px solid var(--b3-theme-primary);
+        outline-offset: -2px;
+      }
+    }
   }
 
   &__date {

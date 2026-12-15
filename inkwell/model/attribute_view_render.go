@@ -157,7 +157,7 @@ func renderAttributeView(attrView *av.AttributeView, nodeID, viewID, query strin
 
 	checkAttrView(attrView, view)
 	upgradeAttributeViewSpec(attrView)
-	if !ignoreRows {
+	if !ignoreRows || view.IsGroupView() && len(view.Filters) > 0 {
 		if _, err = projectDatabaseFormulas(attrView, ""); err != nil {
 			return nil, err
 		}
@@ -203,7 +203,7 @@ func renderAttributeViewGroups(viewable av.Viewable, attrView *av.AttributeView,
 		}
 	}
 
-	if !ignoreRows && isGroupByDate(view) {
+	if !ignoreRows && isGroupByDate(view) && (groupKey.Type != av.KeyTypeDate || groupKey.Formula != "") {
 		createdDate := time.UnixMilli(view.GroupCreated).Format("2006-01-02")
 		if time.Now().Format("2006-01-02") != createdDate {
 			genAttrViewGroups(view, attrView)
@@ -233,6 +233,11 @@ func renderAttributeViewGroups(viewable av.Viewable, attrView *av.AttributeView,
 		}
 	}
 
+	if groups := reconcileValueGroups(attrView, view); groups != nil {
+		projected := *view
+		projected.Groups = groups
+		view = &projected
+	}
 	for _, groupView := range view.Groups {
 		groupView.Name = groupView.GetGroupValue()
 		switch groupView.Name {
@@ -283,14 +288,20 @@ func renderAttributeViewGroups(viewable av.Viewable, attrView *av.AttributeView,
 				groupTargetItemID = target.ItemID
 			}
 		}
+		// Settings skip sorting, formatting and paging, but automatic group
+		// visibility still depends on the records left by saved filters.
+		if ignoreRows && view.Group.HideEmpty && groupViewable.GetGroupHidden() == 1 && len(view.Filters) > 0 {
+			cached := map[string]*av.AttributeView{}
+			av.Filter(groupViewable, attrView, sql.GetFurtherCollections(attrView, cached), cached)
+		}
 		targetIndex, targetOffset, renderErr := renderViewableInstance(groupViewable, view, attrView, groupPage, groupPageSize, ignoreRows, groupTargetItemID)
 		err = renderErr
 		if nil != err {
 			return
 		}
-		if !ignoreRows {
-			hideEmptyGroupViews(view, groupViewable)
-		}
+		// Group settings also need effective visibility, not the stored
+		// "automatic" flag for populated groups.
+		hideEmptyGroupViews(view, groupViewable)
 		if nil != target && target.Status != "viewNotFound" && targetIndex >= 0 {
 			if groupViewable.GetGroupHidden() == 0 {
 				if target.Status != "visible" || groupView.ID == targetGroupID {
@@ -436,6 +447,19 @@ func sortGroupViews(attrView *av.AttributeView, view *av.View) {
 
 		sort.SliceStable(view.Groups, func(i, j int) bool {
 			iVal, jVal := view.Groups[i].GetGroupValue(), view.Groups[j].GetGroupValue()
+			if view.Group.Method == av.GroupMethodRangeNum {
+				left, _, _ := strings.Cut(iVal, " - ")
+				right, _, _ := strings.Cut(jVal, " - ")
+				a, errA := strconv.ParseFloat(left, 64)
+				b, errB := strconv.ParseFloat(right, 64)
+				if errA == nil && errB == nil {
+					if view.Group.Order == av.GroupOrderDesc {
+						return a > b
+					}
+					return a < b
+				}
+				return errA == nil
+			}
 			if av.GroupOrderAsc == view.Group.Order {
 				return util.NaturalCompare(iVal, jVal)
 			}

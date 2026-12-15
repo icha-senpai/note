@@ -10,6 +10,8 @@ export class Dialog {
     public element: HTMLElement;
     private id: string;
     private disableClose: boolean;
+    private beforeDismiss?: () => boolean;
+    private closing = false;
     public editors: { [key: string]: Protyle };
     public data: any;
     private resizeCallback: (type: string) => void;
@@ -23,6 +25,7 @@ export class Dialog {
         height?: string,
         destroyCallback?: (options?: IObject) => void,
         disableClose?: boolean,
+        beforeDismiss?: () => boolean,
         hideCloseIcon?: boolean,
         disableAnimation?: boolean,
         resizeCallback?: (type: string) => void,
@@ -30,6 +33,7 @@ export class Dialog {
     }) {
         this.resizeCallback = options.resizeCallback;
         this.disableClose = options.disableClose;
+        this.beforeDismiss = options.beforeDismiss;
         this.id = genUUID();
         window.scribli.dialogs.push(this);
         this.destroyCallback = options.destroyCallback;
@@ -59,15 +63,13 @@ left:${left || "auto"};top:${top || "auto"}">
 </div></div>`;
 
         this.element.querySelector(".b3-dialog__scrim").addEventListener("click", (event) => {
-            if (!this.disableClose) {
-                this.destroy();
-            }
+            this.dismiss();
             event.preventDefault();
             event.stopPropagation();
         });
         if (!this.disableClose) {
             this.element.querySelector(".b3-dialog__close").addEventListener("click", (event) => {
-                this.destroy();
+                this.dismiss();
                 event.preventDefault();
                 event.stopPropagation();
             });
@@ -77,7 +79,7 @@ left:${left || "auto"};top:${top || "auto"}">
             this.element.classList.add("b3-dialog--open");
         } else {
             setTimeout(() => {
-                this.element.classList.add("b3-dialog--open");
+                if (!this.closing) this.element.classList.add("b3-dialog--open");
             }, Constants.TIMEOUT_OPENDIALOG);
         }
         moveResize(this.element.querySelector(".b3-dialog__container"), options.resizeCallback);
@@ -92,13 +94,35 @@ left:${left || "auto"};top:${top || "auto"}">
         }
     }
 
+    public setCloseDisabled(disabled: boolean) {
+        this.disableClose = disabled;
+    }
+
+    public static dismissTop() {
+        const top = window.scribli.dialogs.slice().reverse().find(dialog => !dialog.closing);
+        if (!top) return false;
+        top.dismiss();
+        return true;
+    }
+
+    private dismiss() {
+        if (!this.disableClose && !this.closing && this.beforeDismiss?.() !== false) this.destroy();
+    }
+
     public destroy(options?: IObject) {
+        if (this.closing) return;
+        this.closing = true;
+        this.element.inert = true;
+        this.element.setAttribute("aria-hidden", "true");
         this.element.style.pointerEvents = "none";
         this.element.classList.remove("b3-dialog--open");
+        // A menu opened during the closing animation belongs to the next interaction.
+        const menu = window.scribli.menus.menu;
+        const menuLayer = Number(menu.element.style.zIndex);
+        const dialogLayer = Number(this.element.querySelector<HTMLElement>(".b3-dialog").style.zIndex);
         setTimeout(() => {
-            if ((this.element.querySelector(".b3-dialog") as HTMLElement).style.zIndex < window.scribli.menus.menu.element.style.zIndex) {
-                // 
-                window.scribli.menus.menu.remove();
+            if (dialogLayer < menuLayer && menuLayer === Number(menu.element.style.zIndex)) {
+                menu.remove();
             }
             this.element.remove();
             if (this.destroyCallback) {
@@ -111,7 +135,9 @@ left:${left || "auto"};top:${top || "auto"}">
                 }
             });
             // 
-            document.getElementById("drag")?.classList.remove("fn__hidden");
+            if (!window.scribli.dialogs.length && !document.querySelector(".fullscreen")) {
+                document.getElementById("drag")?.classList.remove("fn__hidden");
+            }
         }, Constants.TIMEOUT_DBLCLICK);
     }
 

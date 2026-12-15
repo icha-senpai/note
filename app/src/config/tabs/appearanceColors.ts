@@ -1,5 +1,5 @@
 import {openColorPicker, resolveColor} from "../../util/colorPicker";
-import {InterfaceColorRole, InterfaceColors} from "../../util/interfaceColors";
+import {InterfaceColorRole} from "../../util/interfaceColors";
 import {appearanceConfigApi} from "./appearanceRuntime";
 import {SettingTabBuilder} from "../setting/builder";
 
@@ -13,18 +13,13 @@ export const registerAppearanceColors = (tab: SettingTabBuilder) => {
         root.querySelector(`[data-interface-color="${role}"]`).addEventListener("click", () => {
             const mode = String(window.scribli.config.appearance.mode) as "0" | "1";
             openColorPicker({title: window.scribli.languages[label], color: resolveColor(`var(${variable})`), allowReset: true, onApply(color) {
-                const colors: InterfaceColors = JSON.parse(JSON.stringify(window.scribli.config.appearance.interfaceColors || {}));
-                colors[mode] = {...colors[mode]};
-                if (color) { colors[mode][role] = color; } else { delete colors[mode][role]; }
-                appearanceConfigApi.patch("appearance.interfaceColors", colors);
+                return appearanceConfigApi.patchConfirmed(`interfaceColors.${mode}.${role}`, color);
             }});
         });
     }}));
     group.slot({key: "reset", keywords: [window.scribli.languages.reset], html: () => `<div class="fn__flex b3-label config-item"><span class="fn__flex-1">${window.scribli.languages.appearanceColorReset}</span><button type="button" class="b3-button b3-button--outline" data-interface-reset>${window.scribli.languages.reset}</button></div>`, afterMount(root) {
         root.querySelector("[data-interface-reset]").addEventListener("click", () => {
-            const colors: InterfaceColors = JSON.parse(JSON.stringify(window.scribli.config.appearance.interfaceColors || {}));
-            delete colors[String(window.scribli.config.appearance.mode) as "0" | "1"];
-            appearanceConfigApi.patch("appearance.interfaceColors", colors);
+            appearanceConfigApi.patch(`interfaceColors.${window.scribli.config.appearance.mode}`, undefined);
         });
     }});
 };

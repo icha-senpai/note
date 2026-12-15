@@ -426,6 +426,7 @@ test("resize hover reads layout only near an edge and skips unchanged writes", (
     const resize = {
         parentElement: {style: parentStyle},
         getAttribute: (key: string) => attrs[key] ?? null,
+        removeAttribute: (key: string) => { writes++; delete attrs[key]; },
         setAttribute: (key: string, value: string) => { writes++; attrs[key] = value; },
     };
     const colgroup = {get clientHeight() { reads++; return 300; }};
@@ -462,6 +463,10 @@ test("resize hover reads layout only near an edge and skips unchanged writes", (
     assert.equal(attrs["data-col-index"], "0");
     assert.equal(attrs["data-left"], "97");
     assert.equal(attrs.style, "top:0px;height:300px;left: 82px;display:block");
+    const beforeLeaving = reads;
+    f.api.updateTableResizeHandle(block, cell, 150);
+    assert.equal(attrs.style, undefined);
+    assert.equal(reads, beforeLeaving);
     f.window.scribli.config.readonly = true;
     const oldWrites = writes;
     f.api.updateTableResizeHandle(block, cell, 199);

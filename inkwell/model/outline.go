@@ -17,14 +17,32 @@
 package model
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/emirpasic/gods/stacks/linkedliststack"
 	"github.com/icha-senpai/note/inkwell/treenode"
-	"github.com/icha-senpai/note/inkwell/util"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
 	"github.com/icha-senpai/note/third_party/forks/lute/html"
 	"github.com/icha-senpai/note/third_party/forks/lute/parse"
 )
+
+// Compare structure only: edits to paragraph text do not invalidate a drag.
+func outlineStructure(root *ast.Node) string {
+	var structure strings.Builder
+	ast.Walk(root, func(n *ast.Node, entering bool) ast.WalkStatus {
+		if entering && n.Type == ast.NodeHeading && !n.ParentIs(ast.NodeBlockquote) && !n.ParentIs(ast.NodeCallout) {
+			structure.WriteString(n.ID)
+			structure.WriteString(":h")
+			structure.WriteString(strconv.Itoa(n.HeadingLevel))
+			structure.WriteByte(';')
+			return ast.WalkSkipChildren
+		}
+		return ast.WalkContinue
+	})
+	return structure.String()
+}
 
 func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 	headingID := operation.ID
@@ -36,9 +54,17 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 		return &TxErr{code: TxErrCodeBlockNotFound, id: headingID}
 	}
 	operation.RetData = tree.Root.ID
+	before := outlineStructure(tree.Root)
+	expected, _ := operation.Context["outlineStructure"].(string)
+	if tx.isReplay {
+		expected = operation.outlineBefore
+	}
+	if expected != "" && expected != before || operation.RootID != "" && operation.RootID != tree.Root.ID {
+		return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(352)}
+	}
 
 	if headingID == parentID || headingID == previousID {
-		return
+		return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(241)}
 	}
 
 	heading := treenode.GetNodeInTree(tree, headingID)
@@ -46,21 +72,30 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 		return &TxErr{code: TxErrCodeBlockNotFound, id: headingID}
 	}
 
-	if ast.NodeDocument != heading.Parent.Type {
-
-		util.PushMsg(Conf.language(240), 5000)
-		return
+	if heading.Type != ast.NodeHeading || !heading.ParentIs(ast.NodeDocument) {
+		return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(240)}
 	}
 
-	headings := []*ast.Node{}
-	ast.Walk(tree.Root, func(n *ast.Node, entering bool) ast.WalkStatus {
-		if entering && ast.NodeHeading == n.Type && !n.ParentIs(ast.NodeBlockquote) && !n.ParentIs(ast.NodeCallout) {
-			headings = append(headings, n)
-		}
-		return ast.WalkContinue
-	})
-
 	headingChildren := treenode.HeadingChildren(heading)
+	originalLevel := heading.HeadingLevel
+	destinationLevel := func(level int) int {
+		if tx.isReplay && operation.outlineLevel > 0 {
+			return operation.outlineLevel
+		}
+		return level
+	}
+	validLevel := func(level int) bool {
+		level = destinationLevel(level)
+		if level > 6 {
+			return false
+		}
+		for _, child := range headingChildren {
+			if child.Type == ast.NodeHeading && child.HeadingLevel+level-heading.HeadingLevel > 6 {
+				return false
+			}
+		}
+		return true
+	}
 
 	if "" != previousID {
 		previousHeading := treenode.GetNodeInTree(tree, previousID)
@@ -68,17 +103,17 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 			return &TxErr{code: TxErrCodeBlockNotFound, id: previousID}
 		}
 
-		if ast.NodeDocument != previousHeading.Parent.Type {
-
-			util.PushMsg(Conf.language(248), 5000)
-			return
+		if previousHeading.Type != ast.NodeHeading || !previousHeading.ParentIs(ast.NodeDocument) {
+			return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(248)}
+		}
+		if !validLevel(previousHeading.HeadingLevel) {
+			return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(353)}
 		}
 
 		for _, h := range headingChildren {
 			if h.ID == previousID {
 
-				util.PushMsg(Conf.language(241), 5000)
-				return
+				return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(241)}
 			}
 		}
 
@@ -99,8 +134,8 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 			targetNode = heading.Previous
 		}
 
-		diffLevel := heading.HeadingLevel - previousHeading.HeadingLevel
-		heading.HeadingLevel = previousHeading.HeadingLevel
+		heading.HeadingLevel = destinationLevel(previousHeading.HeadingLevel)
+		diffLevel := originalLevel - heading.HeadingLevel
 
 		for i := len(headingChildren) - 1; i >= 0; i-- {
 			child := headingChildren[i]
@@ -119,44 +154,33 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 			return &TxErr{code: TxErrCodeBlockNotFound, id: parentID}
 		}
 
-		if ast.NodeDocument != parentHeading.Parent.Type {
-
-			util.PushMsg(Conf.language(248), 5000)
-			return
+		if parentHeading.Type != ast.NodeHeading || !parentHeading.ParentIs(ast.NodeDocument) {
+			return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(248)}
 		}
 
 		for _, h := range headingChildren {
 			if h.ID == parentID {
 
-				util.PushMsg(Conf.language(241), 5000)
-				return
+				return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(241)}
 			}
 		}
-
-		generateOpTypeHistory(tree, HistoryOpOutline)
 
 		targetNode := parentHeading
-		parentHeadingChildren := treenode.HeadingChildren(parentHeading)
-
-		var tmp []*ast.Node
-		for _, child := range parentHeadingChildren {
+		level := parentHeading.HeadingLevel + 1
+		for _, child := range treenode.HeadingChildren(parentHeading) {
 			if ast.NodeHeading == child.Type {
+				// A skipped level must not turn the existing first child into a grandchild.
+				level = child.HeadingLevel
 				break
 			}
-			tmp = append(tmp, child)
+			targetNode = child
 		}
-		parentHeadingChildren = tmp
-		if 0 < len(parentHeadingChildren) {
-			for _, child := range parentHeadingChildren {
-				if child.ID == headingID {
-					break
-				}
-				targetNode = child
-			}
+		if !validLevel(level) {
+			return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(353)}
 		}
-
-		diffLevel := heading.HeadingLevel - parentHeading.HeadingLevel - 1
-		heading.HeadingLevel = min(6, parentHeading.HeadingLevel+1)
+		generateOpTypeHistory(tree, HistoryOpOutline)
+		heading.HeadingLevel = destinationLevel(level)
+		diffLevel := originalLevel - heading.HeadingLevel
 
 		for i := len(headingChildren) - 1; i >= 0; i-- {
 			child := headingChildren[i]
@@ -170,8 +194,6 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 		}
 		targetNode.InsertAfter(heading)
 	} else {
-		generateOpTypeHistory(tree, HistoryOpOutline)
-
 		var firstHeading *ast.Node
 		for n := tree.Root.FirstChild; nil != n; n = n.Next {
 			if ast.NodeHeading == n.Type {
@@ -182,9 +204,13 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 		if nil == firstHeading || firstHeading.ID == heading.ID {
 			return
 		}
+		if !validLevel(firstHeading.HeadingLevel) {
+			return &TxErr{code: TxErrCodePushMsg, msg: Conf.language(353)}
+		}
+		generateOpTypeHistory(tree, HistoryOpOutline)
 
-		diffLevel := heading.HeadingLevel - firstHeading.HeadingLevel
-		heading.HeadingLevel = firstHeading.HeadingLevel
+		heading.HeadingLevel = destinationLevel(firstHeading.HeadingLevel)
+		diffLevel := originalLevel - heading.HeadingLevel
 
 		firstHeading.InsertBefore(heading)
 		for i := range headingChildren {
@@ -199,6 +225,16 @@ func (tx *Transaction) doMoveOutlineHeading(operation *Operation) (ret *TxErr) {
 		}
 	}
 
+	if !tx.isReplay {
+		operation.outlineBefore = before
+		operation.outlineLevel = heading.HeadingLevel
+		for _, undo := range tx.UndoOperations {
+			if undo.Action == operation.Action && undo.ID == headingID {
+				undo.outlineLevel = originalLevel
+				undo.outlineBefore = outlineStructure(tree.Root)
+			}
+		}
+	}
 	tx.writeTree(tree)
 	return
 }

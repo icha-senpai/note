@@ -899,12 +899,21 @@ func fullReindex() {
 	debug.FreeOSMemory()
 }
 
-func ChangeBoxSort(boxIDs []string) {
+func ChangeBoxSort(boxIDs []string) error {
+	seen := make(map[string]bool)
+	for _, id := range boxIDs {
+		if seen[id] || Conf.Box(id) == nil {
+			return errors.New("notebook list changed; reload before sorting")
+		}
+		seen[id] = true
+	}
 	for i, boxID := range boxIDs {
 		box := &Box{ID: boxID}
 		boxConf := box.GetConf()
 		boxConf.Sort = i + 1
-		box.SaveConf(boxConf)
+		if err := box.SaveConf(boxConf); err != nil {
+			return err
+		}
 	}
 
 	var notebookIDs []string
@@ -914,23 +923,34 @@ func ChangeBoxSort(boxIDs []string) {
 	util.BroadcastByType("main", "notebookSortChanged", 0, "", map[string]any{
 		"notebookIDs": notebookIDs,
 	})
+	return nil
 }
 
-func SetBoxIcon(boxID, icon string) {
+func SetBoxIcon(boxID, icon string) error {
 	icon = filterBoxIcon(icon)
 
 	box := &Box{ID: boxID}
-	boxConf := box.GetConf()
+	// GetConf falls back to defaults on read errors. Never write those defaults over an existing notebook.
+	confPath := filepath.Join(util.DataDir, boxID, ".scribli/conf.json")
+	data, err := filelock.ReadFile(confPath)
+	if err != nil {
+		return fmt.Errorf("read notebook settings [%s]: %w", boxID, err)
+	}
+	boxConf := conf.NewBoxConf()
+	if err = gulu.JSON.UnmarshalJSON(data, boxConf); err != nil {
+		return fmt.Errorf("parse notebook settings [%s]: %w", boxID, err)
+	}
+	previous := boxConf.Icon
 	boxConf.Icon = icon
 	if err := box.SaveConf(boxConf); err != nil {
-		logging.LogErrorf("save box icon [%s] failed: %s", boxID, err)
-		return
+		return fmt.Errorf("save notebook icon [%s]: %w", boxID, err)
 	}
 	if err := setBoxDocIcon(boxID, icon); err != nil {
-		logging.LogErrorf("set box document icon [%s] failed: %s", boxID, err)
-		return
+		boxConf.Icon = previous
+		return errors.Join(fmt.Errorf("set notebook document icon [%s]: %w", boxID, err), box.SaveConf(boxConf))
 	}
 	IncSync()
+	return nil
 }
 
 func filterBoxIcon(icon string) string {

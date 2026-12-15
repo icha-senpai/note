@@ -1,10 +1,38 @@
 import {hideElements} from "../ui/hideElements";
-import {setPadding} from "../ui/initUI";
+import {getPadding, setPadding} from "../ui/initUI";
 import {hasClosestBlock, hasClosestByClassName} from "./hasClosest";
 import {Constants} from "../../constants";
 import {lineNumberRender} from "../render/highlightRender";
 import {getAllModels} from "../../layout/getAll";
 import {stickyRow} from "../render/av/row";
+
+let pendingPadding = 0;
+export const scheduleEditorPadding = () => {
+    if (pendingPadding) return;
+    pendingPadding = requestAnimationFrame(() => {
+        pendingPadding = 0;
+        getAllModels().editor.forEach(item => {
+            const protyle = item.editor?.protyle;
+            if (!protyle?.wysiwyg || !protyle.element.clientWidth) return;
+            const panel = protyle.toolbar?.subElement;
+            if (panel?.offsetWidth && panel.querySelector(".protyle-util__scroll textarea")) {
+                const rect = panel.getBoundingClientRect();
+                if (rect.width > window.innerWidth - 16) {
+                    panel.style.width = `${window.innerWidth - 16}px`;
+                    protyle.toolbar.subElementResizeCB?.();
+                }
+                if (rect.right > window.innerWidth) panel.style.left = `${Math.max(0, window.innerWidth - panel.offsetWidth - 8)}px`;
+                if (rect.bottom > window.innerHeight) panel.style.top = `${Math.max(0, window.innerHeight - panel.offsetHeight - 8)}px`;
+            }
+            const padding = getPadding(protyle);
+            const style = protyle.wysiwyg.element.style;
+            if (parseFloat(style.paddingLeft) > padding.left || parseFloat(style.paddingRight) > padding.right) {
+                // Keep the old measured width for chart and code layout after resizing settles.
+                setPadding(protyle, true);
+            }
+        });
+    });
+};
 
 export const clearBeforeResizeTop = () => {
     getAllModels().editor.forEach((item) => {

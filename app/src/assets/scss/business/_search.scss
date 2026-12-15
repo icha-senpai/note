@@ -2,6 +2,28 @@
 @use "../component/form";
 
 .search {
+  &__documents {
+    container: document-search / inline-size;
+
+    #searchResult {
+      white-space: nowrap;
+    }
+
+    @container document-search (max-width: 540px) {
+      #searchResult .ft__on-surface {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+
+      #searchPathInput {
+        max-width: 16%;
+      }
+    }
+  }
+
   &__layout {
     display: flex;
     flex: 1;

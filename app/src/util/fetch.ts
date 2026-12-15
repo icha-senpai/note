@@ -7,6 +7,7 @@ import {inkwellError} from "./inkwellFault";
 import {initializeWorkspaceEpoch, workspaceRequest} from "./workspaceEpoch";
 
 const pendingRequests = new Set<Promise<unknown>>();
+export class RejectedSave extends Error {}
 let requestFailures = 0;
 
 const trackRequest = <T>(promise: Promise<T>, url: string): Promise<T> => {
@@ -48,14 +49,10 @@ export const fetchPost = (
         method: "POST",
     };
     if (data) {
-        if (["/api/search/searchRefBlock", "/api/graph/getGraph", "/api/graph/getLocalGraph",
+        if (["/api/search/searchRefBlock",
             "/api/block/getRecentUpdatedBlocks", "/api/search/fullTextSearchBlock"].includes(url)) {
             window.scribli.reqIds[url] = Date.now();
-            if (data.type === "local" && url === "/api/graph/getLocalGraph") {
-                // Intentionally empty.
-            } else {
-                data.reqId = window.scribli.reqIds[url];
-            }
+            data.reqId = window.scribli.reqIds[url];
         }
         if (url === "/api/transactions") {
             data.reqId = Date.now();
@@ -107,7 +104,7 @@ export const fetchPost = (
             }
             return;
         }
-        if (["/api/search/searchRefBlock", "/api/graph/getGraph", "/api/graph/getLocalGraph",
+        if (["/api/search/searchRefBlock",
             "/api/block/getRecentUpdatedBlocks", "/api/search/fullTextSearchBlock"].includes(url)) {
             if (response.data.reqId && window.scribli.reqIds[url] && window.scribli.reqIds[url] > response.data.reqId) {
                 return;
@@ -120,7 +117,7 @@ export const fetchPost = (
             if (response.code !== 0) {
                 if (strict) {
                     processMessage(response);
-                    throw new Error(response.msg || "persistence request failed");
+                    throw new RejectedSave(response.msg || "persistence request failed");
                 }
                 requestFailures++;
             }
@@ -140,7 +137,9 @@ export const fetchPost = (
         if (strict) {
             if (e?.name !== "AbortError") {
                 console.warn("fetch post failed [" + e + "], url [" + url + "]");
-                if (url === "/api/transactions" && (e.message === "Failed to fetch" || e.message === "Unexpected end of JSON input")) {
+                const recoverable = data?.transactions?.[0]?.doOperations?.some((op: IOperation) =>
+                    ["insert", "move", "delete", "append"].includes(op.action));
+                if (url === "/api/transactions" && !recoverable && (e.message === "Failed to fetch" || e.message === "Unexpected end of JSON input")) {
                     inkwellError();
                 }
             }
@@ -178,7 +177,7 @@ export const fetchPostStrict = (
     headers?: Record<string, string>, signal?: AbortSignal) =>
     fetchPost(url, data, cb, headers, undefined, signal, true);
 
-export const fetchSyncPost = (url: string, data?: any, headers?: Record<string, string>) => {
+export const fetchSyncPost = (url: string, data?: any, headers?: Record<string, string>, inlineErrors = false) => {
     const request = (async () => {
     const init: RequestInit = {
         method: "POST",
@@ -195,7 +194,7 @@ export const fetchSyncPost = (url: string, data?: any, headers?: Record<string, 
     }
     const res = await workspaceRequest(url, init);
     const res2 = await res.json() as IWebSocketData;
-    processMessage(res2);
+    if (!inlineErrors || res2.cmd || res2.code >= 0) processMessage(res2);
     if (res2?.code !== 0) {
         requestFailures++;
     }

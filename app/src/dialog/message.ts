@@ -2,10 +2,47 @@ import {genUUID} from "../util/genID";
 import {Constants} from "../constants";
 import {initAccessibleControls} from "../util/accessibleControls";
 
+const updateStack = (stack: HTMLElement) => {
+    const list = stack.firstElementChild as HTMLElement;
+    const toggle = stack.querySelector<HTMLButtonElement>(".b3-snackbars__toggle");
+    const items = Array.from(list.querySelectorAll<HTMLElement>(".b3-snackbar:not([data-closing])"));
+    stack.classList.toggle("b3-snackbars--show", items.length > 0);
+    if (!items.length) delete stack.dataset.mode;
+    const collapsed = stack.dataset.mode === "collapsed";
+    const expanded = stack.dataset.mode === "expanded";
+    const visible = collapsed ? 0 : expanded ? items.length : 1;
+    items.forEach((item, index) => item.hidden = index >= visible);
+    toggle.hidden = !items.length;
+    const lang = window.scribli.languages;
+    const errors = items.filter(item => item.classList.contains("b3-snackbar--error")).length;
+    const summary = `${lang.notifications} (${items.length})` + (errors ? ` / ${lang.notificationErrors.replace("${x}", String(errors))}` : "");
+    const canExpand = visible < items.length;
+    toggle.setAttribute("aria-expanded", String(!canExpand));
+    toggle.setAttribute("aria-label", `${canExpand ? lang.expand : lang.collapse} ${summary}`);
+    toggle.classList.toggle("b3-snackbars__toggle--error", errors > 0);
+    toggle.querySelector("span").textContent = summary;
+    toggle.querySelector("use").setAttribute("href", canExpand ? "#iconDown" : "#iconUp");
+};
+
 export const initMessage = () => {
     initAccessibleControls();
     const messageElement = document.getElementById("message");
-    messageElement.innerHTML = '<div class="fn__flex-1"></div>';
+    messageElement.innerHTML = `<div id="messageList" class="fn__flex-1"></div>
+<button type="button" class="b3-snackbars__toggle" aria-controls="messageList" hidden><span></span><svg aria-hidden="true"><use href="#iconDown"></use></svg></button>`;
+    const toggle = messageElement.querySelector<HTMLButtonElement>(".b3-snackbars__toggle");
+    toggle.onclick = () => {
+        messageElement.dataset.mode = toggle.getAttribute("aria-expanded") === "true" ? "collapsed" : "expanded";
+        updateStack(messageElement);
+        messageElement.firstElementChild.scrollTop = 0;
+    };
+    messageElement.addEventListener("keydown", event => {
+        if (event.key !== "Escape" || !messageElement.contains(event.target as Node)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        messageElement.dataset.mode = "collapsed";
+        updateStack(messageElement);
+        toggle.focus();
+    });
     messageElement.addEventListener("click", (event) => {
         let target = event.target as HTMLElement;
         while (target && !target.isEqualNode(messageElement)) {
@@ -57,49 +94,34 @@ data-message-id="${messageId || ""}">${message}</div>`);
         return;
     }
     const id = messageId || genUUID();
-    const existElement = messagesElement.querySelector(`.b3-snackbar[data-id="${id}"]`);
+    const stack = messagesElement.parentElement;
+    const existing = messagesElement.querySelector<HTMLElement>(`.b3-snackbar:not([data-closing])[data-id="${CSS.escape(id)}"]`);
+    const item = existing || document.createElement("div");
+    const focused = messagesElement.contains(document.activeElement);
+    const updatingFocused = existing?.contains(document.activeElement);
+    if (focused) stack.dataset.mode = "expanded";
+    window.clearTimeout(Number(item.dataset.timeoutid));
+    item.dataset.id = id;
+    item.className = `b3-snackbar${type === "error" ? " b3-snackbar--error" : ""}`;
     const messageVersion = message + (type === "error" ? " v" + Constants.SCRIBLI_VERSION : "");
-    if (existElement) {
-        window.clearTimeout(parseInt(existElement.getAttribute("data-timeoutid")));
-        existElement.innerHTML = `<div data-type="textMenu" class="b3-snackbar__content${timeout === 0 ? " b3-snackbar__content--close" : ""}">${messageVersion}</div>${timeout === 0 ? '<svg class="b3-snackbar__close"><use xlink:href="#iconCloseRound"></use></svg>' : ""}`;
-        if (type === "error") {
-            existElement.classList.add("b3-snackbar--error");
-        } else {
-            existElement.classList.remove("b3-snackbar--error");
-        }
-        if (timeout > 0) {
-            const timeoutId = window.setTimeout(() => {
-                hideMessage(id);
-            }, timeout);
-            existElement.setAttribute("data-timeoutid", timeoutId.toString());
-        }
-        return;
+    item.innerHTML = `<div role="${type === "error" ? "alert" : "status"}" data-type="textMenu" class="b3-snackbar__content b3-snackbar__content--close">${messageVersion}</div>
+<button type="button" class="b3-snackbar__close" aria-label="${window.scribli.languages.close}"><svg aria-hidden="true"><use href="#iconCloseRound"></use></svg></button>`;
+    if (timeout > 0) {
+        item.dataset.timeoutid = String(window.setTimeout(() => hideMessage(id), timeout));
+    } else {
+        delete item.dataset.timeoutid;
     }
-    let messageHTML = `<div data-id="${id}" class="b3-snackbar--hide b3-snackbar${type === "error" ? " b3-snackbar--error" : ""}"><div data-type="textMenu" class="b3-snackbar__content${timeout === 0 ? " b3-snackbar__content--close" : ""}">${messageVersion}</div>`;
-    if (timeout === 0) {
-        messageHTML += '<svg class="b3-snackbar__close"><use xlink:href="#iconCloseRound"></use></svg>';
-    } else if (timeout !== -1) {
-        const timeoutId = window.setTimeout(() => {
-            hideMessage(id);
-        }, timeout);
-        messageHTML = messageHTML.replace("<div data-id", `<div data-timeoutid="${timeoutId}" data-id`);
+    const previous = messagesElement.firstElementChild as HTMLElement;
+    if (!existing && previous && !previous.contains(document.activeElement) && !previous.dataset.closing && previous.innerHTML === item.innerHTML &&
+        Boolean(previous.dataset.timeoutid) === (timeout > 0)) {
+        window.clearTimeout(Number(previous.dataset.timeoutid));
+        previous.remove();
     }
-    messagesElement.parentElement.classList.add("b3-snackbars--show");
-    messagesElement.parentElement.style.zIndex = (++window.scribli.zIndex).toString();
-    messagesElement.insertAdjacentHTML("afterbegin", messageHTML + "</div>");
-    setTimeout(() => {
-        messagesElement.querySelectorAll(".b3-snackbar--hide").forEach(item => {
-            item.classList.remove("b3-snackbar--hide");
-        });
-    });
-    if (messagesElement.firstElementChild.nextElementSibling &&
-        messagesElement.firstElementChild.nextElementSibling.innerHTML === messagesElement.firstElementChild.innerHTML) {
-        messagesElement.firstElementChild.nextElementSibling.remove();
-    }
-    messagesElement.scrollTo({
-        top: 0,
-        behavior: "smooth"
-    });
+    if (!existing) messagesElement.prepend(item);
+    stack.style.zIndex = (++window.scribli.zIndex).toString();
+    updateStack(stack);
+    if (updatingFocused) item.querySelector<HTMLButtonElement>("button.b3-snackbar__close").focus();
+    if (stack.dataset.mode !== "expanded") messagesElement.scrollTop = 0;
     return id;
 };
 
@@ -108,35 +130,19 @@ export const hideMessage = (id?: string) => {
     if (!messagesElement) {
         return;
     }
-    if (id) {
-        const messageElement = messagesElement.querySelector(`[data-id="${id}"]`);
-        if (messageElement) {
-            messageElement.classList.add("b3-snackbar--hide");
-            window.clearTimeout(parseInt(messageElement.getAttribute("data-timeoutid")));
-            setTimeout(() => {
-                messageElement.remove();
-                if (messagesElement.childElementCount === 0) {
-                    messagesElement.parentElement.classList.remove("b3-snackbars--show");
-                    messagesElement.innerHTML = "";
-                }
-            }, Constants.TIMEOUT_INPUT);
-        }
-        let hasShowItem = false;
-        Array.from(messagesElement.children).find(item => {
-            if (!item.classList.contains("b3-snackbar--hide")) {
-                hasShowItem = true;
-                return true;
-            }
-        });
-        if (hasShowItem) {
-            messagesElement.parentElement.classList.add("b3-snackbars--show");
-        } else {
-            messagesElement.parentElement.classList.remove("b3-snackbars--show");
-        }
-    } else {
-        messagesElement.parentElement.classList.remove("b3-snackbars--show");
-        setTimeout(() => {
-            messagesElement.innerHTML = "";
-        }, Constants.TIMEOUT_INPUT);
-    }
+    const stack = messagesElement.parentElement;
+    let restoreFocus = false;
+    // Only retire the captured nodes; a newer message can reuse the same ID during the transition.
+    messagesElement.querySelectorAll<HTMLElement>(".b3-snackbar:not([data-closing])").forEach(item => {
+        if (id && item.dataset.id !== id) return;
+        restoreFocus ||= item.contains(document.activeElement);
+        item.dataset.closing = "true";
+        item.inert = true;
+        item.setAttribute("aria-hidden", "true");
+        item.classList.add("b3-snackbar--hide");
+        window.clearTimeout(Number(item.dataset.timeoutid));
+        setTimeout(() => item.remove(), Constants.TIMEOUT_INPUT);
+    });
+    updateStack(stack);
+    if (restoreFocus) stack.querySelector<HTMLButtonElement>(".b3-snackbars__toggle:not([hidden])")?.focus();
 };

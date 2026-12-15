@@ -12,7 +12,7 @@ import {
     setFirstNodeRange,
     setLastNodeRange
 } from "../util/selection";
-import {hasClosestBlock, hasClosestByAttribute, hasClosestByClassName, hasClosestByTag} from "../util/hasClosest";
+import {hasClosestBlock, hasClosestByClassName, hasClosestByTag} from "../util/hasClosest";
 import {Link} from "./Link";
 import {setPosition} from "../../util/setPosition";
 import {transaction, updateTransaction} from "../wysiwyg/transaction";
@@ -33,7 +33,7 @@ import {blockRender} from "../render/blockRender";
 /// #if !BROWSER
 import {openBy} from "../../editor/util";
 /// #endif
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {isArrayEqual, isMobile} from "../../util/functions";
 import * as dayjs from "dayjs";
 import {insertEmptyBlock} from "../../block/util";
@@ -41,7 +41,7 @@ import {matchHotKey} from "../util/hotKey";
 import {hideElements} from "../ui/hideElements";
 import {electronUndo} from "../undo";
 import {previewTemplate, toolbarKeyToMenu} from "./util";
-import {showMessage} from "../../dialog/message";
+import {hideMessage, showMessage} from "../../dialog/message";
 import {InlineMath} from "./InlineMath";
 import {InlineMemo} from "./InlineMemo";
 import {mathRender} from "../render/mathRender";
@@ -49,7 +49,7 @@ import {linkMenu} from "../../menus/protyle";
 import {addScript} from "../util/addScript";
 import {confirmDialog} from "../../dialog/confirmDialog";
 import {paste, pasteAsPlainText, pasteEscaped} from "../util/paste";
-import {escapeHtml} from "../../util/escape";
+import {escapeAttr, escapeHtml} from "../../util/escape";
 import {resizeSide} from "../../history/resizeSide";
 
 const filterPluginToolbar = (toolbar: Array<string | IMenuItem>, lite: boolean) => {
@@ -838,8 +838,16 @@ export class Toolbar {
                 }
             }
         }
-        nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
-        updateTransaction(protyle, nodeElement, html);
+        const showMenuElement = newNodes[0] as HTMLElement;
+        const showMenuTypes = (showMenuElement?.getAttribute?.("data-type") || "").split(" ");
+        const pendingMemo = type === "inline-memo" && showMenuTypes.includes(type) &&
+            !showMenuElement.getAttribute("data-inline-memo-content");
+        const pendingMath = type === "inline-math" && selectText === "" && showMenuTypes.includes(type);
+        const pendingLink = type === "a" && showMenuTypes.includes(type) && !showMenuElement.getAttribute("data-href");
+        if (!pendingMemo && !pendingMath && !pendingLink) {
+            nodeElement.setAttribute("updated", dayjs().format("YYYYMMDDHHmmss"));
+            updateTransaction(protyle, nodeElement, html);
+        }
         nodeElement.querySelectorAll("wbr").forEach(item => {
             item.remove();
         });
@@ -860,23 +868,22 @@ export class Toolbar {
         }
         focusByRange(this.range);
 
-        const showMenuElement = newNodes[0] as HTMLElement;
-        if (showMenuElement.nodeType !== 3) {
-            const showMenuTypes = (showMenuElement.getAttribute("data-type") || "").split(" ");
+        if (showMenuElement && showMenuElement.nodeType !== 3) {
             if (type === "inline-math") {
                 mathRender(nodeElement);
-                if (selectText === "" && showMenuTypes.includes("inline-math")) {
+                if (pendingMath) {
                     protyle.toolbar.showRender(protyle, showMenuElement, undefined, html);
                 }
             } else if (type === "inline-memo") {
-                if (!showMenuElement.getAttribute("data-inline-memo-content") &&
-                    showMenuTypes.includes("inline-memo")) {
+                if (pendingMemo) {
                     protyle.toolbar.showRender(protyle, showMenuElement, newNodes as Element[], html);
                 }
             } else if (type === "a") {
                 if (showMenuTypes.includes("a") &&
                     (showMenuElement.textContent.replace(Constants.ZWSP, "") === "" || !showMenuElement.getAttribute("data-href"))) {
-                    linkMenu(protyle, showMenuElement, showMenuElement.getAttribute("data-href") ? true : false);
+                    linkMenu(protyle, showMenuElement, !!showMenuElement.getAttribute("data-href"),
+                        pendingLink ? {html, links: newNodes.filter(item => item.nodeType === 1 &&
+                            (item as Element).matches('[data-type~="a"]')) as HTMLElement[]} : undefined);
                 }
             }
         }
@@ -898,6 +905,7 @@ export class Toolbar {
         let title = "HTML";
         let placeholder = "";
         const isInlineMemo = types.includes("inline-memo");
+        const pendingInline = !!oldHTML && (isInlineMemo || types.includes("inline-math"));
         switch (renderElement.getAttribute("data-subtype")) {
             case "abc":
                 title = window.scribli.languages.staff;
@@ -941,7 +949,7 @@ export class Toolbar {
         this.subElement.style.display = "flex";
         this.subElement.style.flexDirection = "column";
         if (!isMobile()) {
-            this.subElement.style.width = Math.max(480, renderElement.clientWidth * 0.7) + "px";
+            this.subElement.style.width = Math.min(window.innerWidth - 16, Math.max(480, renderElement.clientWidth * 0.7)) + "px";
         }
         this.subElement.innerHTML = `<div class="fn__flex-column"><div class="block__icons block__icons--menu fn__flex" style="border-radius: var(--b3-border-radius-b) var(--b3-border-radius-b) 0 0;">
     <span class="fn__flex-1 resize__move" style="line-height: 24px;">
@@ -1015,19 +1023,27 @@ export class Toolbar {
             }
         };
         const headerElement = this.subElement.querySelector(".block__icons");
+        const live = headerElement.querySelector<HTMLButtonElement>('[data-type="refresh"]');
+        if (isInlineMemo) live.classList.add("fn__none");
+        const renderedSource = types.includes("NodeMathBlock") || types.includes("NodeCodeBlock") || types.includes("inline-math");
+        const trigger = renderElement.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+        let cancelled = false;
+        live.setAttribute("aria-pressed", "true");
+        if (renderedSource) live.setAttribute("aria-label", window.scribli.languages.renderLivePreview);
+        const pin = headerElement.querySelector<HTMLButtonElement>('[data-type="pin"]');
+        const togglePin = () => {
+            const pinned = pin.getAttribute("aria-pressed") !== "true";
+            pin.setAttribute("aria-pressed", String(pinned));
+            pin.setAttribute("aria-label", pinned ? window.scribli.languages.unpin : window.scribli.languages.pin);
+            pin.querySelector("use").setAttribute("xlink:href", pinned ? "#iconUnpin" : "#iconPin");
+        };
+        pin.setAttribute("aria-pressed", "false");
         headerElement.addEventListener("click", (event: MouseEvent) => {
             const target = event.target as HTMLElement;
             const btnElement = hasClosestByClassName(target, "b3-tooltips");
             if (!btnElement) {
                 if (event.detail === 2) {
-                    const pingElement = headerElement.querySelector('[data-type="pin"]');
-                    if (pingElement.getAttribute("aria-label") === window.scribli.languages.unpin) {
-                        pingElement.querySelector("svg use").setAttribute("xlink:href", "#iconPin");
-                        pingElement.setAttribute("aria-label", window.scribli.languages.pin);
-                    } else {
-                        pingElement.querySelector("svg use").setAttribute("xlink:href", "#iconUnpin");
-                        pingElement.setAttribute("aria-label", window.scribli.languages.unpin);
-                    }
+                    togglePin();
                     event.preventDefault();
                     event.stopPropagation();
                 }
@@ -1040,61 +1056,67 @@ export class Toolbar {
                     hideElements(["util"], protyle);
                     break;
                 case "pin":
-                    if (btnElement.getAttribute("aria-label") === window.scribli.languages.unpin) {
-                        btnElement.querySelector("svg use").setAttribute("xlink:href", "#iconPin");
-                        btnElement.setAttribute("aria-label", window.scribli.languages.pin);
-                    } else {
-                        btnElement.querySelector("svg use").setAttribute("xlink:href", "#iconUnpin");
-                        btnElement.setAttribute("aria-label", window.scribli.languages.unpin);
-                    }
+                    togglePin();
                     break;
                 case "refresh":
-                    btnElement.classList.toggle("block__icon--active");
+                    live.setAttribute("aria-pressed", String(live.classList.toggle("block__icon--active")));
+                    if (renderedSource && live.getAttribute("aria-pressed") === "true") preview();
                     break;
                 case "before":
-                    insertEmptyBlock(protyle, "beforebegin", id);
-                    hideElements(["util"], protyle);
-                    break;
                 case "after":
-                    insertEmptyBlock(protyle, "afterend", id);
-                    hideElements(["util"], protyle);
+                    if (protyle.disabled) return;
+                    hideElements(["util"], protyle, true);
+                    void insertEmptyBlock(protyle, btnElement.getAttribute("data-type") === "before" ? "beforebegin" : "afterend", id);
                     break;
                 case "export":
-                    exportImg();
+                    void exportImg();
                     break;
             }
         });
-        const exportImg = () => {
+        const exportImg = async () => {
+            const control = headerElement.querySelector<HTMLButtonElement>('[data-type="export"]');
+            if (control.disabled) return;
+            control.disabled = true;
             const msgId = showMessage(window.scribli.languages.exporting, 0);
-            if (renderElement.getAttribute("data-subtype") === "plantuml") {
-                fetch(renderElement.querySelector("object").getAttribute("data")).then(function (response) {
-                    return response.blob();
-                }).then(function (blob) {
-                    const formData = new FormData();
-                    formData.append("file", blob);
-                    formData.append("type", "image/svg+xml");
-                    fetchPost("/api/export/exportAsFile", formData, (response) => {
-                        saveExportFile(response.data.file, msgId);
-                    });
-                });
-                return;
+            const failed = window.scribli.languages._kernel[290];
+            try {
+                const svg = renderElement.getAttribute("data-subtype") === "plantuml";
+                let blob: Blob;
+                if (svg) {
+                    const url = renderElement.querySelector("object")?.getAttribute("data");
+                    if (!url) throw new Error(failed);
+                    const response = await fetch(url);
+                    if (!response.ok) throw new Error(failed);
+                    blob = await response.blob();
+                } else {
+                    await addScript(`${Constants.PROTYLE_CDN}/js/html-to-image.min.js?v=1.11.13`, "protyleHtml2image", failed);
+                    if (!renderElement.isConnected || !control.isConnected) return;
+                    const style = (renderElement as HTMLElement).style;
+                    const display = style.display;
+                    try {
+                        style.display = "inline-block";
+                        blob = await window.htmlToImage.toBlob(renderElement);
+                    } finally {
+                        style.display = display;
+                    }
+                }
+                if (!blob?.size) throw new Error(failed);
+                const formData = new FormData();
+                formData.append("file", blob);
+                formData.append("type", svg ? "image/svg+xml" : "image/png");
+                const response = await fetchSyncPost("/api/export/exportAsFile", formData, undefined, true);
+                if (response.code || !response.data?.file) throw new Error(response.msg || failed);
+                await saveExportFile(response.data.file);
+            } catch (error) {
+                showMessage(error.message || failed, 5000, "error");
+            } finally {
+                hideMessage(msgId);
+                control.disabled = false;
             }
-            setTimeout(() => {
-                addScript(`${Constants.PROTYLE_CDN}/js/html-to-image.min.js?v=1.11.13`, "protyleHtml2image").then(() => {
-                    (renderElement as HTMLHtmlElement).style.display = "inline-block";
-                    window.htmlToImage.toBlob(renderElement).then(blob => {
-                        (renderElement as HTMLHtmlElement).style.display = "";
-                        const formData = new FormData();
-                        formData.append("file", blob);
-                        formData.append("type", "image/png");
-                        fetchPost("/api/export/exportAsFile", formData, (response) => {
-                            saveExportFile(response.data.file, msgId);
-                        });
-                    });
-                });
-            }, Constants.TIMEOUT_LOAD);
         };
         const textElement = this.subElement.querySelector(".b3-text-field") as HTMLTextAreaElement;
+        const queryEmbed = types.includes("NodeBlockQueryEmbed");
+        textElement.setAttribute("aria-label", title);
         if (types.includes("NodeHTMLBlock")) {
             textElement.value = Lute.UnEscapeHTMLStr(renderElement.querySelector("protyle-html").getAttribute("data-content") || "");
         } else if (isInlineMemo) {
@@ -1103,35 +1125,46 @@ export class Toolbar {
             textElement.value = Lute.UnEscapeHTMLStr(renderElement.getAttribute("data-content") || "");
         }
         const oldTextValue = textElement.value;
+        const closeSource = (cancel: boolean) => {
+            cancelled = cancel;
+            if (cancelled) textElement.value = oldTextValue;
+            hideElements(["util"], protyle, true);
+            if (cancelled && renderedSource && trigger?.isConnected) trigger.focus({preventScroll: true});
+        };
+        headerElement.addEventListener("keydown", (event: KeyboardEvent) => {
+            if (event.key !== "Escape" || !(queryEmbed || renderedSource || isInlineMemo)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            closeSource(true);
+        });
+        const originalContent = renderElement.getAttribute("data-content");
+        const preview = () => {
+            if (protyle.disabled || !renderElement.isConnected) return;
+            renderElement.setAttribute("data-content", Lute.EscapeHTMLStr(textElement.value));
+            renderElement.removeAttribute("data-render");
+            processRender(renderElement);
+        };
         textElement.addEventListener("input", (event) => {
-            if (!renderElement.parentElement) {
+            if (!renderElement.parentElement || protyle.disabled) {
                 return;
             }
             autoHeight();
+            if (queryEmbed || isInlineMemo) return;
             if (!this.subElement.querySelector('[data-type="refresh"]').classList.contains("block__icon--active")) {
+                return;
+            }
+            if (renderedSource) {
+                preview();
+                event.stopPropagation();
                 return;
             }
             if (types.includes("NodeHTMLBlock")) {
                 renderElement.querySelector("protyle-html").setAttribute("data-content", Lute.EscapeHTMLStr(textElement.value));
-            } else if (isInlineMemo) {
-                let inlineMemoElements;
-                if (updateElements) {
-                    inlineMemoElements = updateElements;
-                } else {
-                    inlineMemoElements = [renderElement];
-                }
-                inlineMemoElements.forEach((item) => {
-                    if (item.nodeType !== 3) {
-                        item.setAttribute("data-inline-memo-content", window.DOMPurify.sanitize(textElement.value));
-                    }
-                });
             } else {
                 renderElement.setAttribute("data-content", Lute.EscapeHTMLStr(textElement.value));
                 renderElement.removeAttribute("data-render");
             }
-            if (!types.includes("NodeBlockQueryEmbed") || !types.includes("NodeHTMLBlock") || !isInlineMemo) {
-                processRender(renderElement);
-            }
+            processRender(renderElement);
             event.stopPropagation();
         });
         textElement.addEventListener("keydown", (event: KeyboardEvent) => {
@@ -1144,9 +1177,19 @@ export class Toolbar {
                 return;
             }
             if (event.key === "Escape" || matchHotKey("⌘↩", event)) {
+                if (queryEmbed || renderedSource || isInlineMemo) {
+                    event.preventDefault();
+                    closeSource(event.key === "Escape");
+                    return;
+                }
                 this.subElement.querySelector('[data-type="pin"]').setAttribute("aria-label", window.scribli.languages.pin);
                 hideElements(["util"], protyle);
             } else if (event.key === "Tab") {
+                if ((queryEmbed || renderedSource || isInlineMemo) && event.shiftKey) {
+                    event.preventDefault();
+                    this.subElement.querySelector<HTMLButtonElement>('[data-type="close"]').focus();
+                    return;
+                }
                 // 
                 document.execCommand("insertText", false, "\t");
                 event.preventDefault();
@@ -1156,8 +1199,34 @@ export class Toolbar {
         });
         this.subElementResizeCB = renderTextareaLineNumber;
         this.subElementCloseCB = () => {
-            const noChange = !renderElement.parentElement || protyle.disabled ||
+            if (pendingInline && (cancelled || !textElement.value || protyle.disabled)) {
+                if (!renderElement.isConnected || !nodeElement.contains(renderElement)) return;
+                // Undo only the provisional marks, not edits elsewhere in the paragraph.
+                const caret = document.createElement("wbr");
+                renderElement.before(caret);
+                if (isInlineMemo) {
+                    (updateElements || [renderElement]).forEach(item => {
+                        if (item.nodeType !== 1 || !nodeElement.contains(item)) return;
+                        const marks = (item.getAttribute("data-type") || "").split(" ").filter(mark => mark && mark !== "inline-memo");
+                        if (marks.length) item.setAttribute("data-type", marks.join(" "));
+                        else item.replaceWith(...Array.from(item.childNodes));
+                    });
+                } else {
+                    renderElement.remove();
+                }
+                if (!protyle.disabled) focusByWbr(nodeElement, this.range);
+                caret.remove();
+                return;
+            }
+            const noChange = cancelled || !renderElement.isConnected || protyle.disabled ||
+                (renderedSource && oldTextValue === textElement.value && !oldHTML) ||
                 (textElement.value && oldTextValue === textElement.value);
+            if (renderedSource && noChange && renderElement.isConnected && renderElement.getAttribute("data-content") !== originalContent) {
+                if (originalContent === null) renderElement.removeAttribute("data-content");
+                else renderElement.setAttribute("data-content", originalContent);
+                renderElement.removeAttribute("data-render");
+                processRender(renderElement);
+            }
             let inlineLastNode: Element;
             if (types.includes("NodeHTMLBlock") && !noChange) {
                 let htmlText = textElement.value;
@@ -1273,20 +1342,21 @@ export class Toolbar {
 
     public showCodeLanguage(protyle: IProtyle, languageElements: HTMLElement[]) {
         const nodeElement = hasClosestBlock(languageElements[0]);
-        if (!nodeElement) {
+        if (!nodeElement || protyle.disabled) {
             return;
         }
+        const trigger = languageElements.find(item => item === document.activeElement);
+        const original = languageElements.map(item => item.textContent);
         hideElements(["hint"], protyle);
         window.scribli.menus.menu.remove();
         this.range = getEditorRange(nodeElement);
         this.clearSubElement();
         this.subElement.innerHTML = `<div data-id="codeLanguage" class="fn__flex-column" style="max-height:50vh">
-    <input placeholder="${window.scribli.languages.search}" style="margin: 0 8px 4px 8px" class="b3-text-field"/>
-    <div class="b3-list fn__flex-1 b3-list--background" style="position: relative"></div>
+    <input role="combobox" aria-expanded="true" aria-autocomplete="list" aria-label="${window.scribli.languages.language}" placeholder="${window.scribli.languages.search}" style="margin: 0 8px 4px 8px" class="b3-text-field"/>
+    <div role="listbox" class="b3-list fn__flex-1 b3-list--background" style="position: relative"></div>
 </div>`;
         const listElement = this.subElement.lastElementChild.lastElementChild as HTMLElement;
 
-        let html = `<div data-id="clearLanguage" class="b3-list-item">${window.scribli.languages.clear}</div>`;
         let hljsLanguages = Constants.ALIAS_CODE_LANGUAGES.concat(window.hljs?.listLanguages() ?? []).sort();
 
         const eventDetail = {languages: hljsLanguages, type: "init", listElement};
@@ -1296,29 +1366,44 @@ export class Toolbar {
             });
         }
 
-        hljsLanguages = eventDetail.languages;
-        hljsLanguages.forEach((item) => {
-            html += `<div data-id="${item}" class="b3-list-item">${item}</div>`;
-        });
-
-        listElement.innerHTML = html;
-        listElement.firstElementChild.nextElementSibling.classList.add("b3-list-item--focus");
-
+        hljsLanguages = Array.from(new Set(eventDetail.languages));
+        if (original[0] && !hljsLanguages.includes(original[0])) hljsLanguages.unshift(original[0]);
         const inputElement = this.subElement.querySelector("input");
+        listElement.id = `languages-${Lute.NewNodeID()}`;
+        inputElement.setAttribute("aria-controls", listElement.id);
+        const select = (item: HTMLElement) => {
+            listElement.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+            listElement.querySelector(".b3-list-item--focus")?.classList.remove("b3-list-item--focus");
+            item.classList.add("b3-list-item--focus");
+            item.setAttribute("aria-selected", "true");
+            inputElement.setAttribute("aria-activedescendant", item.id);
+            item.scrollIntoView({block: "nearest"});
+        };
+        const finish = (item?: HTMLElement) => {
+            this.subElement.classList.add("fn__none");
+            if (item && !protyle.disabled && languageElements.every((el, i) => el.isConnected && el.textContent === original[i])) {
+                const language = item === listElement.firstElementChild ? "" : item.textContent;
+                const changed = languageElements.filter(el => el.textContent !== language);
+                if (changed.length) this.updateLanguage(changed, protyle, language);
+            }
+            if (trigger?.isConnected) trigger.focus({preventScroll: true});
+            else if (this.range.startContainer.isConnected) focusByRange(this.range);
+        };
         inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
             event.stopPropagation();
             if (event.isComposing) {
                 return;
             }
-            upDownHint(listElement, event);
+            const moved = upDownHint(listElement, event);
+            if (moved) select(moved);
             if (event.key === "Enter") {
-                this.updateLanguage(languageElements, protyle, this.subElement.querySelector(".b3-list-item--focus").textContent);
+                finish(listElement.querySelector(".b3-list-item--focus"));
                 event.preventDefault();
                 return;
             }
             if (event.key === "Escape") {
-                this.subElement.classList.add("fn__none");
-                focusByRange(this.range);
+                event.preventDefault();
+                finish();
             }
         });
 
@@ -1330,7 +1415,7 @@ export class Toolbar {
             );
         };
 
-        inputElement.addEventListener("input", (event) => {
+        const renderLanguages = (event?: Event) => {
             const value = inputElement.value.trim();
             let matchLanguages;
             let html = `<div data-id="clearLanguage" class="b3-list-item">${window.scribli.languages.clear}</div>`;
@@ -1358,7 +1443,7 @@ export class Toolbar {
             }
 
             const eventDetail = {languages: value ? matchLanguages : hljsLanguages, type: "match", value, listElement};
-            if (protyle.app && protyle.app.plugins) {
+            if (event && protyle.app && protyle.app.plugins) {
                 protyle.app.plugins.forEach((plugin: any) => {
                     plugin.eventBus.emit("code-language-update", eventDetail);
                 });
@@ -1369,33 +1454,41 @@ export class Toolbar {
                 matchLanguages.forEach((item) => {
                     if (value === item) {
                         isMatchLanguages = true;
-                        html += `<div data-id="${item}" class="b3-list-item"><b>${item}</b></div>`;
+                        html += `<div data-id="${escapeAttr(escapeHtml(item))}" class="b3-list-item"><b>${escapeHtml(item)}</b></div>`;
                     } else {
-                        html += `<div data-id="${item}" class="b3-list-item">${highlightText(item, value)}</div>`;
+                        html += `<div data-id="${escapeAttr(escapeHtml(item))}" class="b3-list-item">${highlightText(escapeHtml(item), value)}</div>`;
                     }
                 });
             } else {
                 matchLanguages.forEach((item) => {
-                    html += `<div data-id="${item}" class="b3-list-item">${item}</div>`;
+                    html += `<div data-id="${escapeAttr(escapeHtml(item))}" class="b3-list-item">${escapeHtml(item)}</div>`;
                 });
             }
             if (value && !isMatchLanguages) {
                 html += `<div data-id="customLanguage" class="b3-list-item"><b>${escapeHtml(value.replace(/`| /g, "_"))}</b></div>`;
             }
             listElement.innerHTML = html;
-            listElement.firstElementChild.nextElementSibling.classList.add("b3-list-item--focus");
-            event.stopPropagation();
-        });
+            const options = Array.from(listElement.querySelectorAll<HTMLElement>(".b3-list-item"));
+            options.forEach((item, index) => {
+                item.id = `${listElement.id}-${index}`;
+                item.setAttribute("role", "option");
+                item.setAttribute("aria-selected", "false");
+            });
+            select(value ? options[1] || options[0] : options.find((option, i) => i > 0 && option.dataset.id === original[0]) || options[0]);
+            event?.stopPropagation();
+        };
+        inputElement.addEventListener("input", renderLanguages);
         listElement.addEventListener("click", (event) => {
             const target = event.target as HTMLElement;
             const listElement = hasClosestByClassName(target, "b3-list-item");
             if (!listElement) {
                 return;
             }
-            this.updateLanguage(languageElements, protyle, listElement.textContent);
+            finish(listElement);
         });
         this.subElement.style.zIndex = (++window.scribli.zIndex).toString();
         this.subElement.classList.remove("fn__none");
+        renderLanguages();
         const nodeRect = languageElements[0].getBoundingClientRect();
         setPosition(this.subElement, nodeRect.left, nodeRect.bottom, nodeRect.height);
         this.element.classList.add("fn__none");
@@ -1448,37 +1541,66 @@ export class Toolbar {
     }
 
     public showTpl(protyle: IProtyle, nodeElement: HTMLElement, range: Range) {
+        if (protyle.disabled) return;
         this.range = range;
         hideElements(["hint"], protyle);
         window.scribli.menus.menu.remove();
         this.clearSubElement();
-        this.subElement.innerHTML = `<div style="max-height:50vh" class="fn__flex">
+        this.subElement.innerHTML = `<div style="height:min(400px,50vh)" class="fn__flex">
 <div class="fn__flex-column" style="${isMobile() ? "width: 100%" : "width: 256px"}">
     <div class="fn__flex" style="margin: 0 8px 4px 8px">
-        <input class="b3-text-field fn__flex-1"/>
+        <input aria-label="${window.scribli.languages.template}" class="b3-text-field fn__flex-1"/>
         <span class="fn__space"></span>
-        <span data-type="previous" class="block__icon block__icon--show"><svg><use xlink:href="#iconLeft"></use></svg></span>
+        <button aria-label="${window.scribli.languages.previous}" data-type="previous" class="block__icon block__icon--show"><svg><use xlink:href="#iconLeft"></use></svg></button>
         <span class="fn__space"></span>
-        <span data-type="next" class="block__icon block__icon--show"><svg><use xlink:href="#iconRight"></use></svg></span>
+        <button aria-label="${window.scribli.languages.next}" data-type="next" class="block__icon block__icon--show"><svg><use xlink:href="#iconRight"></use></svg></button>
     </div>
+    <div role="alert" class="ft__error ft__breakword"></div>
     <div class="b3-list fn__flex-1 b3-list--background" style="position: relative"><img style="margin: 0 auto;display: block;width: 64px;height: 64px" src="/stage/loading-pure.svg"></div>
 </div>
 <div class="toolbarResize" style="    cursor: col-resize;
     box-shadow: 2px 0 0 0 var(--b3-theme-surface) inset, 3px 0 0 0 var(--b3-border-color) inset;
     width: 5px;
     margin-left: -2px;"></div>
-<div style="width: 520px;${isMobile() || window.outerWidth < window.outerWidth / 2 + 520 ? "display:none;" : ""}overflow: auto;"></div>
+<div style="width: min(520px, calc(100vw - 300px));${isMobile() || window.innerWidth < 600 ? "display:none;" : ""}overflow: auto;"></div>
 </div>`;
         const listElement = this.subElement.querySelector(".b3-list");
         resizeSide(this.subElement.querySelector(".toolbarResize"), listElement.parentElement);
         const previewElement = this.subElement.firstElementChild.lastElementChild;
+        const inputElement = this.subElement.querySelector("input");
+        const error = this.subElement.querySelector('[role="alert"]');
+        const active = () => inputElement.isConnected && !this.subElement.classList.contains("fn__none");
+        const positionPicker = () => {
+            if (!active() || !nodeElement.isConnected) return;
+            const position = getSelectionPosition(nodeElement, range);
+            setPosition(this.subElement, position.left, position.top + 18, this.LINE_HEIGHT);
+        };
+        let search = 0;
+        let inserting = false;
+        const insert = async (item: Element) => {
+            if (!active() || inserting || !item || !listElement.contains(item) || protyle.disabled) return;
+            inputElement.readOnly = inserting = true;
+            inputElement.setAttribute("aria-busy", "true");
+            error.textContent = "";
+            inputElement.focus();
+            try {
+                await hintRenderTemplate(item.getAttribute("data-value"), protyle, nodeElement, active);
+            } catch (e) {
+                if (active()) error.textContent = e.message || window.scribli.languages.templateInsertFailed;
+            } finally {
+                inputElement.readOnly = inserting = false;
+                inputElement.removeAttribute("aria-busy");
+            }
+        };
         let previewPath: string;
-        listElement.addEventListener("mouseover", (event) => {
+        listElement.addEventListener("mousemove", (event) => {
             const target = event.target as HTMLElement;
             const hoverItemElement = hasClosestByClassName(target, "b3-list-item");
-            if (!hoverItemElement) {
+            if (!hoverItemElement || inserting) {
                 return;
             }
+            listElement.querySelector(".b3-list-item--focus")?.classList.remove("b3-list-item--focus");
+            hoverItemElement.classList.add("b3-list-item--focus");
             const currentPath = hoverItemElement.getAttribute("data-value");
             if (previewPath === currentPath) {
                 return;
@@ -1487,14 +1609,17 @@ export class Toolbar {
             previewTemplate(previewPath, previewElement, protyle.block.parentID);
             event.stopPropagation();
         });
-        const inputElement = this.subElement.querySelector("input");
         inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
             event.stopPropagation();
             if (event.isComposing) {
                 return;
             }
-            const isEmpty = !this.subElement.querySelector(".b3-list-item");
-            if (!isEmpty) {
+            if (inserting && event.key !== "Escape") {
+                event.preventDefault();
+                return;
+            }
+            const isEmpty = !listElement.querySelector(".b3-list-item");
+            if (!isEmpty && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
                 const currentElement = upDownHint(listElement, event);
                 if (currentElement) {
                     const currentPath = currentElement.getAttribute("data-value");
@@ -1506,25 +1631,27 @@ export class Toolbar {
                 }
             }
             if (event.key === "Enter") {
-                if (!isEmpty) {
-                    hintRenderTemplate(decodeURIComponent(this.subElement.querySelector(".b3-list-item--focus").getAttribute("data-value")), protyle, nodeElement);
-                } else {
-                    focusByRange(this.range);
-                }
-                this.subElement.classList.add("fn__none");
+                if (!event.repeat) void insert(listElement.querySelector(".b3-list-item--focus"));
                 event.preventDefault();
             } else if (event.key === "Escape") {
                 this.subElement.classList.add("fn__none");
-                focusByRange(this.range);
+                if (range.startContainer.isConnected) focusByRange(range);
             }
         });
         const genList = () => {
-            fetchPost("/api/search/searchTemplate", {
+            const request = ++search;
+            error.textContent = "";
+            listElement.textContent = window.scribli.languages.loading;
+            previewPath = "";
+            previewTemplate("", previewElement, protyle.block.parentID);
+            void fetchSyncPost("/api/search/searchTemplate", {
                 k: inputElement.value,
-            }, (response) => {
+            }, undefined, true).then(response => {
+                if (!active() || request !== search) return;
+                if (response.code || !response.data) throw new Error(response.msg);
                 let searchHTML = "";
                 response.data.templates.forEach((item: { path: string, content: string }, index: number) => {
-                    searchHTML += `<div data-value="${item.path}" class="b3-list-item--hide-action b3-list-item${index === 0 ? " b3-list-item--focus" : ""}">
+                    searchHTML += `<div data-value="${escapeAttr(escapeHtml(item.path))}" class="b3-list-item--hide-action b3-list-item${index === 0 ? " b3-list-item--focus" : ""}">
 <span class="b3-list-item__text">${item.content}</span>`;
                     /// #if !BROWSER
                     searchHTML += `<span data-type="open" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.showInFolder}">
@@ -1537,17 +1664,23 @@ export class Toolbar {
                 });
                 listElement.innerHTML = searchHTML || `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
 
-                if (!previewPath) {
-                    previewPath = response.data.templates[0]?.path;
-                    const rangePosition = getSelectionPosition(nodeElement, range);
-                    setPosition(this.subElement, rangePosition.left, rangePosition.top + 18, this.LINE_HEIGHT);
-                    (this.subElement.firstElementChild as HTMLElement).style.maxHeight = Math.min(window.innerHeight * 0.8, window.innerHeight - this.subElement.getBoundingClientRect().top) - 16 + "px";
-                } else if (response.data.templates[0]?.path === previewPath) {
-                    return;
-                } else {
-                    previewPath = response.data.templates[0]?.path;
-                }
+                previewPath = response.data.templates[0]?.path;
                 previewTemplate(previewPath, previewElement, protyle.block.parentID);
+            }).catch(() => {
+                if (!active() || request !== search) return;
+                error.textContent = window.scribli.languages.templateSearchFailed;
+                const retry = document.createElement("button");
+                retry.className = "b3-button b3-button--text";
+                retry.textContent = window.scribli.languages.retry;
+                retry.onclick = event => {
+                    event.stopPropagation();
+                    inputElement.focus();
+                    genList();
+                };
+                listElement.replaceChildren(retry);
+            }).finally(() => {
+                if (!active() || request !== search) return;
+                positionPicker();
             });
         };
         inputElement.addEventListener("compositionend", () => {
@@ -1562,9 +1695,7 @@ export class Toolbar {
         });
         this.subElement.lastElementChild.addEventListener("click", (event) => {
             const target = event.target as HTMLElement;
-            if (target.classList.contains("b3-list--empty")) {
-                this.subElement.classList.add("fn__none");
-                focusByRange(this.range);
+            if (inserting || previewElement.contains(target)) {
                 event.stopPropagation();
                 return;
             }
@@ -1578,43 +1709,24 @@ export class Toolbar {
             /// #endif
             if (iconElement && iconElement.getAttribute("data-type") === "remove") {
                 confirmDialog(window.scribli.languages.remove, window.scribli.languages.confirmDelete + "?", () => {
+                    if (!active() || !listElement.contains(iconElement) || protyle.disabled) return;
                     fetchPost("/api/search/removeTemplate", {path: iconElement.parentElement.getAttribute("data-value")}, () => {
-                        if (iconElement.parentElement.parentElement.childElementCount === 1) {
-                            iconElement.parentElement.parentElement.innerHTML = `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
-                            previewTemplate("", previewElement, protyle.block.parentID);
-                        } else {
-                            if (iconElement.parentElement.classList.contains("b3-list-item--focus")) {
-                                const sideElement = iconElement.parentElement.previousElementSibling || iconElement.parentElement.nextElementSibling;
-                                sideElement.classList.add("b3-list-item--focus");
-                                const currentPath = sideElement.getAttribute("data-value");
-                                if (previewPath === currentPath) {
-                                    return;
-                                }
-                                previewPath = currentPath;
-                                previewTemplate(previewPath, previewElement, protyle.block.parentID);
-                            }
-                            iconElement.parentElement.remove();
-                        }
+                        if (active()) genList();
                     });
                 });
                 event.stopPropagation();
                 return;
             }
-            const previousElement = hasClosestByAttribute(target, "data-type", "previous");
-            if (previousElement) {
-                inputElement.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowUp"}));
+            const direction = target.closest<HTMLButtonElement>("button[data-type]");
+            if (direction) {
+                inputElement.focus();
+                inputElement.dispatchEvent(new KeyboardEvent("keydown", {key: direction.dataset.type === "next" ? "ArrowDown" : "ArrowUp"}));
                 event.stopPropagation();
                 return;
             }
-            const nextElement = hasClosestByAttribute(target, "data-type", "next");
-            if (nextElement) {
-                inputElement.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowDown"}));
-                event.stopPropagation();
-                return;
-            }
-            const listElement = hasClosestByClassName(target, "b3-list-item");
-            if (listElement) {
-                hintRenderTemplate(decodeURIComponent(listElement.getAttribute("data-value")), protyle, nodeElement);
+            const item = hasClosestByClassName(target, "b3-list-item");
+            if (item) {
+                void insert(item);
                 event.stopPropagation();
             }
         });
@@ -1622,80 +1734,130 @@ export class Toolbar {
         this.subElement.classList.remove("fn__none");
         this.element.classList.add("fn__none");
         inputElement.select();
+        positionPicker();
         genList();
     }
 
     public showWidget(protyle: IProtyle, nodeElement: HTMLElement, range: Range) {
-        this.range = range;
+        if (protyle.disabled) return;
+        this.range = range.cloneRange();
+        const original = nodeElement.textContent;
         hideElements(["hint"], protyle);
         window.scribli.menus.menu.remove();
         this.clearSubElement();
-        this.subElement.innerHTML = `<div class="fn__flex-column" style="max-height:50vh">
-    <input style="margin: 0 8px 4px 8px" class="b3-text-field"/>
-    <div class="b3-list fn__flex-1 b3-list--background" style="position: relative"><img style="margin: 0 auto;display: block;width: 64px;height:64px" src="/stage/loading-pure.svg"></div>
+        const lang = window.scribli.languages;
+        const listID = `widgets-${Lute.NewNodeID()}`;
+        this.subElement.innerHTML = `<div class="fn__flex-column" style="max-height:50vh;width:min(340px, 90vw)">
+    <input role="combobox" aria-label="${lang.widget}" aria-controls="${listID}" aria-expanded="false" aria-autocomplete="list" style="margin: 0 8px 4px" class="b3-text-field"/>
+    <div role="status" class="ft__breakword" style="margin:0 8px"></div>
+    <button class="b3-button b3-button--text fn__none">${lang.retry}</button>
+    <div id="${listID}" role="listbox" aria-label="${lang.widget}" class="b3-list fn__flex-1 b3-list--background" style="position:relative;overflow:auto"></div>
 </div>`;
         const listElement = this.subElement.lastElementChild.lastElementChild as HTMLElement;
         const inputElement = this.subElement.querySelector("input");
-        inputElement.addEventListener("keydown", (event: KeyboardEvent) => {
-            event.stopPropagation();
-            if (event.isComposing) {
-                return;
-            }
-            upDownHint(listElement, event);
-            if (event.key === "Enter") {
-                hintRenderWidget(this.subElement.querySelector(".b3-list-item--focus").getAttribute("data-content"), protyle);
-                this.subElement.classList.add("fn__none");
-                event.preventDefault();
-            } else if (event.key === "Escape") {
-                this.subElement.classList.add("fn__none");
-                focusByRange(this.range);
-            }
-        });
-        const genList = (init = false) => {
-            fetchPost("/api/search/searchWidget", {
-                k: inputElement.value,
-            }, (response) => {
-                let searchHTML = "";
-                response.data.widgets.forEach((item: {
-                    path: string,
-                    content: string,
-                    name: string
-                }, index: number) => {
-                    searchHTML += `<div data-value="${item.path}" data-content="${item.content}" class="b3-list-item${index === 0 ? " b3-list-item--focus" : ""}">
-    ${item.name}
-    <span class="b3-list-item__meta">${item.content}</span>
-</div>`;
-                });
-                listElement.innerHTML = searchHTML;
-                if (init) {
-                    const rangePosition = getSelectionPosition(nodeElement, range);
-                    setPosition(this.subElement, rangePosition.left, rangePosition.top + 18, this.LINE_HEIGHT);
-                }
-            });
+        const retry = this.subElement.querySelector("button");
+        const status = this.subElement.querySelector('[role="status"]');
+        const active = () => inputElement.isConnected && !this.subElement.classList.contains("fn__none");
+        const position = getSelectionPosition(nodeElement, range);
+        const place = () => setPosition(this.subElement, position.left, position.top + 18, this.LINE_HEIGHT);
+        let request = 0;
+        let selected: HTMLElement;
+        const select = (item?: HTMLElement) => {
+            selected?.classList.remove("b3-list-item--focus");
+            selected?.setAttribute("aria-selected", "false");
+            selected = item;
+            inputElement.setAttribute("aria-expanded", String(!!item));
+            if (!item) return inputElement.removeAttribute("aria-activedescendant");
+            item.classList.add("b3-list-item--focus");
+            item.setAttribute("aria-selected", "true");
+            inputElement.setAttribute("aria-activedescendant", item.id);
+            item.scrollIntoView({block: "nearest"});
         };
-        inputElement.addEventListener("compositionend", () => {
-            genList();
-        });
-        inputElement.addEventListener("input", (event: KeyboardEvent) => {
+        const insert = (item: HTMLElement) => {
+            if (!active() || !item?.dataset.content || !listElement.contains(item)) return;
+            if (protyle.disabled || !nodeElement.isConnected || nodeElement.textContent !== original ||
+                !nodeElement.contains(range.startContainer) || !nodeElement.contains(range.endContainer)) {
+                status.textContent = lang.widgetTargetChanged;
+                place();
+                return;
+            }
+            this.range = range.cloneRange();
+            hintRenderWidget(item.dataset.content, protyle);
+        };
+        const search = async () => {
+            const token = ++request;
+            select();
+            retry.classList.add("fn__none");
+            listElement.replaceChildren();
+            listElement.setAttribute("aria-busy", "true");
+            status.textContent = lang.loading;
+            place();
+            try {
+                const result = await fetchSyncPost("/api/search/searchWidget", {k: inputElement.value}, undefined, true);
+                if (!active() || request !== token) return;
+                if (result.code || !Array.isArray(result.data?.widgets)) throw new Error(result.msg);
+                const rows = result.data.widgets.map((widget: {name: string, content: string}, index: number) => {
+                    const item = document.createElement("div");
+                    item.className = "b3-list-item";
+                    item.id = `${listID}-${index}`;
+                    item.setAttribute("role", "option");
+                    item.setAttribute("aria-selected", "false");
+                    item.dataset.content = widget.content;
+                    item.innerHTML = '<span class="b3-list-item__text"></span><span class="b3-list-item__meta"></span>';
+                    item.firstElementChild.textContent = widget.name;
+                    item.lastElementChild.textContent = widget.content;
+                    item.onclick = () => insert(item);
+                    item.onmousemove = () => { if (item !== selected) select(item); };
+                    return item;
+                });
+                listElement.replaceChildren(...rows);
+                status.textContent = rows.length ? "" : lang.emptyContent;
+                select(rows[0]);
+            } catch {
+                if (!active() || request !== token) return;
+                status.textContent = lang.widgetSearchFailed;
+                retry.classList.remove("fn__none");
+            } finally {
+                if (active() && request === token) {
+                    listElement.removeAttribute("aria-busy");
+                    place();
+                }
+            }
+        };
+        retry.onclick = () => {
+            inputElement.focus();
+            void search();
+        };
+        this.subElement.firstElementChild.addEventListener("keydown", (event: KeyboardEvent) => {
             event.stopPropagation();
-            if (event.isComposing) {
-                return;
+            if (event.isComposing) return;
+            if (event.key === "Escape") {
+                event.preventDefault();
+                this.subElement.classList.add("fn__none");
+                if (nodeElement.isConnected && nodeElement.contains(range.startContainer)) focusByRange(range);
+            } else if (event.target === inputElement && event.key === "Enter") {
+                event.preventDefault();
+                if (event.repeat) return;
+                if (!retry.classList.contains("fn__none")) retry.click();
+                else insert(selected);
+            } else if (selected && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+                event.preventDefault();
+                const next = event.key === "ArrowDown" ? selected.nextElementSibling || listElement.firstElementChild :
+                    event.key === "ArrowUp" ? selected.previousElementSibling || listElement.lastElementChild :
+                        event.key === "Home" ? listElement.firstElementChild : listElement.lastElementChild;
+                select(next as HTMLElement);
             }
-            genList();
         });
-        this.subElement.lastElementChild.addEventListener("click", (event) => {
-            const target = event.target as HTMLElement;
-            const listElement = hasClosestByClassName(target, "b3-list-item");
-            if (!listElement) {
-                return;
-            }
-            hintRenderWidget(listElement.dataset.content, protyle);
-        });
+        inputElement.addEventListener("compositionend", search);
+        inputElement.oninput = (event: InputEvent) => {
+            event.stopPropagation();
+            if (!event.isComposing) void search();
+        };
         this.subElement.style.zIndex = (++window.scribli.zIndex).toString();
         this.subElement.classList.remove("fn__none");
         this.element.classList.add("fn__none");
         inputElement.select();
-        genList(true);
+        void search();
     }
 
     public showContent(protyle: IProtyle, range: Range, nodeElement: Element) {
@@ -1863,7 +2025,7 @@ export class Toolbar {
     }
 
     private updateLanguage(languageElements: HTMLElement[], protyle: IProtyle, selectedLang: string) {
-        const currentLang = selectedLang === window.scribli.languages.clear ? "" : selectedLang;
+        const currentLang = selectedLang;
 
         if (protyle.app && protyle.app.plugins) {
             protyle.app.plugins.forEach((plugin: any) => {
@@ -1890,7 +2052,7 @@ export class Toolbar {
                     data: nodeElement.outerHTML,
                     action: "update"
                 });
-                item.textContent = selectedLang === window.scribli.languages.clear ? "" : selectedLang;
+                item.textContent = selectedLang;
                 const editElement = getContenteditableElement(nodeElement);
                 if (Constants.SCRIBLI_RENDER_CODE_LANGUAGES.includes(currentLang)) {
                     nodeElement.dataset.content = editElement.textContent.trim();
@@ -1913,8 +2075,6 @@ export class Toolbar {
             }
         });
         transaction(protyle, doOperations, undoOperations);
-        this.subElement.classList.add("fn__none");
-        focusByRange(this.range);
     }
 
     private clearSubElement() {

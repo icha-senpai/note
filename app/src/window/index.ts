@@ -23,6 +23,7 @@ import {
 import {initMessage} from "../dialog/message";
 import {getAllTabs} from "../layout/getAll";
 import {getLocalStorage} from "../protyle/util/compatibility";
+import {receiveStorageValue} from "../layout/topBar";
 import {init} from "./init";
 import {loadPlugins, reloadPlugin} from "../plugin/loader";
 import {hideAllElements} from "../protyle/ui/hideElements";
@@ -91,12 +92,12 @@ class App {
                                 break;
                             case "setLocalStorageVal":
                                 if (window.scribli.storage) {
-                                    window.scribli.storage[data.data.key] = data.data.val;
+                                    receiveStorageValue(data.data.key, data.data.val);
                                 }
                                 break;
                             case "setLocalStorageVals":
                                 Object.keys(data.data.keyVals).forEach((k) => {
-                                    window.scribli.storage[k] = data.data.keyVals[k];
+                                    receiveStorageValue(k, data.data.keyVals[k]);
                                 });
                                 break;
                             case "removeLocalStorageVal":

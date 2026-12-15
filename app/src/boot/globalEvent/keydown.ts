@@ -1293,13 +1293,8 @@ export const windowKeyDown = (app: App, event: KeyboardEvent) => {
     }
 
     if (["Home", "End", "ArrowUp", "ArrowDown"].includes(event.key)) {
-        let matchDialog: Dialog;
-        window.scribli.dialogs.forEach(item => {
-            if ([Constants.DIALOG_VIEWCARDS, Constants.DIALOG_HISTORYCOMPARE].includes(item.element.getAttribute("data-key"))) {
-                matchDialog = item;
-            }
-        });
-        if (matchDialog) {
+        const matchDialog = window.scribli.dialogs.slice().reverse().find(item => !item.element.inert);
+        if (matchDialog && [Constants.DIALOG_VIEWCARDS, Constants.DIALOG_HISTORYCOMPARE].includes(matchDialog.element.getAttribute("data-key"))) {
             if (matchDialog.element.getAttribute("data-key") === Constants.DIALOG_VIEWCARDS) {
                 matchDialog.element.dispatchEvent(new CustomEvent("click", {detail: event.key.toLowerCase()}));
             } else if (matchDialog.element.getAttribute("data-key") === Constants.DIALOG_HISTORYCOMPARE) {
@@ -1412,10 +1407,15 @@ export const windowKeyDown = (app: App, event: KeyboardEvent) => {
         event.preventDefault();
         return;
     }
-    // 
-    const confirmDialogElement = document.querySelector('.b3-dialog--open[data-key="dialog-confirm"]');
-    if (confirmDialogElement) {
+    const confirmDialogElement = window.scribli.dialogs.slice().reverse().find(dialog => !dialog.element.inert)?.element;
+    if (confirmDialogElement?.dataset.key === Constants.DIALOG_CONFIRM) {
         if (event.key === "Enter") {
+            if (event.repeat) {
+                event.preventDefault();
+                return;
+            }
+            // Native activation must honor the focused action, especially Cancel.
+            if (confirmDialogElement.contains(event.target as Node) && (event.target as HTMLElement).closest("button, a")) return;
             confirmDialogElement.dispatchEvent(new CustomEvent("click", {detail: event.key}));
             event.preventDefault();
             return;
@@ -1459,8 +1459,7 @@ export const windowKeyDown = (app: App, event: KeyboardEvent) => {
             return;
         }
 
-        if (window.scribli.dialogs.length > 0) {
-            window.scribli.dialogs[window.scribli.dialogs.length - 1].destroy();
+        if (Dialog.dismissTop()) {
             return;
         }
 
@@ -1489,6 +1488,15 @@ export const windowKeyDown = (app: App, event: KeyboardEvent) => {
             }
         }
         if (destroyBlock) {
+            return;
+        }
+
+        const fullEditor = getAllModels().editor.find(item => item.editor?.protyle.element.classList.contains("fullscreen") &&
+            item.editor.protyle.element.getClientRects().length);
+        if (fullEditor) {
+            fullscreen(fullEditor.editor.protyle.element);
+            resize(fullEditor.editor.protyle);
+            event.preventDefault();
             return;
         }
 

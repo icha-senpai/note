@@ -80,6 +80,7 @@ export const mermaidRender = (element: Element, cdn = Constants.PROTYLE_CDN) => 
 };
 
 const initMermaid = (mermaidElements: Element[]) => {
+    if (!mermaidElements.length) return;
     const wysiswgElement = hasClosestByClassName(mermaidElements[0], "protyle-wysiwyg", true);
     mermaidElements.forEach(async (item: HTMLElement) => {
         if (item.getAttribute("data-render") === "true") {
@@ -95,9 +96,15 @@ const initMermaid = (mermaidElements: Element[]) => {
             return;
         }
         const id = "mermaid" + Lute.NewNodeID();
+        const source = item.getAttribute("data-content");
+        const output = document.createElement("div");
+        output.contentEditable = "false";
+        const current = () => output.parentElement === renderElement && item.getAttribute("data-content") === source;
         try {
-            renderElement.innerHTML = `<span style="position: absolute;left:0;top:0;width: 1px;">${Constants.ZWSP}</span><div contenteditable="false"><span id="${id}"></span></div>`;
-            const mermaidData = await window.mermaid.render(id, Lute.UnEscapeHTMLStr(item.getAttribute("data-content")));
+            renderElement.innerHTML = `<span style="position: absolute;left:0;top:0;width: 1px;">${Constants.ZWSP}</span>`;
+            renderElement.append(output);
+            const mermaidData = await window.mermaid.render(id, Lute.UnEscapeHTMLStr(source));
+            if (!current()) return;
             let svg = mermaidData.svg.replace(/(href|src|xlink:href)\s*=\s*["']\\\\/gi, (match, p1) => `${p1}="about:blank"`);
             svg = window.DOMPurify.sanitize(svg, {
                 USE_PROFILES: {svg: true, svgFilters: true, mathMl: true},
@@ -105,11 +112,13 @@ const initMermaid = (mermaidElements: Element[]) => {
                 ADD_ATTR: ["dominant-baseline", "xlink:href", "href"],
                 HTML_INTEGRATION_POINTS: {foreignobject: true}
             });
-            renderElement.lastElementChild.innerHTML = svg;
+            output.innerHTML = svg;
         } catch (e) {
-            const errorElement = document.querySelector("#" + id);
-            renderElement.lastElementChild.innerHTML = `${errorElement.outerHTML}<div class="fn__hr"></div><div class="ft__error">${e.message.replace(/\n/, "<br>")}</div>`;
-            errorElement.parentElement.remove();
+            document.getElementById("d" + id)?.remove();
+            if (!current()) return;
+            output.className = "ft__error";
+            output.setAttribute("role", "alert");
+            output.textContent = e.message || String(e);
         }
     });
 };

@@ -7,7 +7,7 @@ import {setPosition} from "../../../util/setPosition";
 import {genCellValue} from "./cell";
 import * as dayjs from "dayjs";
 import {unicode2Emoji} from "../../../emoji";
-import {fetchPost, fetchSyncPost} from "../../../util/fetch";
+import {fetchPost, fetchSyncPost, RejectedSave} from "../../../util/fetch";
 import {getFieldsByData} from "./view";
 import {Constants} from "../../../constants";
 
@@ -125,7 +125,9 @@ export const addFilterGroup = (data: IAV, path: string) => {
             target = node.filters || (node.filters = []);
         }
     }
-    target.push({combination: "and", filters: []});
+    const group: IAVFilter = {combination: "and", filters: []};
+    target.push(group);
+    return group;
 };
 
 export const addFilter = (options: {
@@ -149,7 +151,7 @@ export const addFilter = (options: {
     getFieldsByData(options.data).forEach((column) => {
         if (column.type !== "lineNumber") {
             menu.addItem({
-                label: column.name,
+                label: escapeHtml(column.name),
                 iconHTML: column.icon ? unicode2Emoji(column.icon, "b3-menu__icon", true) : `<svg class="b3-menu__icon"><use xlink:href="#${getColIconByType(column.type)}"></use></svg>`,
                 click: () => {
                     const {operator, value} = genEmptyFilterValue(column);
@@ -199,7 +201,7 @@ export const getFiltersHTML = (data: IAV) => {
     document.body.removeChild(measureEl);
     const andOrControlWidth = andOrTextWidth + 36;
     const genAndOrSelect = (groupPath: string, combination: string) =>
-        `<select class="b3-select" data-type="toggleCombination" data-path="${groupPath}" style="width:${andOrControlWidth}px;"><option value="and" ${combination === "and" ? "selected" : ""}>${window.scribli.languages.filterCombinationAnd}</option><option value="or" ${combination === "or" ? "selected" : ""}>${window.scribli.languages.filterCombinationOr}</option></select>`;
+        `<select aria-label="${window.scribli.languages.filterCombination}" class="b3-select" data-type="toggleCombination" data-path="${groupPath}" style="width:${andOrControlWidth}px;"><option value="and" ${combination === "and" ? "selected" : ""}>${window.scribli.languages.filterCombinationAnd}</option><option value="or" ${combination === "or" ? "selected" : ""}>${window.scribli.languages.filterCombinationOr}</option></select>`;
 
     const genWhenLabel = () =>
         `<span class="av__filter-label ft__on-surface" style="width:${andOrControlWidth}px;">${window.scribli.languages.filterWhen}</span>`;
@@ -207,6 +209,7 @@ export const getFiltersHTML = (data: IAV) => {
     const genAndOrLabel = (combination: string) =>
         `<span class="av__filter-label ft__on-surface" style="width:${andOrControlWidth}px;">${combination === "or" ? window.scribli.languages.filterCombinationOr : window.scribli.languages.filterCombinationAnd}</span>`;
 
+    const more = (path: string) => `<button class="block__icon block__icon--show ariaLabel" data-position="4west" data-type="moreFilter" data-path="${path}" aria-label="${window.scribli.languages.more}"><svg><use xlink:href="#iconMore"></use></svg></button>`;
     const genNodeHTML = (node: IAVFilter, path: string, depth: number, groupPath: string, groupCombination: string, index: number = 0): string => {
         if (!node) {
             return "";
@@ -226,8 +229,8 @@ export const getFiltersHTML = (data: IAV) => {
 
             const depthClass = `av__filter-group-children--depth${Math.min(depth, 3)}`;
             const addConditionBtn = depth >= 3
-                ? `<span class="block__icon block__icon--text ariaLabel" data-position="4north" data-type="addFilter" data-path="${path}" aria-label="${window.scribli.languages.addFilterCondition}"><svg><use xlink:href="#iconAdd"></use></svg>${window.scribli.languages.addFilterCondition}</span>`
-                : `<span class="block__icon block__icon--text ariaLabel" data-position="4north" data-type="addFilterCondition" data-path="${path}" data-depth="${depth}" aria-label="${window.scribli.languages.addFilterCondition}"><svg><use xlink:href="#iconAdd"></use></svg>${window.scribli.languages.addFilterCondition}<svg><use xlink:href="#iconDown"></use></svg></span>`;
+                ? `<button class="block__icon block__icon--text" data-type="addFilter" data-path="${path}"><svg><use xlink:href="#iconAdd"></use></svg>${window.scribli.languages.addFilterCondition}</button>`
+                : `<button class="block__icon block__icon--text" data-type="addFilterCondition" data-path="${path}" data-depth="${depth}"><svg><use xlink:href="#iconAdd"></use></svg>${window.scribli.languages.addFilterCondition}<svg><use xlink:href="#iconDown"></use></svg></button>`;
 
             const andOrHTML = 0 === index ? genWhenLabel() : 1 === index ? genAndOrSelect(groupPath, groupCombination) : genAndOrLabel(groupCombination);
             return `<div class="av__filter-group-item" data-path="${path}">
@@ -238,7 +241,7 @@ export const getFiltersHTML = (data: IAV) => {
         ${childrenHTML}
         <div class="av__filter-group-actions">${addConditionBtn}</div>
     </div>
-    <svg class="b3-menu__action ariaLabel" data-position="4west" data-type="moreFilter" data-path="${path}" aria-label="${window.scribli.languages.more}"><use xlink:href="#iconMore"></use></svg>
+    ${more(path)}
 </div>`;
         }
 
@@ -258,18 +261,18 @@ export const getFiltersHTML = (data: IAV) => {
         const fieldOptions = fields.filter((f: IAVColumn) => f.type !== "lineNumber").map((f: IAVColumn) =>
             `<option value="${f.id}" ${f.id === node.column ? "selected" : ""}>${escapeHtml(f.name)}</option>`
         ).join("");
-        const fieldSelect = `<select class="b3-select fn__flex-1 av__filter-field" data-type="fieldSelect" data-path="${path}">${fieldOptions}</select>`;
+        const fieldSelect = `<select aria-label="${window.scribli.languages.filterField}" class="b3-select fn__flex-1 av__filter-field" data-type="fieldSelect" data-path="${path}">${fieldOptions}</select>`;
         const fieldWrapper = `<span class="av__field-wrapper ariaLabel" data-position="4west" aria-label="${escapeAttr(colData.name)}">${iconHTML}${fieldSelect}</span>`;
         const inlineHTML = genInlineFilterHTML(node, colData, path);
         const leafAndOrHTML = 0 === index ? genWhenLabel() : 1 === index ? genAndOrSelect(groupPath, groupCombination) : genAndOrLabel(groupCombination);
-        return `<div class="b3-menu__item av__filter-row" data-path="${path}" data-column="${node.column}">${leafAndOrHTML}<div class="fn__flex-1 av__filter-rowinner">${fieldWrapper}${inlineHTML}</div><svg class="b3-menu__action ariaLabel" data-position="4west" data-type="moreFilter" data-path="${path}" aria-label="${window.scribli.languages.more}"><use xlink:href="#iconMore"></use></svg></div>`;
+        return `<div class="b3-menu__item av__filter-row" data-path="${path}" data-column="${node.column}">${leafAndOrHTML}<div class="fn__flex-1 av__filter-rowinner">${fieldWrapper}${inlineHTML}</div>${more(path)}</div>`;
     };
 
     const isRootGroup = data.view.filters.length === 1 && (data.view.filters[0].filters || data.view.filters[0].combination);
-    const root = isRootGroup ? data.view.filters[0] : {filters: data.view.filters} as IAVFilter;
-    const rootCombination = isRootGroup
-        ? (data.view.filters[0].combination === "or" ? "or" : "and")
-        : "and";
+    // Keep the root distinct from its first subgroup, even for an initially empty view.
+    if (!isRootGroup) data.view.filters = [{combination: "and", filters: data.view.filters}];
+    const root = data.view.filters[0];
+    const rootCombination = root.combination === "or" ? "or" : "and";
     html = genNodeHTML(root, "", 0, "", rootCombination);
 
     const countLeaves = (nodes: IAVFilter[]): number => nodes.reduce((sum, n) => sum + (n.filters ? countLeaves(n.filters) : 1), 0);
@@ -462,7 +465,7 @@ const genInlineFilterHTML = (filter: IAVFilter, colData: IAVColumn, path: string
     const isEmptyOp = operator === "Is empty" || operator === "Is not empty";
     const valueHidden = isEmptyOp ? " fn__none" : "";
 
-    const operatorSelect = `<select class="b3-select" data-type="operation" data-path="${path}">${getOperatorSelectByType(valueType, operator)}</select>`;
+    const operatorSelect = `<select aria-label="${window.scribli.languages.filterOperator}" class="b3-select" data-type="operation" data-path="${path}">${getOperatorSelectByType(valueType, operator)}</select>`;
 
     const quantifierSelect = (isRollup || valueType === "mAsset")
         ? `<select class="b3-select" data-type="quantifier" data-path="${path}">
@@ -477,13 +480,13 @@ const genInlineFilterHTML = (filter: IAVFilter, colData: IAVColumn, path: string
     const filterValue = getFilterCellValue(filter);
     if (["text", "url", "block", "email", "phone", "template"].includes(valueType)) {
         const content = filterValue?.[valueType as "text"]?.content || "";
-        valueHTML = `<input class="b3-text-field b3-text-field--text fn__flex-1" value="${escapeFilterValue(content)}" data-type="filterValue" data-path="${path}">`;
+        valueHTML = `<input aria-label="${window.scribli.languages.filterValue}" class="b3-text-field b3-text-field--text fn__flex-1" value="${escapeFilterValue(content)}" data-type="filterValue" data-path="${path}">`;
     } else if (valueType === "mAsset") {
         const content = filterValue?.mAsset?.[0]?.content || "";
         valueHTML = `<input class="b3-text-field b3-text-field--text fn__flex-1" value="${escapeFilterValue(content)}" data-type="filterValue" data-path="${path}">`;
     } else if (valueType === "number") {
         const content = filterValue?.number?.isNotEmpty ? filterValue.number.content : "";
-        valueHTML = `<input class="b3-text-field b3-text-field--text av__filter-num" value="${content}" data-type="filterValue" data-path="${path}">`;
+        valueHTML = `<input type="number" step="any" aria-label="${window.scribli.languages.filterValue}" class="b3-text-field b3-text-field--text av__filter-num" value="${content}" data-type="filterValue" data-path="${path}">`;
     } else if (valueType === "checkbox") {
         const isChecked = filterValue?.checkbox?.checked;
         valueHTML = `<select class="b3-select" data-type="filterValue" data-path="${path}"><option value="true" ${isChecked ? "selected" : ""}>${window.scribli.languages.checked}</option><option value="false" ${!isChecked ? "selected" : ""}>${window.scribli.languages.unchecked}</option></select>`;
@@ -667,7 +670,10 @@ export const commitFilter = (data: IAV, path: string, newFilter: IAVFilter, prot
     if (!parent || index < 0 || index >= parent.length) {
         return;
     }
+    // Enter, change and blur can all commit the same input.
+    if (JSON.stringify(parent[index]) === JSON.stringify(newFilter)) return;
     const oldFilters = JSON.parse(JSON.stringify(data.view.filters));
+    const previous = parent[index];
     parent[index] = newFilter;
 
     transaction(protyle, [{
@@ -680,7 +686,18 @@ export const commitFilter = (data: IAV, path: string, newFilter: IAVFilter, prot
         avID,
         data: oldFilters,
         blockID
-    }]);
+    }], {
+        onError: error => {
+            // Keep the draft in its input, but allow Enter to retry a rejected value.
+            if (parent[index] !== newFilter || !(error instanceof RejectedSave)) return;
+            parent[index] = previous;
+            if (reRender && menuElement?.isConnected && menuElement.classList.contains("av__filter-panel")) {
+                menuElement.innerHTML = getFiltersHTML(data);
+            } else {
+                menuElement?.querySelector<HTMLInputElement>(`input[data-type="filterValue"][data-path="${path}"]`)?.setAttribute("aria-invalid", "true");
+            }
+        }
+    });
 
     if (reRender && menuElement) {
         menuElement.innerHTML = getFiltersHTML(data);
@@ -721,6 +738,11 @@ export const bindInlineFilterEvents = (panelElement: HTMLElement, data: IAV, pro
         const {type: valueType} = resolveFilterValueType(filter, colData);
         const operatorSel = rowElement.querySelector('[data-type="operation"]') as HTMLSelectElement;
         const operator = (operatorSel?.value || filter.operator) as TAVFilterOperator;
+        const number = rowElement.querySelector<HTMLInputElement>('input[type="number"][data-type="filterValue"]');
+        if (number && !["Is empty", "Is not empty"].includes(operator) && !number.reportValidity()) {
+            if (operatorSel) operatorSel.value = filter.operator;
+            return;
+        }
         const {newValue, relativeDate, relativeDate2} = readInlineValue(rowElement, valueType, operator, filter);
         const quantifierSel = rowElement.querySelector('[data-type="quantifier"]') as HTMLSelectElement;
         const newFilter: IAVFilter = {
@@ -739,6 +761,7 @@ export const bindInlineFilterEvents = (panelElement: HTMLElement, data: IAV, pro
     panelElement.addEventListener("change", (event: Event) => {
         const target = event.target as HTMLElement;
         const type = target.dataset.type;
+        if (type === "filterValue" && target.getAttribute("aria-invalid") === "true") return;
         if (!type) return;
         const path = target.dataset.path;
         if (!path) return;
@@ -782,6 +805,7 @@ export const bindInlineFilterEvents = (panelElement: HTMLElement, data: IAV, pro
 
     panelElement.addEventListener("blur", (event: Event) => {
         const target = event.target as HTMLElement;
+        if (target.getAttribute("aria-invalid") === "true") return;
         if (target.dataset.type === "filterValue" || target.dataset.type?.startsWith("absDate") || target.dataset.type?.startsWith("relCount")) {
             const path = target.dataset.path;
             const row = getRow(target);
@@ -789,10 +813,15 @@ export const bindInlineFilterEvents = (panelElement: HTMLElement, data: IAV, pro
         }
     }, true);
 
+    panelElement.addEventListener("input", (event: Event) => {
+        const target = event.target as HTMLElement;
+        if (target.dataset.type === "filterValue") target.removeAttribute("aria-invalid");
+    });
     panelElement.addEventListener("keydown", (event: KeyboardEvent) => {
         const target = event.target as HTMLElement;
         if (event.key !== "Enter" || event.isComposing) return;
         if (target.dataset.type === "filterValue") {
+            target.removeAttribute("aria-invalid");
             const path = target.dataset.path;
             const row = getRow(target);
             if (path && row) {

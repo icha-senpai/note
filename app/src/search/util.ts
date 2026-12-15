@@ -4,7 +4,7 @@ import * as path from "path";
 /// #endif
 import {Constants} from "../constants";
 import {escapeAriaLabel, escapeHtml} from "../util/escape";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {openFile, openFileById} from "../editor/util";
 import {showMessage} from "../dialog/message";
 import {reloadProtyle} from "../protyle/util/reload";
@@ -12,7 +12,7 @@ import {MenuItem} from "../menus/Menu";
 import {getDisplayName, getNotebookIcon, getNotebookName, isEncryptedBox, movePathTo, pathPosix, useShell} from "../util/pathName";
 import {Protyle} from "../protyle";
 import {onGet} from "../protyle/util/onGet";
-import {addLoading} from "../protyle/ui/initUI";
+import {removeLoading} from "../protyle/ui/initUI";
 import {getIconByType} from "../editor/getIcon";
 import {unicode2Emoji} from "../emoji";
 import {hasClosestBlock, hasClosestByClassName, hasClosestByTag} from "../protyle/util/hasClosest";
@@ -41,6 +41,7 @@ import {resize} from "../protyle/util/resize";
 import {addClearButton} from "../util/addClearButton";
 import {checkFold} from "../util/noRelyPCFunction";
 import {getUnRefList, openSearchUnRef, unRefMoreMenu} from "./unRef";
+import {bindSearchButtons, showSearchRetry} from "./panel";
 import {getDefaultSubType, getDefaultType} from "./getDefault";
 import {isSupportCSSHL, searchMarkRender} from "../protyle/render/searchMarkRender";
 import {saveKeyList, toggleAssetHistory, toggleReplaceHistory, toggleSearchHistory} from "./toggleHistory";
@@ -94,13 +95,13 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
     });
     const data = window.scribli.storage[Constants.LOCAL_SEARCHKEYS];
     const unRefLocal = window.scribli.storage[Constants.LOCAL_SEARCHUNREF];
-    element.innerHTML = `<div class="fn__flex-column" style="height: 100%;${closeCB ? "border-radius: var(--b3-border-radius-b);overflow: hidden;" : ""}">
+    element.innerHTML = `<div class="fn__flex-column search__documents" style="height: 100%;${closeCB ? "border-radius: var(--b3-border-radius-b);overflow: hidden;" : ""}">
     <div class="block__icons" style="overflow: auto">
         <span data-position="9south" data-type="previous" class="block__icon block__icon--show ariaLabel" disabled="disabled" aria-label="${window.scribli.languages.previousLabel}"><svg><use xlink:href='#iconLeft'></use></svg></span>
         <span class="fn__space"></span>
         <span data-position="9south" data-type="next" class="block__icon block__icon--show ariaLabel" disabled="disabled" aria-label="${window.scribli.languages.nextLabel}"><svg><use xlink:href='#iconRight'></use></svg></span>
         <span class="fn__space"></span>
-        <span id="searchResult" class="fn__flex-shrink ft__selectnone"></span>
+        <span id="searchResult" role="status" class="ft__selectnone"></span>
         <span class="fn__space"></span>
         <span class="fn__flex-1${closeCB ? " resize__move" : ""}" style="min-height: 100%"></span>
         <span id="searchPathInput" data-position="9south" class="search__path ft__on-surface fn__flex-center ft__smaller fn__ellipsis ariaLabel" aria-label="${escapeAriaLabel(escapeHtml(escapeHtml(config.hPath)))}">
@@ -172,7 +173,7 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
                 <svg data-menu="true" class="b3-form__icon-icon"><use xlink:href="#iconReplace"></use></svg>
                 <svg class="search__arrowdown"><use xlink:href="#iconDown"></use></svg>
             </span>
-            <input id="replaceInput" class="b3-text-field b3-text-field--text">
+            <input id="replaceInput" aria-label="${window.scribli.languages.replace}" class="b3-text-field b3-text-field--text">
         </div>
         <div class="fn__space"></div>
         <svg class="fn__rotate fn__none svg" style="padding: 0 8px;align-self: center;margin-right: 8px"><use xlink:href="#iconRefresh"></use></svg>
@@ -185,6 +186,7 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
         <button id="replaceBtn" class="b3-button b3-button--small b3-button--outline fn__flex-center">↵ ${window.scribli.languages.replace}</button>
         <div class="fn__space"></div>
     </div>
+    <div data-replace-error role="alert" class="ft__error ft__breakword"></div>
     <div id="criteria" class="search__header"></div>
     <div class="search__layout${(closeCB ? data.layout === 1 : data.layoutTab === 1) ? " search__layout--row" : ""}">
         <div id="searchList" class="fn__flex-1 search__list b3-list b3-list--background"></div>
@@ -230,13 +232,15 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
         <kbd>Esc</kbd> ${window.scribli.languages.searchTip5}
     </div>
 </div>
-<div class="fn__loading"><img width="120px" src="/stage/loading-pure.svg"></div>`;
+<div class="fn__loading" data-search-loading><img width="120px" src="/stage/loading-pure.svg"></div>`;
 
     const criteriaData: Config.IUILayoutTabSearchConfig[] = [];
     initCriteriaMenu(element.querySelector("#criteria"), criteriaData, config);
     const searchPanelElement = element.querySelector("#searchList");
     const searchInputElement = element.querySelector("#searchInput") as HTMLInputElement;
     const replaceInputElement = element.querySelector("#replaceInput") as HTMLInputElement;
+    bindSearchButtons(element.querySelector(".search__documents"));
+    element.querySelector("#searchReplace").setAttribute("aria-expanded", String(!!config.hasReplace));
     const edit = new Protyle(app, element.querySelector("#searchPreview") as HTMLElement, {
         blockId: "",
         render: {
@@ -390,12 +394,11 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
                 event.preventDefault();
                 break;
             } else if (target.classList.contains("b3-chip") && type === "set-criteria") {
-                config.removed = false;
                 target.parentElement.querySelector(".b3-chip--current")?.classList.remove("b3-chip--current");
                 target.classList.add("b3-chip--current");
                 criteriaData.find(item => {
-                    if (item.name === target.innerText.trim()) {
-                        config = updateConfig(element, item, config, edit);
+                    if (item.name === target.textContent.trim()) {
+                        config = updateConfig(element, {...item, removed: false, page: 1}, config, edit, true);
                         return true;
                     }
                 });
@@ -403,34 +406,30 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
                 event.preventDefault();
                 break;
             } else if (target.classList.contains("b3-chip__close") && type === "remove-criteria") {
-                const name = target.parentElement.textContent;
-                fetchPost("/api/storage/removeCriterion", {name});
-                criteriaData.find((item, index) => {
-                    if (item.name === name) {
-                        criteriaData.splice(index, 1);
-                        return true;
-                    }
-                });
-                if (target.parentElement.classList.contains("b3-chip--current")) {
-                    config = updateConfig(element, {
-                        removed: true,
-                        sort: 0,
-                        group: 0,
-                        hasReplace: false,
-                        method: 0,
-                        hPath: "",
-                        idPath: [],
-                        k: "",
-                        r: "",
-                        page: 1,
-                        types: getDefaultType(),
-                        subTypes: getDefaultSubType(),
-                        replaceTypes: Object.assign({}, Constants.SCRIBLI_DEFAULT_REPLACETYPES),
-                    }, config, edit, true);
-                }
-                target.parentElement.remove();
                 event.stopPropagation();
                 event.preventDefault();
+                const chip = target.parentElement;
+                const name = chip.textContent;
+                const criteria = element.querySelector<HTMLElement>("#criteria");
+                if (criteria.hasAttribute("aria-busy")) return;
+                criteria.setAttribute("aria-busy", "true");
+                const error = element.querySelector("[data-replace-error]");
+                error.textContent = "";
+                void fetchSyncPost("/api/storage/removeCriterion", {name, expected: criteriaData}, undefined, true).then(response => {
+                    if (response.code !== 0) throw new Error(response.msg);
+                    if (!chip.isConnected) return;
+                    const index = criteriaData.findIndex(item => item.name === name);
+                    if (index >= 0) criteriaData.splice(index, 1);
+                    if (chip.classList.contains("b3-chip--current")) config.removed = true;
+                    if (chip === document.activeElement) {
+                        const neighbor = chip.nextElementSibling || chip.previousElementSibling;
+                        ((neighbor as HTMLElement) || searchInputElement).focus();
+                    }
+                    if (!criteriaData.length) chip.parentElement.classList.add("fn__none");
+                    chip.remove();
+                }).catch(reason => {
+                    error.textContent = reason.message || window.scribli.languages.criterionSaveFailed;
+                }).finally(() => criteria.removeAttribute("aria-busy"));
                 break;
             } else if (target.classList.contains("search__rmpath")) {
                 config.idPath = [];
@@ -530,7 +529,9 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
                 break;
             } else if (target.id === "searchReplace") {
                 config.hasReplace = !config.hasReplace;
+                target.setAttribute("aria-expanded", String(config.hasReplace));
                 element.querySelectorAll(".search__header")[1].classList.toggle("fn__none");
+                (config.hasReplace ? replaceInputElement : searchInputElement).focus();
                 element.querySelector("#criteria .b3-chip--current")?.classList.remove("b3-chip--current");
                 event.stopPropagation();
                 event.preventDefault();
@@ -738,6 +739,7 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
             } else if (target.id === "assetSyntaxCheck") {
                 assetMethodMenu(target, () => {
                     element.querySelector("#assetSyntaxCheck").outerHTML = genQueryHTML(localSearch.method, "assetSyntaxCheck");
+                    bindSearchButtons(assetsElement);
                     assetInputEvent(assetsElement, localSearch);
                     setStorageVal(Constants.LOCAL_SEARCHASSET, localSearch);
                 });
@@ -747,6 +749,7 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
             } else if (target.id === "searchSyntaxCheck") {
                 queryMenu(config, () => {
                     element.querySelector("#searchSyntaxCheck").outerHTML = genQueryHTML(config.method, "searchSyntaxCheck");
+                    bindSearchButtons(element.querySelector(".search__documents > .search__header"));
                     config.page = 1;
                     inputEvent(element, config, edit, true);
                     window.scribli.storage[Constants.LOCAL_SEARCHDATA] = JSON.parse(JSON.stringify(config));
@@ -813,6 +816,7 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
                     /// #endif
                     if (isClick) {
                         clickTimeout = window.setTimeout(() => {
+                            if (!target.isConnected || !target.getClientRects().length) return;
                             if (searchType === "asset") {
                                 if (!target.classList.contains("b3-list-item--focus")) {
                                     assetsElement.querySelector(".b3-list-item--focus").classList.remove("b3-list-item--focus");
@@ -841,7 +845,8 @@ export const genSearch = (app: App, config: Config.IUILayoutTabSearchConfig, ele
                                         config: searchType === "doc" ? config : null,
                                         value: searchType === "doc" ? searchInputElement.value : null,
                                     });
-                                    searchInputElement.focus();
+                                    if (searchType === "doc") searchInputElement.focus();
+                                    else unRefPanelElement.querySelector<HTMLElement>("#searchUnRefList").focus();
                                 } else if (searchType === "doc" && target.classList.contains("b3-list-item--focus")) {
                                     renderNextSearchMark({
                                         edit,
@@ -1062,7 +1067,9 @@ export const updateConfig = (element: Element, item: Config.IUILayoutTabSearchCo
     }
     (element.querySelector("#replaceInput") as HTMLInputElement).value = item.r;
     element.querySelector("#searchSyntaxCheck").outerHTML = genQueryHTML(item.method, "searchSyntaxCheck");
-    config = JSON.parse(JSON.stringify(item));
+    bindSearchButtons(element.querySelector(".search__documents > .search__header"));
+    element.querySelector("#searchReplace").setAttribute("aria-expanded", String(!!item.hasReplace));
+    Object.assign(config, JSON.parse(JSON.stringify(item)), {subTypes: {...getDefaultSubType(), ...item.subTypes}});
     window.scribli.storage[Constants.LOCAL_SEARCHDATA] = JSON.parse(JSON.stringify(item));
     setStorageVal(Constants.LOCAL_SEARCHDATA, window.scribli.storage[Constants.LOCAL_SEARCHDATA]);
     inputEvent(element, config, edit);
@@ -1134,7 +1141,8 @@ const renderNextSearchMark = (options: {
     }
 };
 
-let articleId: string;
+const previews = new WeakMap<Protyle, symbol>();
+const searches = new WeakMap<Element, symbol>();
 
 export const getArticle = (options: {
     id: string,
@@ -1142,125 +1150,167 @@ export const getArticle = (options: {
     edit: Protyle
     value?: string,
 }) => {
-    articleId = options.id;
-    checkFold(options.id, (zoomIn) => {
-        if (articleId !== options.id) {
-            return;
-        }
+    const request = Symbol();
+    previews.set(options.edit, request);
+    const current = () => previews.get(options.edit) === request && options.edit.protyle.element.isConnected;
+    const preview = options.edit.protyle.element;
+    removeLoading(options.edit.protyle);
+    const overlay = document.createElement("div");
+    overlay.className = "fn__loading wysiwygLoading";
+    overlay.style.cssText = "background:var(--b3-theme-background);flex-direction:column";
+    overlay.setAttribute("role", "status");
+    overlay.textContent = window.scribli.languages.loading;
+    preview.append(overlay);
+    const read = async (url: string, params: IObject) => {
+        const response = await fetchSyncPost(url, params, undefined, true);
+        if (response.code || !response.data) throw new Error(response.msg);
+        return response;
+    };
+    const load = async () => {
+        const fold = await read("/api/block/checkBlockFold", {id: options.id});
+        if (!current()) return;
+        const zoomIn = fold.data.isFolded;
         options.edit.protyle.scroll.lastScrollTop = 0;
-        addLoading(options.edit.protyle);
         const docInfoParam: IObject = {
             id: options.id,
         };
         if (isEncryptedBox(options.edit.protyle.notebookId)) {
             docInfoParam.notebook = options.edit.protyle.notebookId;
         }
-        fetchPost("/api/block/getDocInfo", docInfoParam, (response) => {
-            if (articleId !== options.id) {
-                return;
-            }
-            const getDocParam: Record<string, any> = {
-                id: options.id,
-                query: options.value || null,
-                queryMethod: options.config?.method || null,
-                queryTypes: options.config?.types || null,
-                querySubTypes: options.config?.subTypes || null,
-                mode: zoomIn ? 0 : 3,
-                size: zoomIn ? Constants.SIZE_GET_MAX : window.scribli.config.editor.dynamicLoadBlocks,
-                zoom: zoomIn,
-                highlight: !isSupportCSSHL(),
-            };
-            if (isEncryptedBox(options.edit.protyle.notebookId)) {
-                getDocParam.notebook = options.edit.protyle.notebookId;
-            }
-            fetchPost("/api/filetree/getDoc", getDocParam, getResponse => {
-                if (articleId !== options.id) {
-                    return;
-                }
-                options.edit.protyle.query = {
-                    key: options.value || null,
-                    method: options.config?.method || null,
-                    types: options.config?.types || null,
-                    subTypes: options.config?.subTypes || null,
-                };
-                // 
-                if (options.edit.protyle.options.render.title) {
-                    options.edit.protyle.wysiwyg.renderCustom(response.data.ial);
-                }
-                onGet({
-                    updateReadonly: true,
-                    data: getResponse,
-                    protyle: options.edit.protyle,
-                    action: zoomIn ? [Constants.CB_GET_ALL, Constants.CB_GET_HTML] : [Constants.CB_GET_HTML],
-                    afterCB() {
-                        const contentRect = options.edit.protyle.contentElement.getBoundingClientRect();
-                        if (isSupportCSSHL()) {
-                            let observer: ResizeObserver;
-                            searchMarkRender(options.edit.protyle, getResponse.data.keywords, options.id, () => {
-                                const highlightKeys = () => {
-                                    const currentRange = options.edit.protyle.highlight.ranges[options.edit.protyle.highlight.rangeIndex];
-                                    if (options.edit.protyle.highlight.ranges.length > 0 && currentRange) {
-                                        if (!currentRange.toString()) {
-                                            highlightById(options.edit.protyle, options.id, "center");
-                                        } else {
-                                            scrollToCurrent(options.edit.protyle.contentElement, currentRange, contentRect);
-                                        }
-                                    } else {
-                                        highlightById(options.edit.protyle, options.id, "center");
-                                    }
-                                };
-                                if (observer) {
-                                    observer.disconnect();
+        const response = await read("/api/block/getDocInfo", docInfoParam);
+        if (!current()) {
+            return;
+        }
+        const getDocParam: Record<string, any> = {
+            id: options.id,
+            query: options.value || null,
+            queryMethod: options.config?.method || null,
+            queryTypes: options.config?.types || null,
+            querySubTypes: options.config?.subTypes || null,
+            mode: zoomIn ? 0 : 3,
+            size: zoomIn ? Constants.SIZE_GET_MAX : window.scribli.config.editor.dynamicLoadBlocks,
+            zoom: zoomIn,
+            highlight: !isSupportCSSHL(),
+        };
+        if (isEncryptedBox(options.edit.protyle.notebookId)) {
+            getDocParam.notebook = options.edit.protyle.notebookId;
+        }
+        const getResponse = await read("/api/filetree/getDoc", getDocParam);
+        if (!current()) {
+            return;
+        }
+        options.edit.protyle.query = {
+            key: options.value || null,
+            method: options.config?.method || null,
+            types: options.config?.types || null,
+            subTypes: options.config?.subTypes || null,
+        };
+
+        if (options.edit.protyle.options.render.title) {
+            options.edit.protyle.wysiwyg.renderCustom(response.data.ial);
+        }
+        onGet({
+            updateReadonly: true,
+            data: getResponse,
+            protyle: options.edit.protyle,
+            action: zoomIn ? [Constants.CB_GET_ALL, Constants.CB_GET_HTML] : [Constants.CB_GET_HTML],
+            afterCB() {
+                if (!current()) return;
+                const contentRect = options.edit.protyle.contentElement.getBoundingClientRect();
+                if (isSupportCSSHL()) {
+                    let observer: ResizeObserver;
+                    searchMarkRender(options.edit.protyle, getResponse.data.keywords, options.id, () => {
+                        if (!current()) return;
+                        const highlightKeys = () => {
+                            if (!current()) return;
+                            const currentRange = options.edit.protyle.highlight.ranges[options.edit.protyle.highlight.rangeIndex];
+                            if (options.edit.protyle.highlight.ranges.length > 0 && currentRange) {
+                                if (!currentRange.toString()) {
+                                    highlightById(options.edit.protyle, options.id, "center");
+                                } else {
+                                    scrollToCurrent(options.edit.protyle.contentElement, currentRange, contentRect);
                                 }
-                                highlightKeys();
-                                observer = new ResizeObserver(() => {
-                                    highlightKeys();
-                                });
-                                observer.observe(options.edit.protyle.wysiwyg.element);
-                                setTimeout(() => {
-                                    observer.disconnect();
-                                }, Constants.TIMEOUT_COUNT);
-                            });
-                        } else {
-                            const matchElements = options.edit.protyle.wysiwyg.element.querySelectorAll('span[data-type~="search-mark"]');
-                            if (matchElements.length === 0) {
-                                return;
+                            } else {
+                                highlightById(options.edit.protyle, options.id, "center");
                             }
-                            matchElements[0].classList.add("search-mark--hl");
-                            options.edit.protyle.contentElement.scrollTop = options.edit.protyle.contentElement.scrollTop + matchElements[0].getBoundingClientRect().top - contentRect.top - contentRect.height / 2;
+                        };
+                        if (observer) {
+                            observer.disconnect();
                         }
+                        highlightKeys();
+                        observer = new ResizeObserver(() => {
+                            highlightKeys();
+                        });
+                        observer.observe(options.edit.protyle.wysiwyg.element);
+                        setTimeout(() => {
+                            observer.disconnect();
+                        }, Constants.TIMEOUT_COUNT);
+                    });
+                } else {
+                    const matchElements = options.edit.protyle.wysiwyg.element.querySelectorAll('span[data-type~="search-mark"]');
+                    if (matchElements.length === 0) {
+                        return;
                     }
-                });
-                if (options.edit.protyle.options.render.title) {
-                    options.edit.protyle.title.render(options.edit.protyle, response);
+                    matchElements[0].classList.add("search-mark--hl");
+                    options.edit.protyle.contentElement.scrollTop = options.edit.protyle.contentElement.scrollTop + matchElements[0].getBoundingClientRect().top - contentRect.top - contentRect.height / 2;
                 }
-            });
+            }
         });
+        if (options.edit.protyle.options.render.title) {
+            options.edit.protyle.title.render(options.edit.protyle, response);
+        }
+    };
+    void load().catch(() => {
+        if (!current()) return;
+        overlay.textContent = window.scribli.languages.searchPreviewFailed;
+        const retry = document.createElement("button");
+        retry.className = "b3-button b3-button--text";
+        retry.textContent = window.scribli.languages.retry;
+        retry.onclick = event => {
+            event.stopPropagation();
+            if (current()) getArticle(options);
+        };
+        overlay.append(retry);
     });
 };
 
-export const replace = (element: Element, config: Config.IUILayoutTabSearchConfig, edit: Protyle, isAll: boolean) => {
+const updateReplaceButtons = (element: Element) => {
+    const list = element.querySelector<HTMLElement>("#searchList");
+    const disabled = window.scribli.config.readonly || !list.dataset.query?.trim() ||
+        !list.querySelector(".b3-list-item--focus[data-node-id]") ||
+        !element.querySelector("svg.fn__rotate").classList.contains("fn__none");
+    element.querySelectorAll<HTMLButtonElement>("#replaceBtn, #replaceAllBtn").forEach(button => button.disabled = disabled);
+};
+
+export const replace = async (element: Element, config: Config.IUILayoutTabSearchConfig, edit: Protyle, isAll: boolean) => {
     if (config.method === 2 || config.method === 4) {
         showMessage(window.scribli.languages._kernel[132]);
         return;
     }
-    const searchPanelElement = element.querySelector("#searchList");
+    const searchPanelElement = element.querySelector<HTMLElement>("#searchList");
     const replaceInputElement = element.querySelector("#replaceInput") as HTMLInputElement;
     const searchInputElement = element.querySelector("#searchInput") as HTMLInputElement;
 
     const loadElement = element.querySelector("svg.fn__rotate");
-    if (!loadElement.classList.contains("fn__none")) {
+    if (window.scribli.config.readonly || !loadElement.classList.contains("fn__none") ||
+        !searchInputElement.value.trim() || searchPanelElement.dataset.query !== searchInputElement.value) {
         return;
     }
     saveKeyList("replaceKeys", replaceInputElement.value);
     const currentList: HTMLElement = searchPanelElement.querySelector(".b3-list-item--focus");
-    if (!currentList || currentList.dataset.type === "search-new") {
+    if (!currentList?.dataset.nodeId || currentList.dataset.type === "search-new") {
         return;
     }
+    const keyword = config.method === 0 || config.method === 1 ? getKeyByLiElement(currentList) : searchInputElement.value;
+    if (!keyword || keyword === replaceInputElement.value) return;
+    const error = element.querySelector("[data-replace-error]");
+    error.textContent = "";
+    const request = searches.get(searchPanelElement);
     loadElement.classList.remove("fn__none");
+    updateReplaceButtons(element);
     const currentId = currentList.getAttribute("data-node-id");
-    fetchPost("/api/search/findReplace", {
-        k: config.method === 0 || config.method === 1 ? getKeyByLiElement(currentList) : searchInputElement.value,
+    const payload = {
+        k: keyword,
         r: replaceInputElement.value,
         method: config.method,
         types: config.types,
@@ -1271,10 +1321,12 @@ export const replace = (element: Element, config: Config.IUILayoutTabSearchConfi
         page: config.page,
         ids: isAll ? [] : [currentId],
         replaceTypes: config.replaceTypes
-    }, (response) => {
-        loadElement.classList.add("fn__none");
-        if (response.code === 1) {
-            showMessage(response.msg);
+    };
+    try {
+        const response = await fetchSyncPost("/api/search/findReplace", payload, undefined, true);
+        if (!currentList.isConnected || request !== searches.get(searchPanelElement)) return;
+        if (response.code !== 0) {
+            error.textContent = response.msg || window.scribli.languages.replaceFailed;
             return;
         }
         if (isAll) {
@@ -1303,7 +1355,15 @@ export const replace = (element: Element, config: Config.IUILayoutTabSearchConfi
             currentId,
             newId
         });
-    });
+    } catch {
+        if (currentList.isConnected && request === searches.get(searchPanelElement)) {
+            delete searchPanelElement.dataset.query;
+            error.textContent = window.scribli.languages.replaceUnconfirmed;
+        }
+    } finally {
+        loadElement.classList.add("fn__none");
+        if (element.isConnected) updateReplaceButtons(element);
+    }
 };
 
 export const inputEvent = (element: Element, config: Config.IUILayoutTabSearchConfig,
@@ -1312,14 +1372,31 @@ export const inputEvent = (element: Element, config: Config.IUILayoutTabSearchCo
                                currentId?: string,
                                newId?: string
                            }) => {
+    const listElement = element.querySelector<HTMLElement>("#searchList");
+    const request = Symbol();
+    searches.set(listElement, request);
+    previews.delete(edit);
+    const current = () => listElement.isConnected && searches.get(listElement) === request;
+    delete listElement.dataset.query;
+    listElement.replaceChildren();
+    listElement.setAttribute("aria-busy", "true");
+    element.querySelector("[data-replace-error]").textContent = "";
+    const result = element.querySelector("#searchResult");
+    result.replaceChildren();
+    result.removeAttribute("title");
+    result.removeAttribute("data-pagecount");
+    element.querySelectorAll('[data-type="previous"], [data-type="next"]').forEach(button => button.setAttribute("disabled", "true"));
+    element.querySelector("#searchPreview").classList.add("fn__none");
+    element.querySelector(".search__drag").classList.add("fn__none");
+    updateReplaceButtons(element);
     let inputTimeout = parseInt(element.getAttribute("data-timeout") || "0");
     clearTimeout(inputTimeout);
-    inputTimeout = window.setTimeout(() => {
+    inputTimeout = window.setTimeout(async () => {
+        if (!current()) return;
         if (rmCurrentCriteria) {
             element.querySelector("#criteria .b3-chip--current")?.classList.remove("b3-chip--current");
         }
-        const listElement = element.querySelector("#searchList") as HTMLElement;
-        const loadingElement = element.querySelector(".fn__loading") as HTMLElement;
+        const loadingElement = element.querySelector("[data-search-loading]") as HTMLElement;
         loadingElement.classList.remove("fn__none");
         loadingElement.style.top = listElement.offsetTop + "px";
         const searchInputElement = element.querySelector("#searchInput") as HTMLInputElement;
@@ -1335,19 +1412,17 @@ export const inputEvent = (element: Element, config: Config.IUILayoutTabSearchCo
             });
         });
         const searchResultElement = element.querySelector("#searchResult");
-        if (config.query === "" && (!config.idPath || config.idPath.length === 0)) {
-            fetchPost("/api/block/getRecentUpdatedBlocks", {}, (response) => {
-                if (window.scribli.reqIds["/api/block/getRecentUpdatedBlocks"] && window.scribli.reqIds["/api/search/fullTextSearchBlock"] &&
-                    window.scribli.reqIds["/api/block/getRecentUpdatedBlocks"] < window.scribli.reqIds["/api/search/fullTextSearchBlock"]) {
-                    return;
-                }
+        try {
+            if (config.query === "" && (!config.idPath || config.idPath.length === 0)) {
+                const response = await fetchSyncPost("/api/block/getRecentUpdatedBlocks", {}, undefined, true);
+                if (!current()) return;
+                if (response.code || !Array.isArray(response.data)) throw new Error(response.msg);
                 onSearch(response.data, edit, element, config);
-                loadingElement.classList.add("fn__none");
                 searchResultElement.innerHTML = "";
                 previousElement.setAttribute("disabled", "true");
                 nextElement.setAttribute("disabled", "true");
-            });
-        } else {
+                return;
+            }
             if (config.page > 1) {
                 previousElement.removeAttribute("disabled");
             } else {
@@ -1372,36 +1447,34 @@ export const inputEvent = (element: Element, config: Config.IUILayoutTabSearchCo
                     searchParam.notebook = box;
                 }
             }
-            fetchPost(endpoint, searchParam, (response) => {
-                const searchReqId = config.method === 4
-                    ? window.scribli.reqIds["/api/search/semanticSearchBlock"]
-                    : window.scribli.reqIds["/api/search/fullTextSearchBlock"];
-                if (window.scribli.reqIds["/api/block/getRecentUpdatedBlocks"] && searchReqId &&
-                    window.scribli.reqIds["/api/block/getRecentUpdatedBlocks"] > searchReqId) {
-                    return;
-                }
-                if (!config.page) {
-                    config.page = 1;
-                }
-                if (config.page < response.data.pageCount) {
-                    nextElement.removeAttribute("disabled");
-                } else {
-                    nextElement.setAttribute("disabled", "disabled");
-                }
-                onSearch(response.data.blocks, edit, element, config, focusId);
-                if (response.data.matchedBlockCount > 0) {
-                    let text = window.scribli.languages.findInDoc.replace("${x}", response.data.matchedRootCount).replace("${y}", response.data.matchedBlockCount);
-                    if (response.data.docMode) {
-                        text = window.scribli.languages.matchDoc.replace("${x}", response.data.matchedRootCount);
-                    }
-                    searchResultElement.innerHTML = `${config.page}/${response.data.pageCount || 1}<span class="fn__space"></span>
+            const response = await fetchSyncPost(endpoint, searchParam, undefined, true);
+            if (!current()) return;
+            if (response.code || !Array.isArray(response.data?.blocks)) throw new Error(response.msg);
+            if (!config.page) config.page = 1;
+            if (config.page < response.data.pageCount) nextElement.removeAttribute("disabled");
+            onSearch(response.data.blocks, edit, element, config, focusId);
+            listElement.dataset.query = config.query;
+            if (response.data.matchedBlockCount > 0) {
+                const text = (response.data.docMode ? window.scribli.languages.matchDoc : window.scribli.languages.findInDoc)
+                    .replace("${x}", response.data.matchedRootCount).replace("${y}", response.data.matchedBlockCount);
+                searchResultElement.innerHTML = `${config.page}/${response.data.pageCount || 1}<span class="fn__space"></span>
 <span class="ft__on-surface">${text}</span>`;
-                } else {
-                    searchResultElement.innerHTML = "";
-                }
+                searchResultElement.setAttribute("title", text);
+            } else {
+                searchResultElement.removeAttribute("title");
+            }
+            searchResultElement.setAttribute("data-pagecount", response.data.pageCount || 1);
+        } catch (error) {
+            if (!current()) return;
+            showSearchRetry(listElement, error instanceof Error ? error.message : "", () => inputEvent(element, config, edit));
+            previousElement.setAttribute("disabled", "true");
+            nextElement.setAttribute("disabled", "true");
+        } finally {
+            if (current()) {
                 loadingElement.classList.add("fn__none");
-                searchResultElement.setAttribute("data-pagecount", response.data.pageCount || 1);
-            });
+                listElement.removeAttribute("aria-busy");
+                updateReplaceButtons(element);
+            }
         }
     }, Constants.TIMEOUT_INPUT);
     element.setAttribute("data-timeout", inputTimeout.toString());

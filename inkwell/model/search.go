@@ -158,9 +158,14 @@ func ListInvalidBlockRefs(page, pageSize int) (ret []*Block, matchedBlockCount, 
 	sort.Strings(invalidBlockIDs)
 	allInvalidBlockIDs := invalidBlockIDs
 
-	start := (page - 1) * pageSize
-	end := min(page*pageSize, len(invalidBlockIDs))
-	invalidBlockIDs = invalidBlockIDs[start:end]
+	matchedBlockCount = len(allInvalidBlockIDs)
+	pageCount = (matchedBlockCount + pageSize - 1) / pageSize
+	if page < 1 || page > pageCount {
+		invalidBlockIDs = nil
+	} else {
+		start := (page - 1) * pageSize
+		invalidBlockIDs = invalidBlockIDs[start:min(start+pageSize, matchedBlockCount)]
+	}
 
 	sqlBlocks := sql.GetBlocks(invalidBlockIDs)
 	var tmp []*sql.Block
@@ -175,7 +180,6 @@ func ListInvalidBlockRefs(page, pageSize int) (ret []*Block, matchedBlockCount, 
 	if 1 > len(ret) {
 		ret = []*Block{}
 	}
-	matchedBlockCount = len(allInvalidBlockIDs)
 	rootCount := map[string]bool{}
 	for _, id := range allInvalidBlockIDs {
 		bt := treenode.GetBlockTree(id)
@@ -185,7 +189,6 @@ func ListInvalidBlockRefs(page, pageSize int) (ret []*Block, matchedBlockCount, 
 		rootCount[bt.RootID] = true
 	}
 	matchedRootCount = len(rootCount)
-	pageCount = (matchedBlockCount + pageSize - 1) / pageSize
 	return
 }
 

@@ -13,6 +13,7 @@ export function createConfigNamespaceApi<TData>(options: {
      */
     patch: (relOrFullId: string, value: unknown, onApplied?: (data: TData) => void) => void;
     patchMany: (values: Record<string, unknown>, onApplied?: (data: TData) => void) => void;
+    patchConfirmed: (path: string, value: unknown) => Promise<void>;
     apply: (data: TData) => void;
 } {
     const {namespace, getConfig, setConfig, apiPath, applyFromResponse = true} = options;
@@ -21,7 +22,7 @@ export function createConfigNamespaceApi<TData>(options: {
     const queue = createSettingSaveQueue<TData>({
         read: getConfig,
         async save(payload) {
-            const response = await fetchSyncPost(apiPath, payload);
+            const response = await fetchSyncPost(apiPath, payload, undefined, namespace === "appearance" || namespace === "search");
             if (response.code !== 0) {
                 throw new Error(response.msg);
             }
@@ -36,6 +37,7 @@ export function createConfigNamespaceApi<TData>(options: {
     });
 
     return {
+        patchConfirmed: queue.patchConfirmed,
         patch(relOrFullId, value, onApplied) {
             const rel = relOrFullId.startsWith(prefix) ? relOrFullId.slice(prefix.length) : relOrFullId;
             if (rel) {

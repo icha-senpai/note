@@ -14,7 +14,7 @@ import {
     getPublishAccessOptionByLevel,
     openPublishAccessDialog
 } from "../../protyle/util/publishAccess";
-import {fetchPost, fetchSyncPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict, fetchSyncPost, RejectedSave} from "../../util/fetch";
 import {openEmojiPanel, unicode2Emoji} from "../../emoji";
 import {newEncryptedNotebook, newNotebook, openEncryptedNotebook} from "../../util/mount";
 import {isNotCtrl, isOnlyMeta, setStorageVal, updateHotkeyAfterTip} from "../../protyle/util/compatibility";
@@ -449,14 +449,20 @@ export class Files extends Model {
                 setPanelFocus(this.element.parentElement);
             }
         });
+        let draggedRows: Array<{type: string, path: string, notebook: string}> = [];
+        const sameRow = (row: HTMLElement, source: typeof draggedRows[number]) =>
+            row.dataset.path === source.path && row.closest<HTMLElement>("ul[data-url]")?.dataset.url === source.notebook;
         this.element.addEventListener("dragstart", (event: DragEvent & { target: HTMLElement }) => {
-            if (window.scribli.config.readonly) return;
+            if (window.scribli.config.readonly || this.element.hasAttribute("aria-busy")) {
+                event.preventDefault();
+                return;
+            }
             window.getSelection().removeAllRanges();
             hideTooltip();
             const liElement = hasClosestByTag(event.target, "LI");
             if (liElement) {
                 this.parent.panelElement.classList.add("sy__file--disablehover");
-                let selectElements: Element[] = Array.from(this.element.querySelectorAll(".b3-list-item--focus"));
+                let selectElements = Array.from(this.element.querySelectorAll<HTMLElement>(".b3-list-item--focus"));
                 if (!liElement.classList.contains("b3-list-item--focus")) {
                     selectElements.forEach((item) => {
                         item.classList.remove("b3-list-item--focus");
@@ -464,6 +470,12 @@ export class Files extends Model {
                     liElement.classList.add("b3-list-item--focus");
                     selectElements = [liElement];
                 }
+                // Selection can change while a document loads. Only move the
+                // rows that were actually picked up, never the new selection.
+                selectElements = selectElements.filter(row => row.dataset.type === liElement.dataset.type);
+                draggedRows = selectElements.map(row => ({
+                    type: row.dataset.type, path: row.dataset.path, notebook: row.closest<HTMLElement>("ul[data-url]").dataset.url,
+                }));
                 let ids = "";
                 const ghostElement = document.createElement("ul");
                 selectElements.forEach((item: HTMLElement, index) => {
@@ -502,19 +514,14 @@ export class Files extends Model {
         const dragOverLastObj: {
             element: HTMLElement,
             positionY: number,
-            rafId: number,
             sourceOnlyRoot: boolean,
         } = {
             element: null,
             positionY: null,
-            rafId: null,
             sourceOnlyRoot: null
         };
         this.element.addEventListener("dragend", (event) => {
-            if (dragOverLastObj.rafId) {
-                cancelAnimationFrame(dragOverLastObj.rafId);
-                dragOverLastObj.rafId = null;
-            }
+            draggedRows = [];
             dragOverLastObj.element = null;
             dragOverLastObj.positionY = null;
             dragOverLastObj.sourceOnlyRoot = null;
@@ -550,10 +557,6 @@ export class Files extends Model {
                 event.preventDefault();
                 return;
             }
-            if (dragOverLastObj.rafId) {
-                event.preventDefault();
-                return;
-            }
             let gutterType = "";
             for (const item of event.dataTransfer.items) {
                 if (item.type.startsWith(Constants.SCRIBLI_DROP_GUTTER)) {
@@ -566,13 +569,12 @@ export class Files extends Model {
                     hideDragTip();
                 }
             }
-            dragOverLastObj.rafId = requestAnimationFrame(() => {
-                dragOverLastObj.rafId = null;
-                let liElement = event.target.closest("li");
-                if (!liElement) {
-                    liElement = document.elementFromPoint(event.clientX, event.clientY - 1).closest("li");
-                }
-                if (!liElement) {
+            event.preventDefault();
+            if (this.element.hasAttribute("aria-busy")) return;
+            {
+                const liElement = event.target.closest("li");
+                if (!liElement || !this.element.contains(liElement)) {
+                    dragOverLastObj.element?.classList.remove("dragover", "dragover__bottom", "dragover__top");
                     dragOverLastObj.element = null;
                     hideDragTip();
                     event.preventDefault();
@@ -596,35 +598,28 @@ export class Files extends Model {
                 const targetType = liElement.getAttribute("data-type");
                 if (dragOverLastObj.element !== liElement) {
                     dragOverLastObj.element?.classList.remove("dragover", "dragover__bottom", "dragover__top");
+                    dragOverLastObj.element = null;
                     if (gutterType) {
                         const gutterTypes = gutterType.replace(Constants.SCRIBLI_DROP_GUTTER, "").split(Constants.ZWSP);
                         if (!["nodelistitem", "nodeheading"].includes(gutterTypes[0])) {
                             event.preventDefault();
                             return;
                         }
-                    } else if (liElement.classList.contains("b3-list-item--focus")) {
+                    } else if (draggedRows.some(item => sameRow(liElement, item) || item.type === "navigation-file" &&
+                        liElement.dataset.path?.startsWith(item.path.slice(0, -3) + "/"))) {
                         hideDragTip();
                         event.preventDefault();
                         return;
                     }
 
-                    dragOverLastObj.sourceOnlyRoot = gutterType ? false : true;
-                    if (dragOverLastObj.sourceOnlyRoot) {
-                        const focusItems = this.element.querySelectorAll(".b3-list-item--focus");
-                        for (let i = 0; i < focusItems.length; i++) {
-                            if (focusItems[i].getAttribute("data-type") === "navigation-file") {
-                                dragOverLastObj.sourceOnlyRoot = false;
-                                break;
-                            }
-                        }
-                    }
+                    dragOverLastObj.sourceOnlyRoot = !gutterType && draggedRows[0]?.type === "navigation-root";
                     if (dragOverLastObj.sourceOnlyRoot && targetType !== "navigation-root") {
                         hideDragTip();
                         event.preventDefault();
                         return;
                     }
                 }
-                if (dragOverLastObj.element && dragOverLastObj.element === liElement && dragOverLastObj.positionY !== event.clientY) {
+                if (dragOverLastObj.element !== liElement || dragOverLastObj.positionY !== event.clientY) {
                     const notebookElement = hasClosestByAttribute(liElement, "data-sortmode", null);
                     if (!notebookElement) {
                         hideDragTip();
@@ -691,13 +686,11 @@ export class Files extends Model {
                     }
                 }
                 event.preventDefault();
-            });
-            event.preventDefault();
+            }
         });
-        let counter = 0;
-        this.element.addEventListener("dragleave", () => {
-            counter--;
-            if (counter === 0) {
+        this.element.addEventListener("dragleave", (event) => {
+            if (!this.element.contains(event.relatedTarget as Node)) {
+                dragOverLastObj.element = null;
                 this.element.querySelectorAll(".dragover, .dragover__bottom, .dragover__top").forEach((item: HTMLElement) => {
                     item.classList.remove("dragover", "dragover__bottom", "dragover__top");
                 });
@@ -706,14 +699,16 @@ export class Files extends Model {
         });
         this.element.addEventListener("dragenter", (event) => {
             event.preventDefault();
-            counter++;
         });
         this.element.addEventListener("drop", async (event: DragEvent & { target: HTMLElement }) => {
-            counter = 0;
+            event.preventDefault();
+            dragOverLastObj.element = null;
             hideDragTip();
             window.scribli.dragTitle = "";
             const newElement = this.element.querySelector(".dragover, .dragover__bottom, .dragover__top");
-            if (!newElement) {
+            if (!newElement || window.scribli.config.readonly || this.element.hasAttribute("aria-busy") ||
+                event.target.closest("li") !== newElement) {
+                newElement?.classList.remove("dragover", "dragover__bottom", "dragover__top");
                 return;
             }
             const newUlElement = hasTopClosestByTag(newElement, "UL");
@@ -808,14 +803,16 @@ export class Files extends Model {
                 return;
             }
             window.scribli.dragElement = undefined;
-            if (!event.dataTransfer.getData(Constants.SCRIBLI_DROP_FILE)) {
+            const sources = draggedRows.map(item => this.element.querySelector<HTMLElement>(
+                `ul[data-url="${CSS.escape(item.notebook)}"] li[data-path="${CSS.escape(item.path)}"]`));
+            if (!event.dataTransfer.getData(Constants.SCRIBLI_DROP_FILE) || !sources.length || sources.some(item => !item)) {
                 newElement.classList.remove("dragover", "dragover__bottom", "dragover__top");
                 return;
             }
             const selectRootElements: HTMLElement[] = [];
             const selectFileElements: HTMLElement[] = [];
             const fromPaths: string[] = [];
-            this.element.querySelectorAll(".b3-list-item--focus").forEach((item: HTMLElement) => {
+            sources.forEach(item => {
                 if (item.getAttribute("data-type") === "navigation-root") {
                     selectRootElements.push(item);
                 } else {
@@ -834,105 +831,71 @@ export class Files extends Model {
                     }
                 }
             });
-            if (newElement.classList.contains("dragover")) {
-                fetchPost("/api/filetree/moveDocs", {
-                    toNotebook: toURL,
-                    fromPaths,
-                    toPath,
-                });
-                newElement.classList.remove("dragover", "dragover__bottom", "dragover__top");
-                return;
-            }
-            if (newElement.classList.contains("dragover__bottom") || newElement.classList.contains("dragover__top")) {
+            const inside = newElement.classList.contains("dragover");
+            const before = newElement.classList.contains("dragover__top");
+            newElement.classList.remove("dragover", "dragover__bottom", "dragover__top");
+            const destination = inside ? toPath : pathPosix().dirname(toPath);
+            const toDir = destination === "/" ? "/" : destination.replace(/\.sy$/, "") + ".sy";
+            const folder = toDir === "/" ? "/" : toDir.slice(0, -3);
+            const moves = selectFileElements.filter(item => item.closest("ul[data-url]")?.getAttribute("data-url") !== toURL ||
+                pathPosix().dirname(item.dataset.path) !== folder).map(item => item.dataset.path);
+            this.element.setAttribute("aria-busy", "true");
+            let moved = false;
+            try {
+                if (inside) {
+                    if (moves.length) await fetchPostStrict("/api/filetree/moveDocs", {toNotebook: toURL, fromPaths: moves, toPath});
+                    return;
+                }
                 const ulSort = newUlElement.getAttribute("data-sortmode");
                 if (window.scribli.config.fileTree.sort === 6 && selectRootElements.length > 0 &&
                     newElement.getAttribute("data-path") === "/") {
-                    if (newElement.classList.contains("dragover__top")) {
-                        selectRootElements.forEach(item => {
-                            newElement.parentElement.before(item.parentElement);
-                        });
-                    } else {
-                        selectRootElements.reverse().forEach(item => {
-                            newElement.parentElement.after(item.parentElement);
-                        });
-                    }
-                    const notebooks: string[] = [];
-                    Array.from(this.element.children).forEach(item => {
-                        notebooks.push(item.getAttribute("data-url"));
-                    });
-                    fetchPost("/api/notebook/changeSortNotebook", {
-                        notebooks,
-                    });
+                    const roots = selectRootElements.map(item => item.parentElement);
+                    const original = Array.from(this.element.children);
+                    const order = original.filter(item => !roots.includes(item as HTMLElement));
+                    order.splice(order.indexOf(newUlElement) + (before ? 0 : 1), 0, ...roots);
+                    if (order.every((item, i) => item === original[i])) return;
+                    await fetchPostStrict("/api/notebook/changeSortNotebook", {notebooks: order.map(item => item.getAttribute("data-url"))});
+                    if (order.every(item => item.parentElement === this.element)) this.element.append(...order);
                 } else if ((ulSort === "6" || (window.scribli.config.fileTree.sort === 6 && ulSort === "15")) && selectFileElements.length > 0) {
-                    let hasMove = false;
-                    const toDir = pathPosix().dirname(toPath);
-                    const newElementClassList = newElement.getAttribute("class");
-                    if (fromPaths.length > 0) {
-                        await fetchSyncPost("/api/filetree/moveDocs", {
-                            toNotebook: toURL,
-                            fromPaths,
-                            toPath: toDir === "/" ? "/" : toDir + ".sy",
-                            callback: Constants.CB_MOVE_NOLIST,
-                        });
-                        selectFileElements.forEach(item => {
-                            item.setAttribute("data-path", pathPosix().join(toDir, item.getAttribute("data-node-id") + ".sy"));
-                        });
-                        hasMove = true;
+                    const siblings = Array.from(newElement.parentElement.querySelectorAll<HTMLElement>(":scope > li[data-path]"));
+                    const paths = siblings.filter(item => !selectFileElements.includes(item)).map(item => item.dataset.path);
+                    const index = paths.indexOf(toPath);
+                    if (index < 0) return;
+                    paths.splice(index + (before ? 0 : 1), 0, ...selectFileElements.map(item => pathPosix().join(folder, item.dataset.nodeId + ".sy")));
+                    if (!moves.length && paths.every((p, i) => p === siblings[i]?.dataset.path)) return;
+                    if (moves.length) {
+                        await fetchPostStrict("/api/filetree/moveDocs", {toNotebook: toURL, fromPaths: moves, toPath: toDir});
+                        moved = true;
                     }
-                    if (newElementClassList.includes("dragover__top")) {
-                        selectFileElements.forEach(item => {
-                            let nextULElement;
-                            if (item.nextElementSibling && item.nextElementSibling.tagName === "UL") {
-                                nextULElement = item.nextElementSibling;
-                            }
-                            newElement.before(item);
-                            if (nextULElement) {
-                                item.after(nextULElement);
-                            }
-                        });
-                    } else if (newElementClassList.includes("dragover__bottom")) {
-                        selectFileElements.reverse().forEach(item => {
-                            let nextULElement;
-                            if (item.nextElementSibling && item.nextElementSibling.tagName === "UL") {
-                                nextULElement = item.nextElementSibling;
-                            }
-                            if (newElement.nextElementSibling && newElement.nextElementSibling.tagName === "UL") {
-                                newElement.nextElementSibling.after(item);
-                            } else {
-                                newElement.after(item);
-                            }
-                            if (nextULElement) {
-                                item.after(nextULElement);
-                            }
-                        });
-                    }
-                    const paths: string[] = [];
-                    Array.from(newElement.parentElement.children).forEach(item => {
-                        if (item.tagName === "LI") {
-                            paths.push(item.getAttribute("data-path"));
-                        }
-                    });
-                    fetchPost("/api/filetree/changeSort", {
-                        paths,
-                        notebook: toURL
-                    }, () => {
-                        if (hasMove) {
-                            fetchPost("/api/filetree/listDocsByPath", {
-                                notebook: toURL,
-                                path: toDir === "/" ? "/" : toDir + ".sy",
-                                app: Constants.SCRIBLI_APPID,
-                            }, response => {
-                                if (response.data.path === "/" && response.data.files.length === 0) {
-                                    showMessage(window.scribli.languages.emptyContent);
-                                    return;
-                                }
-                                this.onLsHTML(response.data, oldScrollTop);
-                            });
-                        }
-                    });
+                    await fetchPostStrict("/api/filetree/changeSort", {paths, notebook: toURL});
+                    await fetchPostStrict("/api/filetree/listDocsByPath", {notebook: toURL, path: toDir, app: Constants.SCRIBLI_APPID},
+                        response => this.onLsHTML(response.data, oldScrollTop));
                 }
+            } catch (error) {
+                if (selectRootElements.length > 0 || moved || moves.length > 1 || !(error instanceof RejectedSave)) {
+                    showMessage(window.scribli.languages.treeDropReload, 6000, "error");
+                    // Moving documents cannot change notebook order. Reload the
+                    // expanded paths without blocking drag on a full notebook scan.
+                    if (!selectRootElements.length) {
+                        this.init(false);
+                        return;
+                    }
+                    const controller = new AbortController();
+                    const timeout = window.setTimeout(() => controller.abort(), 8000);
+                    try {
+                        await fetchPostStrict("/api/notebook/lsNotebooks", {}, response => {
+                            window.scribli.notebooks = response.data.notebooks;
+                            this.init(false);
+                        }, undefined, controller.signal);
+                    } catch (reloadError) {
+                        if (!(reloadError instanceof RejectedSave)) showMessage(window.scribli.languages.treeReloadFailed, 6000, "error");
+                    } finally {
+                        window.clearTimeout(timeout);
+                    }
+                }
+            } finally {
+                this.element.removeAttribute("aria-busy");
             }
-            newElement.classList.remove("dragover", "dragover__bottom", "dragover__top");
         });
         this.init();
     }
@@ -1450,6 +1413,7 @@ data-type="navigation-root" data-path="/" data-count="${item.subFileCount || 0}"
                 const openLiElement = hasClosestByClassName(item, "b3-list-item");
                 if (openLiElement) {
                     const tempOpenLiElement = tempElement.content.querySelector(`.b3-list-item[data-node-id="${openLiElement.getAttribute("data-node-id")}"]`);
+                    if (!tempOpenLiElement || openLiElement.nextElementSibling?.tagName !== "UL") return;
                     tempOpenLiElement.after(openLiElement.nextElementSibling);
                     tempOpenLiElement.querySelector(".b3-list-item__arrow").classList.add("b3-list-item__arrow--open");
                 }

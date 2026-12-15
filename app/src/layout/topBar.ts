@@ -1,11 +1,11 @@
-import {setStorageVal, updateHotkeyTip} from "../protyle/util/compatibility";
+import {updateHotkeyTip} from "../protyle/util/compatibility";
+import {hideMessage, showMessage} from "../dialog/message";
 import {exitScribli, processSync} from "../dialog/processSystem";
 import {goBack, goForward} from "../util/backForward";
 import {syncGuide} from "../sync/syncGuide";
 import {workspaceMenu} from "../menus/workspace";
 import {MenuItem} from "../menus/Menu";
 import {setMode} from "../util/assets";
-import {openSetting} from "../config";
 import {openSearch} from "../search/spread";
 import {App} from "../index";
 /// #if !BROWSER
@@ -13,7 +13,7 @@ import {ipcRenderer, webFrame} from "electron";
 /// #endif
 import {Constants} from "../constants";
 import {isBrowser, isWindow, setToolbarLeftMac} from "../util/functions";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import * as dayjs from "dayjs";
 import {exportLayout, resizeTopBar} from "./util";
 import {setTabPosition} from "./tabUtil";
@@ -23,7 +23,8 @@ import {getWorkspaceName, setTitle} from "../util/processTitle";
 
 const sendTrafficLightPosition = (zoom: number) => {
     /// #if !BROWSER
-    const position = Constants.SIZE_ZOOM.find((item) => item.zoom === zoom).position;
+    const position = Constants.SIZE_ZOOM.find((item) => item.zoom === zoom)?.position;
+    if (!position) return;
     ipcRenderer.send(Constants.SCRIBLI_CMD, {
         cmd: "setTrafficLightPosition",
         zoom,
@@ -62,42 +63,41 @@ export const updateBarModeIcon = () => {
 export const initBar = (app: App) => {
     const toolbarElement = document.getElementById("toolbar");
     toolbarElement.innerHTML = `
-<div id="barWorkspace" class="ariaLabel toolbar__item" aria-label="${window.scribli.languages.mainMenu} ${updateHotkeyTip(window.scribli.config.keymap.general.mainMenu.custom)}">
+<button type="button" id="barWorkspace" class="ariaLabel toolbar__item" aria-label="${window.scribli.languages.mainMenu} ${updateHotkeyTip(window.scribli.config.keymap.general.mainMenu.custom)}">
     <span class="toolbar__text">${getWorkspaceName()}</span>
     <svg class="toolbar__svg"><use xlink:href="#iconDown"></use></svg>
-</div>
-<div id="barSync" class="ariaLabel toolbar__item${window.scribli.config.readonly ? " fn__none" : ""}">
+</button>
+<button type="button" id="barSync" class="ariaLabel toolbar__item${window.scribli.config.readonly ? " fn__none" : ""}">
     <svg><use xlink:href="#iconCloudSucc"></use></svg>
-</div>
-<button id="barBack" class="ariaLabel toolbar__item toolbar__item--disabled" aria-label="${window.scribli.languages.goBack} ${updateHotkeyTip(window.scribli.config.keymap.general.goBack.custom)}">
+</button>
+<button disabled id="barBack" class="ariaLabel toolbar__item toolbar__item--disabled" aria-label="${window.scribli.languages.goBack} ${updateHotkeyTip(window.scribli.config.keymap.general.goBack.custom)}">
     <svg><use xlink:href="#iconBack"></use></svg>
 </button>
-<button id="barForward" class="ariaLabel toolbar__item toolbar__item--disabled" aria-label="${window.scribli.languages.goForward} ${updateHotkeyTip(window.scribli.config.keymap.general.goForward.custom)}">
+<button disabled id="barForward" class="ariaLabel toolbar__item toolbar__item--disabled" aria-label="${window.scribli.languages.goForward} ${updateHotkeyTip(window.scribli.config.keymap.general.goForward.custom)}">
     <svg><use xlink:href="#iconForward"></use></svg>
 </button>
 <div class="fn__flex-1 fn__ellipsis" id="drag"><span class="fn__none">Development version, please back up before use</span></div>
-<div id="toolbarAccount" class="fn__flex${window.scribli.config.readonly ? " fn__none" : ""}"></div>
-<div id="barPlugins" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.plugin}">
+<button type="button" id="barPlugins" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.plugin}">
     <svg><use xlink:href="#iconPlugin"></use></svg>
-</div>
-<div id="barCommand" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.commandPanel} ${updateHotkeyTip(window.scribli.config.keymap.general.commandPanel.custom)}">
+</button>
+<button type="button" id="barCommand" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.commandPanel} ${updateHotkeyTip(window.scribli.config.keymap.general.commandPanel.custom)}">
     <svg><use xlink:href="#iconTerminal"></use></svg>
-</div>
-<div id="barSearch" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.globalSearch} ${updateHotkeyTip(window.scribli.config.keymap.general.globalSearch.custom)}">
+</button>
+<button type="button" id="barSearch" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.globalSearch} ${updateHotkeyTip(window.scribli.config.keymap.general.globalSearch.custom)}">
     <svg><use xlink:href="#iconSearch"></use></svg>
-</div>
-<div id="barZoom" class="toolbar__item ariaLabel${(window.scribli.storage[Constants.LOCAL_ZOOM] === 1 || isBrowser()) ? " fn__none" : ""}" aria-label="${window.scribli.languages.zoom}">
+</button>
+<button type="button" id="barZoom" class="toolbar__item ariaLabel${(window.scribli.storage[Constants.LOCAL_ZOOM] === 1 || isBrowser()) ? " fn__none" : ""}" aria-label="${zoomLabel(window.scribli.storage[Constants.LOCAL_ZOOM])}">
     <svg><use xlink:href="#iconZoom${window.scribli.storage[Constants.LOCAL_ZOOM] > 1 ? "In" : "Out"}"></use></svg>
-</div>
-<div id="barMode" class="toolbar__item ariaLabel${window.scribli.config.readonly ? " fn__none" : ""}" aria-label="${window.scribli.languages.appearanceMode}">
+</button>
+<button type="button" id="barMode" class="toolbar__item ariaLabel${window.scribli.config.readonly ? " fn__none" : ""}" aria-label="${window.scribli.languages.appearanceMode}">
     <svg><use xlink:href="#icon${window.scribli.config.appearance.modeOS ? "Mode" : (window.scribli.config.appearance.mode === 0 ? "Light" : "Dark")}"></use></svg>
-</div>
-<div id="barExit" class="ft__error toolbar__item ariaLabel fn__none" aria-label="${window.scribli.languages.safeQuit}">
+</button>
+<button type="button" id="barExit" class="ft__error toolbar__item ariaLabel fn__none" aria-label="${window.scribli.languages.safeQuit}">
     <svg><use xlink:href="#iconQuit"></use></svg>
-</div>
-<div id="barMore" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.more}">
+</button>
+<button type="button" id="barMore" class="toolbar__item ariaLabel" aria-label="${window.scribli.languages.more}">
     <svg><use xlink:href="#iconMore"></use></svg>
-</div>
+</button>
 <div class="fn__flex" id="windowControls"></div>`;
     processSync();
     toolbarElement.addEventListener("click", (event: MouseEvent) => {
@@ -126,8 +126,9 @@ export const initBar = (app: App) => {
                     const hideElement = toolbarElement.querySelector("#" + itemId);
                     const useElement = hideElement.querySelector("use");
                     const menuOptions: IMenu = {
-                        label: itemId === "toolbarAccount" ? window.scribli.languages.account : hideElement.getAttribute("aria-label"),
-                        icon: itemId === "toolbarAccount" ? "iconAccount" : (useElement ? useElement.getAttribute("xlink:href").substring(1) : undefined),
+                        label: hideElement.getAttribute("aria-label"),
+                        disabled: hideElement.hasAttribute("disabled"),
+                        icon: useElement ? useElement.getAttribute("xlink:href").substring(1) : undefined,
                         click: () => {
                             if (itemId.startsWith("plugin")) {
                                 hideElement.dispatchEvent(new CustomEvent("click"));
@@ -208,12 +209,6 @@ export const initBar = (app: App) => {
                 window.scribli.menus.menu.popup({x: rect.right, y: rect.bottom, isLeft: true});
                 event.stopPropagation();
                 break;
-            } else if (targetId === "toolbarAccount") {
-                if (!window.scribli.config.readonly) {
-                    openSetting(app, "sync");
-                }
-                event.stopPropagation();
-                break;
             } else if (targetId === "barSearch") {
                 openSearch({
                     app,
@@ -239,6 +234,8 @@ export const initBar = (app: App) => {
                 window.scribli.menus.menu.element.setAttribute("data-name", Constants.MENU_BAR_ZOOM);
                 window.scribli.menus.menu.append(new MenuItem({
                     label: window.scribli.languages.zoomIn,
+                    id: "zoomIn",
+                    disabled: window.scribli.storage[Constants.LOCAL_ZOOM] === Constants.SIZE_ZOOM.at(-1).zoom,
                     icon: "iconZoomIn",
                     accelerator: "⌘=",
                     click: () => {
@@ -247,6 +244,8 @@ export const initBar = (app: App) => {
                 }).element);
                 window.scribli.menus.menu.append(new MenuItem({
                     label: window.scribli.languages.zoomOut,
+                    id: "zoomOut",
+                    disabled: window.scribli.storage[Constants.LOCAL_ZOOM] === Constants.SIZE_ZOOM[0].zoom,
                     accelerator: "⌘-",
                     icon: "iconZoomOut",
                     click: () => {
@@ -255,6 +254,7 @@ export const initBar = (app: App) => {
                 }).element);
                 window.scribli.menus.menu.append(new MenuItem({
                     label: window.scribli.languages.reset,
+                    id: "zoomReset",
                     accelerator: "⌘0",
                     click: () => {
                         setZoom("restore");
@@ -306,32 +306,33 @@ export const initBar = (app: App) => {
     }
 };
 
-export const setZoom = (type: "zoomIn" | "zoomOut" | "restore") => {
-    /// #if !BROWSER
-    let zoom = 1;
-    if (type === "zoomIn") {
-        Constants.SIZE_ZOOM.find((item, index) => {
-            if (item.zoom === window.scribli.storage[Constants.LOCAL_ZOOM]) {
-                zoom = Constants.SIZE_ZOOM[index + 1]?.zoom || 3;
-                return true;
-            }
-        });
-    } else if (type === "zoomOut") {
-        Constants.SIZE_ZOOM.find((item, index) => {
-            if (item.zoom === window.scribli.storage[Constants.LOCAL_ZOOM]) {
-                zoom = Constants.SIZE_ZOOM[index - 1]?.zoom || 0.67;
-                return true;
-            }
-        });
-    }
+const zoomLabel = (zoom: number) => `${window.scribli.languages.zoom} ${Math.round(zoom * 100)}%`;
+let savedZoom = 1;
+let savingZoom = false;
 
+export const initZoom = () => {
+    const value = window.scribli.storage[Constants.LOCAL_ZOOM];
+    savedZoom = Constants.SIZE_ZOOM.some(item => item.zoom === value) ? value : 1;
+    applyZoom(savedZoom);
+};
+
+export const receiveStorageValue = (key: string, value: unknown) => {
+    if (key === Constants.LOCAL_ZOOM && savingZoom) return;
+    window.scribli.storage[key] = value;
+    if (key === Constants.LOCAL_ZOOM && !isBrowser()) initZoom();
+};
+
+const applyZoom = (zoom: number) => {
+    /// #if !BROWSER
     webFrame.setZoomFactor(zoom);
     setToolbarLeftMac(zoom);
     sendTrafficLightPosition(zoom);
     window.scribli.storage[Constants.LOCAL_ZOOM] = zoom;
-    setStorageVal(Constants.LOCAL_ZOOM, zoom);
     if (!isWindow()) {
         const barZoomElement = document.getElementById("barZoom");
+        if (!barZoomElement) return;
+        barZoomElement.setAttribute("aria-label", zoomLabel(zoom));
+        barZoomElement.removeAttribute("data-hide");
         if (zoom === 1) {
             barZoomElement.classList.add("fn__none");
         } else {
@@ -342,6 +343,45 @@ export const setZoom = (type: "zoomIn" | "zoomOut" | "restore") => {
             }
             barZoomElement.classList.remove("fn__none");
         }
+        resizeTopBar();
     }
+    /// #endif
+};
+
+const saveZoom = async () => {
+    if (savingZoom || window.scribli.config.readonly || window.scribli.isPublish) return;
+    savingZoom = true;
+    const key = Constants.LOCAL_ZOOM;
+    try {
+        let requested: number;
+        do {
+            requested = window.scribli.storage[key];
+            try {
+                const response = await fetchSyncPost("/api/storage/setLocalStorageVal", {
+                    app: Constants.SCRIBLI_APPID, key, val: requested,
+                }, undefined, true);
+                if (response.code !== 0) throw new Error(response.msg);
+                savedZoom = requested;
+                hideMessage("zoom-save");
+            } catch {
+                if (requested !== window.scribli.storage[key]) continue;
+                applyZoom(savedZoom);
+                showMessage(window.scribli.languages.zoomSaveFailed, 6000, "error", "zoom-save");
+                return;
+            }
+        } while (requested !== window.scribli.storage[key]);
+    } finally {
+        savingZoom = false;
+    }
+};
+
+export const setZoom = (type: "zoomIn" | "zoomOut" | "restore") => {
+    /// #if !BROWSER
+    const current = window.scribli.storage[Constants.LOCAL_ZOOM];
+    const index = Constants.SIZE_ZOOM.findIndex(item => item.zoom === current);
+    const next = type === "restore" || index < 0 ? 1 : Constants.SIZE_ZOOM[index + (type === "zoomIn" ? 1 : -1)]?.zoom;
+    if (!next || current === next) return;
+    applyZoom(next);
+    void saveZoom();
     /// #endif
 };

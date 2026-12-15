@@ -18,9 +18,11 @@ package model
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +54,7 @@ type AssetContent struct {
 }
 
 func GetAssetContent(id, query string, queryMethod int) (ret *AssetContent) {
+	query = strings.TrimSpace(query)
 	if "" != query && (0 == queryMethod || 1 == queryMethod) {
 		if 0 == queryMethod {
 			query = stringQuery(query)
@@ -64,7 +67,7 @@ func GetAssetContent(id, query string, queryMethod int) (ret *AssetContent) {
 	table := "asset_contents_fts_case_insensitive"
 	filter := "id = ?"
 	args := []any{id}
-	if "" != query {
+	if "" != query && (queryMethod == 0 || queryMethod == 1) {
 		filter += " AND `" + table + "` MATCH ?"
 		args = append(args, buildAssetContentColumnFilter()+":("+query+")")
 	}
@@ -78,8 +81,34 @@ func GetAssetContent(id, query string, queryMethod int) (ret *AssetContent) {
 		return
 	}
 	ret = results[0]
+	if queryMethod == 3 && query != "" {
+		exp, err := regexp.Compile(filterQueryInvisibleChars(query))
+		if err != nil {
+			return nil
+		}
+		// Match the source, not the HTML entities generated for display.
+		ret.Content = markedAssetText(assetContents[0].Content, exp)
+	}
 	ret.Content = strings.ReplaceAll(ret.Content, "\n", "<br>")
 	return
+}
+
+func markedAssetText(text string, exp *regexp.Regexp) string {
+	var out strings.Builder
+	last := 0
+	// Keep broad patterns from creating millions of preview DOM nodes.
+	for _, match := range exp.FindAllStringIndex(text, 10000) {
+		if match[0] == match[1] {
+			continue
+		}
+		out.WriteString(util.EscapeHTML(text[last:match[0]]))
+		out.WriteString("<mark>")
+		out.WriteString(util.EscapeHTML(text[match[0]:match[1]]))
+		out.WriteString("</mark>")
+		last = match[1]
+	}
+	out.WriteString(util.EscapeHTML(text[last:]))
+	return out.String()
 }
 
 //
@@ -345,20 +374,15 @@ func indexAssetContent(absPath string) {
 	assetsDir := util.GetDataAssetsAbsPath()
 	p := "assets" + filepath.ToSlash(strings.TrimPrefix(absPath, assetsDir))
 
-	assetContents := []*sql.AssetContent{
-		{
-			ID:      ast.NewNodeID(),
-			Name:    util.RemoveID(filepath.Base(p)),
-			Ext:     ext,
-			Path:    p,
-			Size:    info.Size(),
-			Updated: info.ModTime().Unix(),
-			Content: result.Content,
-		},
-	}
-
-	sql.DeleteAssetContentsByPathQueue(p)
-	sql.IndexAssetContentsQueue(assetContents)
+	sql.ReplaceAssetContentQueue(&sql.AssetContent{
+		ID:      ast.NewNodeID(),
+		Name:    util.RemoveID(filepath.Base(p)),
+		Ext:     strings.ToLower(ext),
+		Path:    p,
+		Size:    info.Size(),
+		Updated: info.ModTime().Unix(),
+		Content: result.Content,
+	})
 }
 
 func ReindexAssetContent() {
@@ -368,10 +392,18 @@ func ReindexAssetContent() {
 
 func fullReindexAssetContent() {
 	util.PushMsg(Conf.Language(216), 7*1000)
-	sql.InitAssetContentDatabase(true)
+	if err := RebuildAssetContentIndex(); err != nil {
+		logging.LogErrorf("asset content index rebuild failed: %s", err)
+	}
+}
 
-	assetContentSearcher.FullIndex()
-	return
+func RebuildAssetContentIndex() (err error) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			err = fmt.Errorf("asset content indexing failed: %v", failure)
+		}
+	}()
+	return sql.RefreshAssetContentIndex(assetContentSearcher.scan)
 }
 
 func init() {
@@ -396,22 +428,22 @@ func (searcher *AssetsSearcher) GetParser(ext string) AssetParser {
 	return searcher.parsers[strings.ToLower(ext)]
 }
 
-func (searcher *AssetsSearcher) FullIndex() {
-	defer logging.Recover()
-
+func (searcher *AssetsSearcher) scan() ([]*sql.AssetContent, error) {
 	assetsDir := util.GetDataAssetsAbsPath()
-	if !gulu.File.IsDir(assetsDir) {
-		return
+	if _, err := os.Stat(assetsDir); os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
 	}
 
 	var results []*AssetParseResult
-	filelock.Walk(assetsDir, func(absPath string, d fs.DirEntry, err error) error {
+	err := filelock.Walk(assetsDir, func(absPath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			logging.LogErrorf("walk dir [%s] failed: %s", absPath, err)
 			return err
 		}
 
-		if d.IsDir() {
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 
@@ -435,7 +467,7 @@ func (searcher *AssetsSearcher) FullIndex() {
 		info, err := d.Info()
 		if err != nil {
 			logging.LogErrorf("stat file [%s] failed: %s", absPath, err)
-			return nil
+			return err
 		}
 
 		result.Path = "assets" + filepath.ToSlash(strings.TrimPrefix(absPath, assetsDir))
@@ -444,6 +476,9 @@ func (searcher *AssetsSearcher) FullIndex() {
 		results = append(results, result)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	var assetContents []*sql.AssetContent
 	for _, result := range results {
@@ -458,7 +493,7 @@ func (searcher *AssetsSearcher) FullIndex() {
 		})
 	}
 
-	sql.IndexAssetContentsQueue(assetContents)
+	return assetContents, nil
 }
 
 func NewAssetsSearcher() *AssetsSearcher {

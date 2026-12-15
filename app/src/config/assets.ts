@@ -2,7 +2,7 @@ import {escapeAttr, escapeHtml} from "../util/escape";
 import {confirmDialog} from "../dialog/confirmDialog";
 import {isBrowser, isMobile} from "../util/functions";
 import {hasClosestByClassName} from "../protyle/util/hasClosest";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchPostStrict} from "../util/fetch";
 import {getAllModels} from "../layout/getAll";
 import * as path from "path";
 import {openBy} from "../editor/util";
@@ -120,19 +120,32 @@ const assets = {
                     title: window.scribli.languages.assetCleanupRules,
                     width: "min(540px, 90vw)",
                     content: `<div class="b3-dialog__content">
-<textarea class="b3-text-field fn__block" rows="10" spellcheck="false"></textarea>
+<textarea class="b3-text-field fn__block" aria-label="${window.scribli.languages.assetCleanupRules}" rows="10" spellcheck="false"></textarea>
+<div role="status"></div>
 <div class="b3-label__text">${window.scribli.languages.assetCleanupRulesTip}</div></div>
-<div class="b3-dialog__action"><button class="b3-button">${window.scribli.languages.save}</button></div>`,
+<div class="b3-dialog__action"><button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div><button class="b3-button">${window.scribli.languages.save}</button></div>`,
                 });
                 const input = dialog.element.querySelector("textarea");
                 input.value = previous;
                 input.focus();
-                dialog.element.querySelector(".b3-dialog__action button").addEventListener("click", () => {
-                    fetchPost("/api/asset/cleanupRules", {content: input.value, previous}, () => {
-                        dialog.destroy();
-                        assetsListElement.nextElementSibling.innerHTML = "";
-                        fetchPost("/api/asset/getUnusedAssets", {}, result => assets._renderList(result.data, assetsListElement, "unrefAssets"));
-                    });
+                const [cancel, save] = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-dialog__action button");
+                const status = dialog.element.querySelector('[role="status"]');
+                cancel.addEventListener("click", () => dialog.destroy());
+                save.addEventListener("click", async () => {
+                    cancel.disabled = save.disabled = input.readOnly = true;
+                    status.textContent = window.scribli.languages.settingsSaving;
+                    try {
+                        await fetchPostStrict("/api/asset/cleanupRules", {content: input.value, previous});
+                    } catch {
+                        status.textContent = window.scribli.languages.settingsSaveFailed;
+                        cancel.disabled = save.disabled = input.readOnly = false;
+                        if (window.scribli.dialogs.at(-1) === dialog) input.focus();
+                        return;
+                    }
+                    dialog.destroy();
+                    if (!assetsListElement.isConnected) return;
+                    assetsListElement.nextElementSibling.innerHTML = "";
+                    fetchPost("/api/asset/getUnusedAssets", {}, result => assets._renderList(result.data, assetsListElement, "unrefAssets"));
                 });
             });
         });

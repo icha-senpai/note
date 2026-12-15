@@ -113,8 +113,8 @@ export const openDesktopOnboarding = (app: App) => {
     if (!shouldShowOnboarding()) {
         return;
     }
-    window.setTimeout(() => {
-        openFileById({
+    window.setTimeout(async () => {
+        await openFileById({
             app,
             id: window.scribli.config.onboarding.documentID,
             action: [Constants.CB_GET_FOCUSFIRST],

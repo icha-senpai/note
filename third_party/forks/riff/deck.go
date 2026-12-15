@@ -176,6 +176,26 @@ func (deck *Deck) EncodeFSRS() (metadata, cards []byte, err error) {
 	return
 }
 
+// Rename updates only the deck metadata. A locked file must leave the live deck unchanged.
+func (deck *Deck) Rename(name string) error {
+	deck.lock.Lock()
+	defer deck.lock.Unlock()
+
+	next := *deck
+	next.Name = name
+	next.Updated = time.Now().UnixMilli()
+	data, err := msgpack.Marshal(&next)
+	if err != nil {
+		return err
+	}
+	path := getDeckMsgpackPath(deck.store.GetSaveDir(), deck.ID)
+	if err = filelock.WriteFileWithoutFatal(path, data); err != nil {
+		return err
+	}
+	deck.Name, deck.Updated = next.Name, next.Updated
+	return nil
+}
+
 func (deck *Deck) Save() (err error) {
 	deck.lock.Lock()
 	defer deck.lock.Unlock()

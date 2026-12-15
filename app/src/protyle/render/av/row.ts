@@ -23,6 +23,13 @@ import {getCompressURL} from "../../../util/image";
 import {getAVSelectStat, getAvBodyData, resetAVRowSelect, updateAVRowSelect} from "./virtualScroll";
 import {getCardCoverImageHTML} from "./cover";
 
+const cardActions = () => `</div>
+    <div class="av__gallery-actions">
+        <button tabindex="-1" type="button" class="protyle-icon protyle-icon--first ariaLabel" data-position="4north" aria-label="${window.scribli.languages.displayEmptyFields}" aria-pressed="false" data-type="av-gallery-edit"><svg><use xlink:href="#iconEdit"></use></svg></button>
+        <button tabindex="-1" type="button" class="protyle-icon protyle-icon--last ariaLabel" data-position="4north" aria-label="${window.scribli.languages.more}" data-type="av-gallery-more"><svg><use xlink:href="#iconMore"></use></svg></button>
+    </div>
+</div>`;
+
 export const getRowHTML = (options: {
     data: IAVView
     row: IAVRow | IAVGalleryItem
@@ -94,12 +101,7 @@ ${cell.color ? `color:${escapeAttr(escapeHtml(cell.color))};` : ""}">${renderCel
 </div>`;
             }
         });
-        html += `</div>
-    <div class="av__gallery-actions">
-        <span class="protyle-icon protyle-icon--first ariaLabel" data-position="4north" aria-label="${window.scribli.languages.displayEmptyFields}" data-type="av-gallery-edit"><svg><use xlink:href="#iconEdit"></use></svg></span>
-        <span class="protyle-icon protyle-icon--last ariaLabel" data-position="4north" aria-label="${window.scribli.languages.more}" data-type="av-gallery-more"><svg><use xlink:href="#iconMore"></use></svg></span>
-    </div>
-</div>`;
+        html += cardActions();
         return html;
     }
     if (options.type === "kanban") {
@@ -160,12 +162,7 @@ ${cell.color ? `color:${escapeAttr(escapeHtml(cell.color))};` : ""}">${renderCel
 </div>`;
             }
         });
-        html += `</div>
-    <div class="av__gallery-actions">
-        <span class="protyle-icon protyle-icon--first ariaLabel" data-position="4north" aria-label="${window.scribli.languages.displayEmptyFields}" data-type="av-gallery-edit"><svg><use xlink:href="#iconEdit"></use></svg></span>
-        <span class="protyle-icon protyle-icon--last ariaLabel" data-position="4north" aria-label="${window.scribli.languages.more}" data-type="av-gallery-more"><svg><use xlink:href="#iconMore"></use></svg></span>
-    </div>
-</div>`;
+        html += cardActions();
         return html;
     }
     const tableRow = options.row as IAVRow;

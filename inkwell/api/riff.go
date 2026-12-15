@@ -113,6 +113,17 @@ func resetRiffCards(c *gin.Context) {
 		}
 	}
 
+	if value, checked := arg["previewRevision"]; checked {
+		revision, _ := value.(string)
+		if len(blockIDs) != 0 || arg["scheduleRevision"] != nil {
+			ret.Code, ret.Msg = -1, "select a single reset scope"
+			return
+		}
+		if err := model.ResetPreviewedFlashcards(typ, id, deckID, revision); err != nil {
+			ret.Code, ret.Msg = -1, err.Error()
+		}
+		return
+	}
 	if _, checked := arg["scheduleRevision"]; checked {
 		if len(blockIDs) != 1 {
 			ret.Code, ret.Msg = -1, "select one card"
@@ -148,11 +159,12 @@ func getNotebookRiffCards(c *gin.Context) {
 	if nil != arg["pageSize"] {
 		pageSize = int(arg["pageSize"].(float64))
 	}
-	blockIDs, total, pageCount := model.GetNotebookFlashcards(notebookID, page, pageSize)
+	blockIDs, total, pageCount, revision := model.GetNotebookFlashcards(notebookID, page, pageSize)
 	ret.Data = map[string]any{
-		"blocks":    blockIDs,
-		"total":     total,
-		"pageCount": pageCount,
+		"previewRevision": revision,
+		"blocks":          blockIDs,
+		"total":           total,
+		"pageCount":       pageCount,
 	}
 }
 
@@ -171,11 +183,12 @@ func getTreeRiffCards(c *gin.Context) {
 	if nil != arg["pageSize"] {
 		pageSize = int(arg["pageSize"].(float64))
 	}
-	blockIDs, total, pageCount := model.GetTreeFlashcards(rootID, page, pageSize)
+	blockIDs, total, pageCount, revision := model.GetTreeFlashcards(rootID, page, pageSize)
 	ret.Data = map[string]any{
-		"blocks":    blockIDs,
-		"total":     total,
-		"pageCount": pageCount,
+		"previewRevision": revision,
+		"blocks":          blockIDs,
+		"total":           total,
+		"pageCount":       pageCount,
 	}
 }
 
@@ -194,11 +207,12 @@ func getRiffCards(c *gin.Context) {
 	if nil != arg["pageSize"] {
 		pageSize = int(arg["pageSize"].(float64))
 	}
-	blocks, total, pageCount := model.GetDeckFlashcards(deckID, page, pageSize)
+	blocks, total, pageCount, revision := model.GetDeckFlashcards(deckID, page, pageSize)
 	ret.Data = map[string]any{
-		"blocks":    blocks,
-		"total":     total,
-		"pageCount": pageCount,
+		"previewRevision": revision,
+		"blocks":          blocks,
+		"total":           total,
+		"pageCount":       pageCount,
 	}
 }
 
@@ -378,6 +392,14 @@ func removeRiffCards(c *gin.Context) {
 		},
 	}
 
+	if value, checked := arg["scheduleRevision"]; checked {
+		revision, _ := value.(string)
+		if revision == "" || len(blockIDs) != 1 || deckID == "" {
+			ret.Code, ret.Msg = -1, "select one card and its current schedule"
+			return
+		}
+		transactions[0].DoOperations[0].ExpectedSchedule = revision
+	}
 	model.FlushTxQueue()
 	if err := model.PerformTxSync(transactions[0]); err != nil {
 		ret.Code, ret.Msg = -1, err.Error()
@@ -473,8 +495,14 @@ func removeRiffDeck(c *gin.Context) {
 		return
 	}
 
-	deckID := arg["deckID"].(string)
-	err := model.RemoveDeck(deckID)
+	deckID, _ := arg["deckID"].(string)
+	name, _ := arg["name"].(string)
+	revision, _ := arg["previewRevision"].(string)
+	if _, checked := arg["previewRevision"]; checked && revision == "" {
+		ret.Code, ret.Msg = -1, "refresh the study deck before deleting"
+		return
+	}
+	err := model.RemovePreviewedDeck(deckID, name, revision)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()

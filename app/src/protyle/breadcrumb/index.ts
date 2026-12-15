@@ -1,8 +1,8 @@
 import {getIconByType} from "../../editor/getIcon";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {Constants} from "../../constants";
 import {MenuItem} from "../../menus/Menu";
-import {fullscreen, net2LocalAssets, updateReadonly} from "./action";
+import {fullscreen, net2LocalAssets, updateDocumentWidth, updateReadonly} from "./action";
 import {openFileAttr} from "../../menus/commonMenuItem";
 import {setEditMode} from "../util/setEditMode";
 import {RecordMedia} from "../util/RecordMedia";
@@ -10,7 +10,7 @@ import {hideMessage, showMessage} from "../../dialog/message";
 import {uploadFiles} from "../upload";
 import {hasClosestBlock, hasTopClosestByClassName} from "../util/hasClosest";
 import {isMobile} from "../../util/functions";
-import {zoomOut} from "../../menus/protyle";
+import {cancelPendingZoom, zoomOut} from "../../menus/protyle";
 import {getEditorRange} from "../util/selection";
 import {openFileById} from "../../editor/util";
 import {saveLayout} from "../../layout/util";
@@ -23,7 +23,7 @@ import {Menu} from "../../plugin/Menu";
 import {getNoContainerElement} from "../wysiwyg/getBlock";
 import {openTitleMenu} from "../header/openTitleMenu";
 import {emitOpenMenu} from "../../plugin/EventBus";
-import {isIPad, isMac, updateHotkeyTip} from "../util/compatibility";
+import {isIPad, updateHotkeyTip} from "../util/compatibility";
 import {isEncryptedBox} from "../../util/pathName";
 import {resize} from "../util/resize";
 import {listIndent, listOutdent} from "../wysiwyg/list";
@@ -33,6 +33,7 @@ export class Breadcrumb {
     public element: HTMLElement;
     private mediaRecorder: RecordMedia;
     private id: string;
+    private pathVersion = 0;
     private messageId: string;
 
     constructor(protyle: IProtyle) {
@@ -51,13 +52,44 @@ export class Breadcrumb {
             `<button class="protyle-breadcrumb__icon" data-type="mobile-menu">${window.scribli.languages.breadcrumb}</button>` :
             '<div class="protyle-breadcrumb__bar"></div>'}
 <span class="protyle-breadcrumb__space"></span>
-<button class="protyle-breadcrumb__icon fn__none ariaLabel" aria-label="${updateHotkeyTip(window.scribli.config.keymap.editor.general.exitFocus.custom)}" data-type="exit-focus">${window.scribli.languages.exitFocus}</button>
+<button class="protyle-breadcrumb__icon fn__none ariaLabel" aria-label="${window.scribli.languages.exitFocus} ${updateHotkeyTip(window.scribli.config.keymap.editor.general.exitFocus.custom)}" data-type="exit-focus"><svg aria-hidden="true"><use xlink:href="#iconZoomOut"></use></svg><span>${window.scribli.languages.exitFocus}</span></button>
 ${padHTML}
 <button class="block__icon fn__flex-center ariaLabel${window.scribli.config.readonly ? " fn__none" : ""}" aria-label="${window.scribli.languages.lockEdit}" data-type="readonly" data-subtype="unlock"><svg><use xlink:href="#iconUnlock"></use></svg></button>
-<button class="block__icon fn__flex-center ariaLabel" data-type="doc" aria-label="${isMac() ? window.scribli.languages.gutterTip2 : window.scribli.languages.gutterTip2.replace("⇧", "Shift+")}"><svg><use xlink:href="#iconFile"></use></svg></button>
+<button class="block__icon fn__flex-center ariaLabel" data-type="doc" aria-label="${window.scribli.languages.documentMenu}" aria-description="${window.scribli.languages.documentMenuHint}"><svg><use xlink:href="#iconFile"></use></svg></button>
 <button class="block__icon fn__flex-center ariaLabel" data-type="more" aria-label="${window.scribli.languages.more}"><svg><use xlink:href="#iconMore"></use></svg></button>
 <button class="block__icon fn__flex-center fn__none ariaLabel" data-type="context" aria-label="${window.scribli.languages.context}"><svg><use xlink:href="#iconAlignCenter"></use></svg></button>`;
         this.element = element.firstElementChild as HTMLElement;
+        protyle.element.addEventListener("input", () => cancelPendingZoom(protyle), true);
+        if (!isMobile()) {
+            this.element.setAttribute("role", "navigation");
+            this.element.setAttribute("aria-label", window.scribli.languages.breadcrumb);
+            this.element.addEventListener("keydown", event => {
+                const item = (event.target as HTMLElement).closest<HTMLElement>(".protyle-breadcrumb__item");
+                if (!item || event.isComposing) return;
+                const items = Array.from(this.element.querySelectorAll<HTMLElement>(".protyle-breadcrumb__item"));
+                const index = items.indexOf(item);
+                let next: HTMLElement;
+                switch (event.key) {
+                    case "Home": next = items[0]; break;
+                    case "End": next = items[items.length - 1]; break;
+                    case "ArrowLeft": next = items[index - 1]; break;
+                    case "ArrowRight": next = items[index + 1]; break;
+                    case "Enter":
+                    case " ":
+                        if (!event.repeat) item.click();
+                        break;
+                    default: return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                if (next) {
+                    item.tabIndex = -1;
+                    next.tabIndex = 0;
+                    next.focus({preventScroll: true});
+                    next.scrollIntoView({block: "nearest", inline: "nearest"});
+                }
+            });
+        }
         element.addEventListener("click", (event) => {
             let target = event.target as HTMLElement;
             while (target && !target.isEqualNode(element)) {
@@ -258,12 +290,11 @@ ${padHTML}
             window.scribli.menus.menu.remove();
             return;
         }
-        let id;
         const cursorNodeElement = hasClosestBlock(getEditorRange(protyle.element).startContainer);
-        if (cursorNodeElement) {
-            id = cursorNodeElement.getAttribute("data-node-id");
-        }
-        fetchPost("/api/block/getTreeStat", {id: id || (protyle.block.showAll ? protyle.block.id : protyle.block.rootID)}, (response) => {
+        const id = cursorNodeElement && cursorNodeElement.getAttribute("data-node-id");
+        const menu = window.scribli.menus.menu;
+        const root = protyle.block.rootID;
+        const build = () => {
             window.scribli.menus.menu.remove();
             window.scribli.menus.menu.element.setAttribute("data-name", Constants.MENU_BREADCRUMB_MORE);
             if (!protyle.contentElement.classList.contains("fn__none") && !protyle.disabled) {
@@ -391,7 +422,7 @@ ${padHTML}
                 id: "fullscreen",
                 icon: protyle.element.className.includes("fullscreen") ? "iconFullscreenExit" : "iconFullscreen",
                 accelerator: window.scribli.config.keymap.editor.general.fullscreen.custom,
-                label: window.scribli.languages.fullscreen,
+                label: protyle.element.classList.contains("fullscreen") ? window.scribli.languages.exitFullscreen : window.scribli.languages.fullscreen,
                 click: () => {
                     fullscreen(protyle.element);
                     resize(protyle);
@@ -427,6 +458,7 @@ ${padHTML}
             }).element);
             if (!window.scribli.config.editor.readOnly && !window.scribli.config.readonly) {
                 const isCustomReadonly = protyle.wysiwyg.element.getAttribute(Constants.CUSTOM_SY_READONLY);
+                const lockButton = this.element.parentElement.querySelector('[data-type="readonly"]');
                 window.scribli.menus.menu.append(new MenuItem({
                     id: "editReadonly",
                     label: window.scribli.languages.editReadonly,
@@ -438,10 +470,7 @@ ${padHTML}
                         current: isCustomReadonly === "true",
                         label: window.scribli.languages.enable,
                         click() {
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id: protyle.block.rootID,
-                                attrs: {[Constants.CUSTOM_SY_READONLY]: "true"}
-                            });
+                            void updateReadonly(lockButton, protyle, true);
                         }
                     }, {
                         id: "disable",
@@ -449,10 +478,7 @@ ${padHTML}
                         current: !isCustomReadonly || isCustomReadonly === "false",
                         label: window.scribli.languages.disable,
                         click() {
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id: protyle.block.rootID,
-                                attrs: {[Constants.CUSTOM_SY_READONLY]: "false"}
-                            });
+                            void updateReadonly(lockButton, protyle, false);
                         }
                     }]
                 }).element);
@@ -470,10 +496,7 @@ ${padHTML}
                         current: isCustomFullWidth === "true",
                         label: window.scribli.languages.enable,
                         click() {
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id: protyle.block.rootID,
-                                attrs: {[Constants.CUSTOM_SY_FULLWIDTH]: "true"}
-                            });
+                            void updateDocumentWidth(protyle, "true");
                         }
                     }, {
                         id: "disable",
@@ -481,10 +504,7 @@ ${padHTML}
                         current: isCustomFullWidth === "false",
                         label: window.scribli.languages.disable,
                         click() {
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id: protyle.block.rootID,
-                                attrs: {[Constants.CUSTOM_SY_FULLWIDTH]: "false"}
-                            });
+                            void updateDocumentWidth(protyle, "false");
                         }
                     }, {
                         id: "default",
@@ -492,15 +512,39 @@ ${padHTML}
                         current: !isCustomFullWidth,
                         label: window.scribli.languages.default,
                         click() {
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id: protyle.block.rootID,
-                                attrs: {[Constants.CUSTOM_SY_FULLWIDTH]: ""}
-                            });
+                            void updateDocumentWidth(protyle, "");
                         }
                     }]
                 }).element);
             }
-            if (protyle?.app?.plugins) {
+        };
+        build();
+        const separator = new MenuItem({id: "separator_2", type: "separator"}).element;
+        const info = new MenuItem({id: "docInfo", type: "readonly", label: window.scribli.languages.loading}).element as HTMLButtonElement;
+        menu.append(separator);
+        menu.append(info);
+        menu.popup(position);
+        const popoverElement = hasTopClosestByClassName(protyle.element, "block__popover", true);
+        menu.element.setAttribute("data-from", popoverElement ? popoverElement.dataset.level + "popover" : "app");
+        const load = async () => {
+            info.disabled = true;
+            info.textContent = window.scribli.languages.loading;
+            const response = await fetchSyncPost("/api/block/getTreeStat", {
+                id: id || (protyle.block.showAll ? protyle.block.id : root)
+            }).catch(() => null);
+            if (!info.isConnected || !protyle.element.isConnected || protyle.block.rootID !== root) return;
+            if (response?.code !== 0 || !response.data?.stat) {
+                info.disabled = false;
+                info.classList.remove("b3-menu__item--readonly");
+                info.textContent = `${window.scribli.languages.documentStatsFailed} - ${window.scribli.languages.retry}`;
+                info.onclick = event => {
+                    event.stopPropagation();
+                    void load();
+                };
+                menu.resetPosition();
+                return;
+            }
+            if (protyle?.app?.plugins?.length) {
                 emitOpenMenu({
                     plugins: protyle.app.plugins,
                     type: "open-menu-breadcrumbmore",
@@ -511,17 +555,15 @@ ${padHTML}
                     separatorPosition: "top",
                 });
             }
-            window.scribli.menus.menu.append(new MenuItem({id: "separator_2", type: "separator"}).element);
-            window.scribli.menus.menu.append(new MenuItem({
-                id: "docInfo",
-                iconHTML: "",
-                type: "readonly",
-                label: `<div class="fn__flex">${window.scribli.languages.runeCount}<span class="fn__space fn__flex-1"></span>${response.data.stat.runeCount}</div><div class="fn__flex">${window.scribli.languages.wordCount}<span class="fn__space fn__flex-1"></span>${response.data.stat.wordCount}</div><div class="fn__flex">${window.scribli.languages.linkCount}<span class="fn__space fn__flex-1"></span>${response.data.stat.linkCount}</div><div class="fn__flex">${window.scribli.languages.imgCount}<span class="fn__space fn__flex-1"></span>${response.data.stat.imageCount}</div><div class="fn__flex">${window.scribli.languages.refCount}<span class="fn__space fn__flex-1"></span>${response.data.stat.refCount}</div><div class="fn__flex">${window.scribli.languages.blockCount}<span class="fn__space fn__flex-1"></span>${response.data.stat.blockCount}</div>`,
-            }).element);
-            window.scribli.menus.menu.popup(position);
-            const popoverElement = hasTopClosestByClassName(protyle.element, "block__popover", true);
-            window.scribli.menus.menu.element.setAttribute("data-from", popoverElement ? popoverElement.dataset.level + "popover" : "app");
-        });
+            const label = ["runeCount", "wordCount", "linkCount", "imageCount", "refCount", "blockCount"].map(key =>
+                `<div class="fn__flex">${window.scribli.languages[key === "imageCount" ? "imgCount" : key]}<span class="fn__space fn__flex-1"></span>${response.data.stat[key]}</div>`
+            ).join("");
+            info.remove();
+            menu.append(separator);
+            menu.append(new MenuItem({id: "docInfo", iconHTML: "", type: "readonly", label}).element);
+            menu.resetPosition();
+        };
+        void load();
     }
 
     public render(protyle: IProtyle, update = false, nodeElement?: Element | false) {
@@ -557,14 +599,21 @@ ${padHTML}
         if (id === this.id && !update) {
             protyle.breadcrumb.element.querySelectorAll(".protyle-breadcrumb__item--active").forEach(item => {
                 item.classList.remove("protyle-breadcrumb__item--active");
+                item.removeAttribute("aria-current");
             });
             const currentElement = protyle.breadcrumb.element.querySelector(`[data-node-id="${protyle.block.showAll ? protyle.block.id : protyle.block.parentID}"]`);
             if (currentElement) {
                 currentElement.classList.add("protyle-breadcrumb__item--active");
+                currentElement.setAttribute("aria-current", "location");
             }
             return;
         }
+        const version = ++this.pathVersion;
+        const root = protyle.block.rootID;
+        const current = () => this.pathVersion === version && root === protyle.block.rootID && this.element.isConnected;
         this.id = id;
+        this.element.inert = true;
+        this.element.setAttribute("aria-busy", "true");
         const excludeTypes: string[] = [];
         if (this.element.parentElement?.parentElement && this.element.parentElement.parentElement.classList.contains("card__block")) {
             excludeTypes.push("NodeTextMark-mark");
@@ -573,7 +622,9 @@ ${padHTML}
         if (isEncryptedBox(protyle.notebookId)) {
             breadcrumbParam.notebook = protyle.notebookId;
         }
-        fetchPost("/api/block/getBlockBreadcrumb", breadcrumbParam, (response) => {
+        void fetchSyncPost("/api/block/getBlockBreadcrumb", breadcrumbParam, undefined, true).then(response => {
+            if (!current()) return;
+            if (response.code || !Array.isArray(response.data)) throw new Error(response.msg);
             let html = "";
             response.data.forEach((item: IBreadcrumb, index: number) => {
                 let isCurrent = false;
@@ -597,7 +648,27 @@ ${padHTML}
                 }
             });
             this.element.innerHTML = html;
+            const items = this.element.querySelectorAll<HTMLElement>(".protyle-breadcrumb__item");
+            items.forEach((item, index) => {
+                item.setAttribute("role", "button");
+                item.tabIndex = index === items.length - 1 ? 0 : -1;
+                if (!item.textContent.trim()) item.setAttribute("aria-label", index ? window.scribli.languages.paragraph : window.scribli.languages.doc);
+                if (item.classList.contains("protyle-breadcrumb__item--active")) item.setAttribute("aria-current", "location");
+            });
             improveBreadcrumbAppearance(this.element.parentElement);
+        }).catch(() => {
+            if (!current()) return;
+            const retry = document.createElement("button");
+            retry.className = "block__icon block__icon--show ariaLabel";
+            retry.setAttribute("aria-label", `${window.scribli.languages.breadcrumb}: ${window.scribli.languages.retry}`);
+            retry.innerHTML = '<svg><use xlink:href="#iconRefresh"></use></svg>';
+            retry.onclick = () => this.render(protyle, true, blockElement.isConnected ? blockElement : undefined);
+            this.element.replaceChildren(retry);
+        }).finally(() => {
+            if (version === this.pathVersion) {
+                this.element.inert = false;
+                this.element.removeAttribute("aria-busy");
+            }
         });
     }
 

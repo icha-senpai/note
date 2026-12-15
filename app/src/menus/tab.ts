@@ -19,16 +19,14 @@ const closeMenu = (tab: Tab) => {
     const unmodifiedTabs: Tab[] = [];
     const leftTabs: Tab[] = [];
     const rightTabs: Tab[] = [];
-    let midIndex = -1;
+    const midIndex = tab.parent.children.indexOf(tab);
     tab.parent.children.forEach((item: Tab, index: number) => {
+        if (item.headElement.classList.contains("item--pin")) return;
         const editor = item.model as Editor;
         if (!editor || (editor.editor?.protyle && !editor.editor?.protyle.updated)) {
             unmodifiedTabs.push(item);
         }
-        if (item.id === tab.id) {
-            midIndex = index;
-        }
-        if (midIndex === -1) {
+        if (index < midIndex) {
             leftTabs.push(item);
         } else if (index > midIndex) {
             rightTabs.push(item);
@@ -45,22 +43,26 @@ const closeMenu = (tab: Tab) => {
         }
     }).element);
     if (tab.parent.children.length > 1) {
-        window.scribli.menus.menu.append(new MenuItem({
-            id: "closeOthers",
-            label: window.scribli.languages.closeOthers,
-            accelerator: window.scribli.config.keymap.general.closeOthers.custom,
-            click() {
-                closeTabByType(tab, "closeOthers");
-            }
-        }).element);
-        window.scribli.menus.menu.append(new MenuItem({
-            id: "closeAll",
-            label: window.scribli.languages.closeAll,
-            accelerator: window.scribli.config.keymap.general.closeAll.custom,
-            click() {
-                closeTabByType(tab, "closeAll");
-            }
-        }).element);
+        if (leftTabs.length || rightTabs.length) {
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "closeOthers",
+                label: window.scribli.languages.closeOthers,
+                accelerator: window.scribli.config.keymap.general.closeOthers.custom,
+                click() {
+                    closeTabByType(tab, "closeOthers");
+                }
+            }).element);
+        }
+        if (leftTabs.length || rightTabs.length || !tab.headElement.classList.contains("item--pin")) {
+            window.scribli.menus.menu.append(new MenuItem({
+                id: "closeAll",
+                label: window.scribli.languages.closeAll,
+                accelerator: window.scribli.config.keymap.general.closeAll.custom,
+                click() {
+                    closeTabByType(tab, "closeAll");
+                }
+            }).element);
+        }
         if (unmodifiedTabs.length > 0) {
             window.scribli.menus.menu.append(new MenuItem({
                 id: "closeUnmodified",

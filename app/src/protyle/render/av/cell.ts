@@ -495,12 +495,10 @@ export const popTextCell = (protyle: IProtyle, cellElements: HTMLElement[], type
         style = `style='height: ${height}px;width:${Math.max(cellRect.width, 25)}px;left: ${cellRect.left}px;${style}'`;
     }
 
-    if (["text", "email", "phone", "block", "template"].includes(type)) {
+    if (["text", "email", "phone", "block", "template", "url"].includes(type)) {
         html = `<textarea ${style} spellcheck="false" class="b3-text-field"></textarea>`;
-    } else if (type === "url") {
-        html = `<textarea ${style} spellcheck="false" class="b3-text-field">${cellElements[0].firstElementChild.getAttribute("data-href")}</textarea>`;
     } else if (type === "number") {
-        html = `<input type="number" spellcheck="false" value="${cellElements[0].firstElementChild.getAttribute("data-content")}" ${style} class="b3-text-field">`;
+        html = `<input type="number" step="any" spellcheck="false" value="${cellElements[0].firstElementChild.getAttribute("data-content")}" ${style} class="b3-text-field">`;
     } else {
         if (["select", "mSelect"].includes(type)) {
             if (blockElement.getAttribute("data-rendering") === "true") {
@@ -537,8 +535,20 @@ export const popTextCell = (protyle: IProtyle, cellElements: HTMLElement[], type
 </div>`);
     const avMaskElement = document.querySelector(".av__mask");
     const inputElement = avMaskElement.querySelector(".b3-text-field") as HTMLInputElement;
+    const commit = () => {
+        if (type === "number" && !inputElement.reportValidity()) {
+            inputElement.focus();
+            return false;
+        }
+        updateCellValueByInput(protyle, type, blockElement, cellElements);
+        return true;
+    };
     if (inputElement) {
-        if (["text", "email", "phone", "block", "template"].includes(type)) {
+        const header = blockElement.querySelector(`.av__row--header [data-col-id="${getColId(cellElements[0], viewType)}"]`);
+        inputElement.setAttribute("aria-label", header?.textContent.trim() || window.scribli.languages.editCell);
+        if (type === "url") {
+            inputElement.value = cellElements[0].firstElementChild.getAttribute("data-href") || "";
+        } else if (["text", "email", "phone", "block", "template"].includes(type)) {
             inputElement.value = cellElements[0].querySelector(".av__celltext")?.textContent || "";
         }
         inputElement.select();
@@ -595,10 +605,16 @@ export const popTextCell = (protyle: IProtyle, cellElements: HTMLElement[], type
             if (electronUndo(event)) {
                 return;
             }
-            if (event.key === "Escape" || event.key === "Tab" ||
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                avMaskElement.remove();
+                finishCellEdit(blockElement, cellElements);
+                return;
+            }
+            if (event.key === "Tab" ||
                 (event.key === "Enter" && !event.shiftKey && isNotCtrl(event))) {
-                updateCellValueByInput(protyle, type, blockElement, cellElements);
-                if (event.key === "Tab") {
+                if (commit() && event.key === "Tab") {
                     protyle.wysiwyg.element.dispatchEvent(new KeyboardEvent("keydown", {
                         shiftKey: event.shiftKey,
                         ctrlKey: event.ctrlKey,
@@ -617,8 +633,7 @@ export const popTextCell = (protyle: IProtyle, cellElements: HTMLElement[], type
     const removeAvMask = (event: Event) => {
         if ((event.target as HTMLElement).classList.contains("av__mask")
             && document.activeElement.tagName !== "TEXTAREA" && document.activeElement.tagName !== "INPUT") {
-            updateCellValueByInput(protyle, type, blockElement, cellElements);
-            avMaskElement?.remove();
+            commit();
         }
     };
     avMaskElement.addEventListener("click", (event) => {
@@ -674,8 +689,13 @@ const updateCellValueByInput = (protyle: IProtyle, type: TAVCol, blockElement: H
             checked: cellElements[0].querySelector("use").getAttribute("xlink:href") === "#iconUncheck"
         } : (avMaskElement.querySelector(".b3-text-field") as HTMLInputElement).value, cellElements);
     }
-    if (viewType === "table" &&
-        cellElements[0] &&
+    avMaskElement?.remove();
+    finishCellEdit(blockElement, cellElements);
+};
+
+const finishCellEdit = (blockElement: HTMLElement, cellElements: HTMLElement[]) => {
+    if (blockElement.dataset.avType === "table" &&
+        cellElements[0]?.isConnected &&
         !hasClosestByClassName(cellElements[0], "custom-attr")) {
         cellElements[0].classList.add("av__cell--select");
         addDragFill(cellElements[0]);
@@ -683,9 +703,6 @@ const updateCellValueByInput = (protyle: IProtyle, type: TAVCol, blockElement: H
     if (!document.querySelector(".b3-dialog")) {
         focusBlock(blockElement);
     }
-    document.querySelectorAll(".av__mask").forEach((item) => {
-        item.remove();
-    });
 };
 
 export const updateCellsValue = async (protyle: IProtyle, nodeElement: HTMLElement, value?: any,
@@ -955,7 +972,9 @@ export const renderCell = (cellValue: IAVCellValue, rowIndex = 0, showIcon = tru
         }
         text += `<span class="av__row-actions"><button class="av__row-action ariaLabel" type="button" data-position="4north" aria-label="${window.scribli.languages.openBy}" data-type="av-row-open"><svg><use xlink:href="#iconOpen"></use></svg></button><button class="av__row-action ariaLabel" type="button" data-position="4north" aria-label="${window.scribli.languages.more}" data-type="av-row-more"><svg><use xlink:href="#iconMore"></use></svg></button></span>`;
     } else if (cellValue.type === "number") {
-        text = `<span class="av__celltext" data-content="${cellValue?.number.isNotEmpty ? cellValue?.number.content : ""}">${cellValue?.number.formattedContent || cellValue?.number.content || ""}</span>`;
+        const number = cellValue.number;
+        const content = number.isNotEmpty ? number.content : "";
+        text = `<span class="av__celltext" data-content="${content}">${number.formattedContent || content}</span>`;
     } else if (cellValue.type === "mSelect" || cellValue.type === "select") {
         cellValue?.mSelect?.forEach((item, index) => {
             if (cellValue.type === "select" && index > 0) {

@@ -237,7 +237,18 @@ func setAttrViewGroup(c *gin.Context) {
 		return
 	}
 
-	err = model.SetAttributeViewGroup(avID, blockID, group)
+	viewID, _ := arg["expectedViewID"].(string)
+	var expected *av.ViewGroup
+	if viewID != "" && arg["expectedGroup"] != nil {
+		raw, marshalErr := gulu.JSON.MarshalJSON(arg["expectedGroup"])
+		expected = &av.ViewGroup{}
+		if marshalErr != nil || gulu.JSON.UnmarshalJSON(raw, expected) != nil {
+			ret.Code, ret.Msg = -1, av.ErrDatabaseChanged.Error()
+			c.JSON(http.StatusOK, ret)
+			return
+		}
+	}
+	err = model.SetAttributeViewGroupIfCurrent(avID, blockID, group, viewID, expected)
 	if err != nil {
 		ret.Code = -1
 		ret.Msg = err.Error()
@@ -246,7 +257,8 @@ func setAttrViewGroup(c *gin.Context) {
 		return
 	}
 
-	ret = renderAttrView(blockID, avID, "", "", 1, -1, nil, false, false, "", "")
+	query, _ := arg["query"].(string)
+	ret = renderAttrView(blockID, avID, viewID, query, 1, -1, nil, false, false, "", "")
 	if ret.Code == 0 && model.IsReadOnlyRoleContext(c) {
 		publishAccess := model.GetPublishAccess()
 		retDataMap := ret.Data.(map[string]any)

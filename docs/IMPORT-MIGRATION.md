@@ -1,5 +1,7 @@
 # Importing into Scribli
 
+See [pending migration work](PENDING-MIGRATION-WORK.md) for deferred improvements, distinct from the features described here.
+
 **Study prompts:** In a heading card's review screen, choose **Edit answer and hints** to change the expected response or add hints, one per line. Leave both fields empty to clear the prompt. These edits apply to all decks using that heading, not to the document body or review history. If the document changes while editing, the draft stays open. **Reload saved prompt** replaces that draft with the current saved values.
 
 Use **Data migration** for a notebook or an exported file. For a database in an existing notebook, use **Import as new database** in the notebook or document menu. To add to an existing table, choose **Import CSV / TSV, Excel or JSON** in database settings. Imports use local files and do not sign in to the originating service.

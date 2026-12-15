@@ -432,7 +432,7 @@ func InitConf() {
 
 	docxTemplate := util.RemoveInvalid(Conf.Export.DocxTemplate)
 	if "" != docxTemplate {
-		params := util.RemoveInvalid(Conf.Export.PandocParams)
+		params := cleanPandocParams(Conf.Export.PandocParams)
 		if gulu.File.IsExist(docxTemplate) && !strings.Contains(params, "--reference-doc") && !Conf.System.IsMicrosoftStore {
 			if !strings.HasPrefix(docxTemplate, "\"") {
 				docxTemplate = "\"" + docxTemplate + "\""
@@ -1270,12 +1270,21 @@ func init() {
 	subscribeConfEvents()
 }
 
+// Strip invisible characters without joining options typed on separate lines.
+func cleanPandocParams(params string) string {
+	lines := strings.Split(util.ReplaceNewline(params, "\n"), "\n")
+	for i, line := range lines {
+		lines[i] = util.RemoveInvalid(strings.ReplaceAll(line, "\t", " "))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func subscribeConfEvents() {
 	eventbus.Subscribe(util.EvtConfPandocInitialized, func() {
 		logging.LogInfof("pandoc initialized, set pandoc bin to [%s]", util.PandocBinPath)
 		Conf.Export.PandocBin = util.PandocBinPath
 
-		params := util.RemoveInvalid(Conf.Export.PandocParams)
+		params := cleanPandocParams(Conf.Export.PandocParams)
 		if !strings.Contains(params, "--reference-doc") && "" != util.PandocTemplatePath && !Conf.System.IsMicrosoftStore {
 			params += " --reference-doc"
 			params += " \"" + util.PandocTemplatePath + "\""

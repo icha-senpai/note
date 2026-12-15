@@ -2,6 +2,7 @@ package dejavu
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -21,6 +22,25 @@ func phaseCIndex(t *testing.T, repo *Repo, number int, created time.Time, files 
 		t.Fatal(err)
 	}
 	return index
+}
+
+func TestPhaseCBrowseBeforeFirstSnapshot(t *testing.T) {
+	repo := phaseARepo(t)
+	if logs, pages, total, err := repo.GetIndexLogs(1, 32); err != nil || len(logs)+pages+total != 0 {
+		t.Fatal("expected an empty snapshot list", logs, pages, total, err)
+	}
+	if files, _, total, pages, err := repo.SearchFile("notes", 1, 32); err != nil || len(files)+pages+total != 0 {
+		t.Fatal("expected an empty file search", files, pages, total, err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo.Path, "refs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo.Path, "refs", "latest"), []byte(strings.Repeat("a", 40)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := repo.GetIndexLogs(1, 32); !errors.Is(err, ErrRepoFatal) {
+		t.Fatal("missing index for existing snapshots must not look empty", err)
+	}
 }
 
 func TestPhaseCBrowseFilteringPaging(t *testing.T) {

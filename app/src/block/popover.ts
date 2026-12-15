@@ -14,9 +14,11 @@ import {Tab} from "../layout/Tab";
 
 let popoverTargetElement: HTMLElement;
 let tooltipAbortController: AbortController | null = null;
+let timeoutHide: number;
+export const cancelPendingPopoverHide = () => window.clearTimeout(timeoutHide);
+
 export const initBlockPopover = (app: App) => {
     let timeout: number;
-    let timeoutHide: number;
     document.addEventListener("mouseover", (event: MouseEvent & { target: HTMLElement, path: HTMLElement[] }) => {
         if (!window.scribli.config || !window.scribli.menus ||
             window.scribli.dragElement || document.onmousemove) {

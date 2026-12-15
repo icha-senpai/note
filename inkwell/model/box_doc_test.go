@@ -26,6 +26,33 @@ import (
 	"github.com/icha-senpai/note/inkwell/util"
 )
 
+func TestSetBoxIconPreservesUnreadableSettings(t *testing.T) {
+	original := util.DataDir
+	util.DataDir = t.TempDir()
+	t.Cleanup(func() { util.DataDir = original })
+	const id = "20260716120000-abcdefg"
+	name := filepath.Join(util.DataDir, id, ".scribli", "conf.json")
+	if err := SetBoxIcon(id, "1f433"); err == nil {
+		t.Fatal("missing notebook accepted an icon")
+	}
+	if _, err := os.Stat(name); !os.IsNotExist(err) {
+		t.Fatalf("unexpected notebook settings: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const truncated = `{"name":"Coast","icon":"1f310",`
+	if err := os.WriteFile(name, []byte(truncated), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetBoxIcon(id, "1f433"); err == nil {
+		t.Fatal("malformed settings accepted an icon")
+	}
+	if got, err := os.ReadFile(name); err != nil || string(got) != truncated {
+		t.Fatalf("settings changed: %q, %v", got, err)
+	}
+}
+
 func TestBoxDocMetadataMatchesBoxID(t *testing.T) {
 	originalDataDir := util.DataDir
 	util.DataDir = t.TempDir()

@@ -225,6 +225,12 @@ const focusStack = async (app: App, stack: IBackStack) => {
     }
 };
 
+const setNavigationEnabled = (id: "barForward" | "barBack", enabled: boolean) => {
+    const button = document.getElementById(id);
+    button?.toggleAttribute("disabled", !enabled);
+    button?.classList.toggle("toolbar__item--disabled", !enabled);
+};
+
 export const goBack = async (app: App) => {
     if (window.scribli.backStack.length === 0) {
         if (forwardStack.length > 0) {
@@ -232,7 +238,7 @@ export const goBack = async (app: App) => {
         }
         return;
     }
-    document.querySelector("#barForward")?.classList.remove("toolbar__item--disabled");
+    setNavigationEnabled("barForward", true);
     if (!previousIsBack &&
         document.contains(window.scribli.backStack[window.scribli.backStack.length - 1].protyle.element)) {
         forwardStack.push(window.scribli.backStack.pop());
@@ -249,7 +255,7 @@ export const goBack = async (app: App) => {
     }
     previousIsBack = true;
     if (window.scribli.backStack.length === 0) {
-        document.querySelector("#barBack")?.classList.add("toolbar__item--disabled");
+        setNavigationEnabled("barBack", false);
     }
 };
 
@@ -260,7 +266,7 @@ export const goForward = async (app: App) => {
         }
         return;
     }
-    document.querySelector("#barBack")?.classList.remove("toolbar__item--disabled");
+    setNavigationEnabled("barBack", true);
     if (previousIsBack) {
         window.scribli.backStack.push(forwardStack.pop());
     }
@@ -277,7 +283,7 @@ export const goForward = async (app: App) => {
     }
     previousIsBack = false;
     if (forwardStack.length === 0) {
-        document.querySelector("#barForward")?.classList.add("toolbar__item--disabled");
+        setNavigationEnabled("barForward", false);
     }
 };
 
@@ -311,7 +317,7 @@ export const pushBack = (protyle: IProtyle, range?: Range, blockElement?: Elemen
                     window.scribli.backStack.push(forwardStack.pop());
                 }
                 forwardStack = [];
-                document.querySelector("#barForward")?.classList.add("toolbar__item--disabled");
+                setNavigationEnabled("barForward", false);
             }
             window.scribli.backStack.push({
                 position,
@@ -325,7 +331,7 @@ export const pushBack = (protyle: IProtyle, range?: Range, blockElement?: Elemen
             previousIsBack = false;
         }
         if (window.scribli.backStack.length > 1) {
-            document.querySelector("#barBack")?.classList.remove("toolbar__item--disabled");
+            setNavigationEnabled("barBack", true);
         }
     }
 };

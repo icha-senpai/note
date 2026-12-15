@@ -1,7 +1,6 @@
 import {hasClosestBlock} from "../util/hasClosest";
 import {getSelectionOffset} from "../util/selection";
-import {fetchPost} from "../../util/fetch";
-import {onGet} from "../util/onGet";
+import {loadDocument, onGet} from "../util/onGet";
 import {Constants} from "../../constants";
 import {setStorageVal} from "../util/compatibility";
 import {isSupportCSSHL} from "../render/searchMarkRender";
@@ -89,7 +88,7 @@ export const getDocByScroll = (options: {
         if (isEncryptedBox(options.protyle.notebookId)) {
             getDocParam.notebook = options.protyle.notebookId;
         }
-        fetchPost("/api/filetree/getDoc", getDocParam, response => {
+        loadDocument(options.protyle, "/api/filetree/getDoc", getDocParam, response => {
             if (response.code === 1) {
                 const getDocParam: Record<string, any> = {
                     id: options.scrollAttr.rootId || options.mergedOptions?.blockId || options.protyle.block?.rootID || options.scrollAttr.startId,
@@ -102,7 +101,7 @@ export const getDocByScroll = (options: {
                 if (isEncryptedBox(options.protyle.notebookId)) {
                     getDocParam.notebook = options.protyle.notebookId;
                 }
-                fetchPost("/api/filetree/getDoc", getDocParam, response => {
+                loadDocument(options.protyle, "/api/filetree/getDoc", getDocParam, response => {
                     onGet({
                         scrollPosition: options.mergedOptions?.scrollPosition,
                         data: response,
@@ -145,7 +144,7 @@ export const getDocByScroll = (options: {
     if (isEncryptedBox(options.protyle.notebookId)) {
         getDocParam.notebook = options.protyle.notebookId;
     }
-    fetchPost("/api/filetree/getDoc", getDocParam, response => {
+    loadDocument(options.protyle, "/api/filetree/getDoc", getDocParam, response => {
         onGet({
             scrollPosition: options.mergedOptions?.scrollPosition,
             data: response,

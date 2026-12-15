@@ -6,11 +6,14 @@ import {hasClosestByClassName} from "./hasClosest";
 import {preventScroll} from "../scroll/preventScroll";
 import {isSupportCSSHL, searchMarkRender} from "../render/searchMarkRender";
 import {restoreLuteMarkdownSyntax} from "./paste";
+import {hasPausedWrites} from "./transactionQueue";
 
-export const reloadProtyle = (protyle: IProtyle, focus: boolean, updateReadonly?: boolean) => {
+export const reloadProtyle = (protyle: IProtyle, focus: boolean, updateReadonly?: boolean, afterReload?: () => void) => {
+    if (hasPausedWrites(protyle) && !afterReload) return;
     if (!protyle.preview.element.classList.contains("fn__none")) {
         protyle.preview.render(protyle);
         removeLoading(protyle);
+        afterReload?.();
         return;
     }
     if (window.scribli.config.editor.displayBookmarkIcon) {
@@ -51,6 +54,7 @@ export const reloadProtyle = (protyle: IProtyle, focus: boolean, updateReadonly?
             }, response => {
                 protyle.options.backlinkData = isMention ? response.data.backmentions : response.data.backlinks;
                 renderBacklink(protyle, protyle.options.backlinkData);
+                afterReload?.();
                 searchMarkRender(protyle, response.data.keywords);
             });
         }
@@ -59,9 +63,11 @@ export const reloadProtyle = (protyle: IProtyle, focus: boolean, updateReadonly?
         getDocByScroll({
             protyle,
             focus,
-            scrollAttr: saveScroll(protyle, true) as IScrollAttr,
+            // Optimistic moves can leave both visible boundary IDs in the wrong note.
+            scrollAttr: afterReload ? undefined : saveScroll(protyle, true) as IScrollAttr,
             updateReadonly,
             cb(keys) {
+                afterReload?.();
                 if (protyle.query?.key) {
                     searchMarkRender(protyle, keys, protyle.highlight.rangeIndex);
                 }

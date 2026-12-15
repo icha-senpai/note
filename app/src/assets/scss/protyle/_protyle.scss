@@ -199,6 +199,37 @@
 }
 
 .protyle-breadcrumb {
+  container: document-header / inline-size;
+
+  [data-type="exit-focus"] svg {
+    display: none;
+  }
+
+  @container document-header (max-width: 240px) {
+    > .block__icon {
+      margin-left: 2px;
+    }
+
+    > .protyle-breadcrumb__space {
+      min-width: 0;
+    }
+
+    > .protyle-breadcrumb__bar {
+      flex-wrap: nowrap;
+      min-width: 0;
+    }
+
+    [data-type="exit-focus"] {
+      span { display: none; }
+      svg {
+        display: block;
+        width: 16px;
+        height: 16px;
+        padding: 4px 0;
+        color: currentColor;
+      }
+    }
+  }
   display: flex;
   padding: 0 8px;
   background-color: var(--b3-theme-background);
@@ -235,6 +266,10 @@
     transition: var(--b3-transition);
     overflow: auto;
     min-height: 30px;
+
+    &[aria-busy="true"] {
+      opacity: .5;
+    }
 
     &::-webkit-scrollbar {
       display: none;
@@ -305,7 +340,12 @@
     box-sizing: inherit;
 
     &.b3-tooltips svg {
-      margin-right: 0;
+        margin-right: 0;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--b3-theme-primary);
+      outline-offset: -2px;
     }
 
     svg {
@@ -325,6 +365,19 @@
       background-color: var(--b3-list-hover);
     }
   }
+}
+
+.protyle-save-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--b3-theme-background-light);
+  color: var(--b3-theme-on-background);
+
+  span { flex: 1 1 220px; }
+  button[hidden] { display: none; }
 }
 
 .protyle-content {
@@ -464,7 +517,8 @@
   }
 }
 
-.protyle-top:hover .protyle-background--enable {
+.protyle-top:hover .protyle-background--enable,
+.protyle-background--enable:focus-within {
   .protyle-background__action,
   .protyle-background__img .protyle-icons {
     opacity: .86;
@@ -547,6 +601,13 @@
       position: absolute;
       top: 8px;
       right: 8px;
+      max-width: calc(100% - 16px);
+      flex-wrap: wrap;
+
+      [role="button"]:focus-visible {
+        outline: 2px solid var(--b3-theme-primary);
+        outline-offset: -2px;
+      }
 
       &:nth-child(3) {
         left: 50%;
@@ -560,6 +621,16 @@
 }
 
 .protyle-title {
+  container: document-title / inline-size;
+
+  @container document-title (max-width: 320px) {
+    > .protyle-title__input {
+      font-size: clamp(1.125em, 9cqi, 1.625em);
+      line-height: 1.3;
+      overflow-wrap: anywhere;
+      word-break: normal;
+    }
+  }
   margin: 34px 16px 0 24px;
   position: relative;
   font-size: var(--b3-font-size-editor);
@@ -580,6 +651,12 @@
     left: -22px;
     top: 50%;
     opacity: 0;
+    border: 0;
+    background: transparent;
+    &:focus-visible {
+      opacity: 1;
+      outline: 2px solid var(--b3-theme-primary);
+    }
     margin: -17px 0 0 0;
     padding: 9px 3px 9px 3px;
     transition: var(--b3-transition);

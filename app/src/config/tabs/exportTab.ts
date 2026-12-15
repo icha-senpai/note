@@ -159,6 +159,12 @@ const registerExportPandocGroup = (tab: SettingTabBuilder) => {
         title: window.scribli.languages.export25,
         desc: window.scribli.languages.export26,
         mode: "textarea",
+        save: value => exportConfigApi.patch("export.pandocParams", value, data => {
+            const input = document.querySelector<HTMLTextAreaElement>('.config__panel textarea[id="export.pandocParams"]');
+            if (input && input.value === value && document.activeElement !== input) {
+                input.value = data.pandocParams;
+            }
+        }),
     });
 };
 

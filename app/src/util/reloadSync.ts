@@ -6,7 +6,6 @@ import {getDocDisplayName, isEncryptedBox, setNoteBook} from "./pathName";
 import {getAllModels} from "../layout/getAll";
 import {setStorageVal} from "../protyle/util/compatibility";
 import type {Tab} from "../layout/Tab";
-import {setTitle} from "./processTitle";
 
 export const reloadSync = (
     app: App,
@@ -43,8 +42,10 @@ export const reloadSync = (
                 docInfoParam.notebook = item.editor.protyle.notebookId;
             }
             fetchPost("/api/block/getDocInfo", docInfoParam, (response) => {
+                if (!item.editor.protyle.element.isConnected || item.editor.protyle.block.rootID !== docInfoParam.id) return;
                 item.editor.protyle.wysiwyg.renderCustom(response.data.ial);
-                item.editor.reload(false, updateReadonly);
+                const focused = onlyUpdateDoc && item.editor.protyle.wysiwyg.element.contains(document.activeElement);
+                item.editor.reload(focused, updateReadonly);
                 updateTitle(item.editor.protyle.block.rootID, item.parent, item.editor.protyle);
             });
         } else if (data.removeRootIDs.includes(item.editor.protyle.block.rootID)) {
@@ -82,7 +83,7 @@ export const reloadSync = (
                 outlineParam.notebook = notebookId;
             }
             fetchPost("/api/outline/getDocOutline", outlineParam, response => {
-                item.update(response);
+                if (item.blockId === outlineParam.id) item.update(response);
             });
             if (item.type === "local") {
                 updateTitle(item.blockId, item.parent);

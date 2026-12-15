@@ -3,7 +3,7 @@ import {Model} from "../Model";
 import {Tree} from "../../util/Tree";
 import {setPanelFocus} from "../util";
 import {getDockByType} from "../tabUtil";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict} from "../../util/fetch";
 import {Constants} from "../../constants";
 import {updateHotkeyAfterTip} from "../../protyle/util/compatibility";
 import {openFileById} from "../../editor/util";
@@ -13,6 +13,7 @@ import {App} from "../../index";
 import {isSupportCSSHL, searchMarkRender} from "../../protyle/render/searchMarkRender";
 import {getDocDisplayName, isEncryptedBox} from "../../util/pathName";
 import {getAllModels} from "../getAll";
+import {refreshDock} from "./refreshTree";
 
 export class Backlink extends Model {
     public element: HTMLElement;
@@ -24,6 +25,7 @@ export class Backlink extends Model {
     private notebookId: string;
     public mTree: Tree;
     public editors: Protyle[] = [];
+    private pendingPreviews = new WeakMap<HTMLElement, symbol>();
     public status: {
         [key: string]: {
             sort: number,
@@ -105,7 +107,8 @@ export class Backlink extends Model {
 <div class="backlinkMList fn__flex-1"></div>`;
 
         this.inputsElement = this.element.querySelectorAll("input");
-        this.inputsElement.forEach((item) => {
+        this.inputsElement.forEach((item, index) => {
+            item.setAttribute("aria-label", index ? window.scribli.languages.mentions : window.scribli.languages.backlinks);
             item.addEventListener("blur", (event: KeyboardEvent) => {
                 const inputElement = event.target as HTMLInputElement;
                 inputElement.classList.add("fn__none");
@@ -119,8 +122,14 @@ export class Backlink extends Model {
                 }
             });
             item.addEventListener("keydown", (event: KeyboardEvent) => {
-                if (!event.isComposing && event.key === "Enter") {
+                if (event.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.key === "Enter") {
                     this.searchBacklinks();
+                } else {
+                    item.value = item.dataset.applied || "";
+                    (item.nextElementSibling as HTMLElement).focus();
                 }
             });
         });
@@ -224,12 +233,7 @@ export class Backlink extends Model {
             });
         });
         this.element.querySelector('[data-type="collapse"]').addEventListener("click", () => {
-            this.tree.element.querySelectorAll(".protyle").forEach(item => {
-                item.classList.add("fn__none");
-            });
-            this.tree.element.querySelectorAll(".b3-list-item__arrow").forEach(item => {
-                item.classList.remove("b3-list-item__arrow--open");
-            });
+            this.collapsePreviews(this.tree);
         });
         this.element.querySelector('[data-type="expand"]').addEventListener("click", () => {
             Array.from(this.tree.element.firstElementChild.children).forEach((item: HTMLElement) => {
@@ -259,12 +263,7 @@ export class Backlink extends Model {
                             event.stopPropagation();
                             break;
                         case "mCollapse":
-                            this.mTree.element.querySelectorAll(".protyle").forEach(item => {
-                                item.classList.add("fn__none");
-                            });
-                            this.mTree.element.querySelectorAll(".b3-list-item__arrow").forEach(item => {
-                                item.classList.remove("b3-list-item__arrow--open");
-                            });
+                            this.collapsePreviews(this.mTree);
                             event.stopPropagation();
                             break;
                         case "min":
@@ -444,6 +443,14 @@ export class Backlink extends Model {
         }).element);
     }
 
+    private collapsePreviews(tree: Tree) {
+        tree.element.querySelectorAll<HTMLElement>(":scope > ul > li[data-node-id]").forEach(row => {
+            this.pendingPreviews.delete(row);
+            row.querySelector(".b3-list-item__arrow")?.removeAttribute("disabled");
+            if (row.querySelector(".b3-list-item__arrow--open")) this.toggleItem(row, tree === this.mTree);
+        });
+    }
+
     private toggleItem(liElement: HTMLElement, isMention: boolean) {
         const svgElement = liElement.firstElementChild?.firstElementChild;
         if (!svgElement || svgElement.getAttribute("disabled")) {
@@ -463,14 +470,17 @@ export class Backlink extends Model {
             });
             svgElement.removeAttribute("disabled");
         } else {
-            const keyword = isMention ? this.inputsElement[1].value : this.inputsElement[0].value;
-            fetchPost(isMention ? "/api/ref/getBackmentionDoc" : "/api/ref/getBacklinkDoc", {
-                defID: this.blockId,
+            const keyword = this.inputsElement[isMention ? 1 : 0].dataset.applied || "";
+            const defID = this.blockId;
+            const request = Symbol();
+            this.pendingPreviews.set(liElement, request);
+            void fetchPostStrict(isMention ? "/api/ref/getBackmentionDoc" : "/api/ref/getBacklinkDoc", {
+                defID,
                 refTreeID: docId,
                 highlight: !isSupportCSSHL(),
                 keyword,
             }, (response) => {
-                svgElement.removeAttribute("disabled");
+                if (this.pendingPreviews.get(liElement) !== request || !liElement.isConnected || defID !== this.blockId) return;
                 svgElement.classList.add("b3-list-item__arrow--open");
                 const editorElement = document.createElement("div");
                 editorElement.style.minHeight = "auto";
@@ -493,30 +503,43 @@ export class Backlink extends Model {
                 editor.protyle.notebookId = liElement.getAttribute("data-notebook-id");
                 searchMarkRender(editor.protyle, response.data.keywords);
                 this.editors.push(editor);
+            }).catch(() => {
+                // The request already reported the error. Leave the row available for another attempt.
+            }).finally(() => {
+                if (this.pendingPreviews.get(liElement) === request) {
+                    this.pendingPreviews.delete(liElement);
+                    svgElement.removeAttribute("disabled");
+                }
             });
         }
     }
 
+    public switchDocument(blockId: string, notebookId: string) {
+        if (this.blockId) this.saveStatus();
+        this.collapsePreviews(this.tree);
+        this.collapsePreviews(this.mTree);
+        this.tree.updateData([]);
+        this.mTree.updateData([]);
+        this.element.querySelectorAll(".listCount, .listMCount").forEach(count => count.classList.add("fn__none"));
+        this.blockId = blockId;
+        this.notebookId = notebookId;
+        this.tree.element.previousElementSibling.querySelector('[data-type="sort"]').setAttribute("data-sort",
+            String(this.status[blockId]?.sort ?? window.scribli.config.editor.backlinkSort));
+        this.mTree.element.previousElementSibling.querySelector('[data-type="mSort"]').setAttribute("data-sort",
+            String(this.status[blockId]?.mSort ?? window.scribli.config.editor.backmentionSort));
+        this.searchBacklinks(true);
+    }
+
     public refresh() {
-        const element = this.element.querySelector('.block__icon[data-type="refresh"] svg');
-        if (!this.blockId || element.classList.contains("fn__rotate")) {
-            return;
-        }
-        element.classList.add("fn__rotate");
-        fetchPost("/api/ref/refreshBacklink", {
+        if (!this.blockId) return;
+        refreshDock(this.element, "/api/ref/refreshBacklink", {
             id: this.blockId,
         }, () => {
-            element.classList.remove("fn__rotate");
             this.searchBacklinks();
-        });
+        }, () => this.refresh());
     }
 
     private searchBacklinks(init = false) {
-        const element = this.element.querySelector('.block__icon[data-type="refresh"] svg');
-        if (element.classList.contains("fn__rotate")) {
-            return;
-        }
-        element.classList.add("fn__rotate");
         let notebookId = this.notebookId;
         if (!notebookId && this.rootId) {
             getAllModels().editor.some(item => {
@@ -536,12 +559,13 @@ export class Backlink extends Model {
         if (isEncryptedBox(notebookId)) {
             param.notebook = notebookId;
         }
-        fetchPost("/api/ref/getBacklink2", param, response => {
+        refreshDock(this.element, "/api/ref/getBacklink2", param, response => {
+            if (this.blockId !== param.id) return;
             if (!init) {
                 this.saveStatus();
             }
             this.render(response.data);
-        });
+        }, () => this.searchBacklinks(init));
     }
 
     public saveStatus() {
@@ -600,10 +624,9 @@ export class Backlink extends Model {
             item.destroy();
         });
         this.editors = [];
-        this.element.querySelector('.block__icon[data-type="refresh"] svg').classList.remove("fn__rotate");
         this.notebookId = data.box;
-        this.inputsElement[0].value = data.k;
-        this.inputsElement[1].value = data.mk;
+        this.inputsElement[0].dataset.applied = data.k || "";
+        this.inputsElement[1].dataset.applied = data.mk || "";
         this.tree.updateData(data.backlinks);
         this.mTree.updateData(data.backmentions);
 

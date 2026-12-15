@@ -1,6 +1,7 @@
 import {transaction} from "../../wysiwyg/transaction";
 import {openDatabaseCatalog} from "../../../databaseCatalog";
 import {fetchPost} from "../../../util/fetch";
+import {hideMessage, showMessage} from "../../../dialog/message";
 import {
     addCol,
     bindEditEvent,
@@ -35,7 +36,7 @@ import {addSort, bindSortsEvent, getSortsHTML} from "./sort";
 import {bindDateEvent, getDateHTML} from "./date";
 import {formatNumber} from "./number";
 import {updateAttrViewCellAnimation} from "./action";
-import {addAssetLink, bindAssetEvent, editAssetItem, getAssetHTML, updateAssetCell} from "./asset";
+import {addAssetLink, bindAssetEvent, editAssetItem, getAssetHTML, moveAsset, updateAssetCell} from "./asset";
 import {Constants} from "../../../constants";
 import {hideElements} from "../../ui/hideElements";
 import {pathPosix} from "../../../util/pathName";
@@ -66,10 +67,11 @@ import {setGalleryCover, setGalleryRatio, setGallerySize} from "./gallery/util";
 import {
     bindGroupsEvent,
     bindGroupsNumber,
+    changeGroup,
+    fitGroupPanel,
     getGroupsHTML,
     getGroupsMethodHTML,
     getGroupsNumberHTML,
-    getLanguageByIndex,
     getPageSize,
     goGroupsDate,
     goGroupsSort,
@@ -250,15 +252,55 @@ export const openMenuPanel = (options: {
         if (options.cb) {
             options.cb(avPanelElement);
         }
-        let counter = 0;
+        const moveSort = (source: HTMLElement, to: number, button?: HTMLElement) => {
+            const oldSorts = data.view.sorts;
+            const from = oldSorts.findIndex(sort => sort.column === source.dataset.id);
+            if (from < 0 || from === to || to < 0 || to >= oldSorts.length || menuElement.inert ||
+                options.protyle?.disabled || options.protyle?.lite || window.scribli.config.readonly) return;
+            const next = oldSorts.slice();
+            next.splice(to, 0, next.splice(from, 1)[0]);
+            const messageId = `sort-order-${blockID}`;
+            menuElement.inert = true;
+            menuElement.setAttribute("aria-busy", "true");
+            const finish = () => {
+                menuElement.inert = false;
+                menuElement.removeAttribute("aria-busy");
+            };
+            transaction(options.protyle, [{
+                action: "setAttrViewSorts", avID, blockID, data: next,
+            }], [{
+                action: "setAttrViewSorts", avID, blockID, data: oldSorts,
+            }], {
+                callback: () => {
+                    finish();
+                    hideMessage(messageId);
+                    data.view.sorts = next;
+                    if (!source.isConnected) return;
+                    menuElement.innerHTML = getSortsHTML(fields, next);
+                    bindSortsEvent(options.protyle, menuElement, data, blockID);
+                    const row = menuElement.querySelectorAll<HTMLElement>("[draggable=true]")[to];
+                    const control = button && row.querySelector<HTMLButtonElement>(`[data-type="${button.dataset.type}"]:enabled`);
+                    (control || row.querySelector<HTMLElement>("[data-sort-field]")).focus();
+                },
+                onError: () => {
+                    finish();
+                    button?.focus();
+                    showMessage(window.scribli.languages.sortOrderFailed, 6000, "error", messageId);
+                },
+            });
+        };
+        const clearDrop = () => avPanelElement.querySelectorAll(".dragover__bottom, .dragover__top")
+            .forEach(item => item.classList.remove("dragover__bottom", "dragover__top"));
         avPanelElement.addEventListener("dragstart", (event: DragEvent) => {
             window.scribli.dragElement = event.target as HTMLElement;
             window.scribli.dragElement.style.opacity = ".38";
             return;
         });
         avPanelElement.addEventListener("drop", (event) => {
-            counter = 0;
-            if (!window.scribli.dragElement) {
+            const targetElement = avPanelElement.querySelector<HTMLElement>(".dragover__bottom, .dragover__top");
+            const isTop = targetElement?.classList.contains("dragover__top");
+            clearDrop();
+            if (!window.scribli.dragElement || !avPanelElement.contains(window.scribli.dragElement)) {
                 event.preventDefault();
                 event.stopPropagation();
                 return;
@@ -276,46 +318,16 @@ export const openMenuPanel = (options: {
                 event.stopPropagation();
                 return;
             }
-            const targetElement = avPanelElement.querySelector(".dragover__bottom, .dragover__top") as HTMLElement;
             if (!targetElement) {
                 return;
             }
-            const isTop = targetElement.classList.contains("dragover__top");
             const sourceId = sourceElement.dataset.id;
             const targetId = targetElement.dataset.id;
             if (targetElement.querySelector('[data-type="removeSort"]')) {
-                const changeData = data.view.sorts;
-                const oldData = Object.assign([], changeData);
-                let sortFilter: IAVSort;
-                changeData.find((sort, index: number) => {
-                    if (sort.column === sourceId) {
-                        sortFilter = changeData.splice(index, 1)[0];
-                        return true;
-                    }
-                });
-                changeData.find((sort, index: number) => {
-                    if (sort.column === targetId) {
-                        if (isTop) {
-                            changeData.splice(index, 0, sortFilter);
-                        } else {
-                            changeData.splice(index + 1, 0, sortFilter);
-                        }
-                        return true;
-                    }
-                });
-                transaction(options.protyle, [{
-                    action: "setAttrViewSorts",
-                    avID,
-                    data: changeData,
-                    blockID
-                }], [{
-                    action: "setAttrViewSorts",
-                    avID,
-                    data: oldData,
-                    blockID
-                }]);
-                menuElement.innerHTML = getSortsHTML(fields, data.view.sorts);
-                bindSortsEvent(options.protyle, menuElement, data, blockID);
+                event.preventDefault();
+                event.stopPropagation();
+                const index = data.view.sorts.filter(sort => sort.column !== sourceId).findIndex(sort => sort.column === targetId);
+                if (index >= 0) moveSort(sourceElement, index + (isTop ? 0 : 1));
                 return;
             }
             if (targetElement.querySelector('[data-type="av-view-edit"]')) {
@@ -342,27 +354,11 @@ export const openMenuPanel = (options: {
                 return;
             }
             if (targetElement.querySelector('[data-type="editAssetItem"]')) {
-                if (isTop) {
-                    targetElement.before(sourceElement);
-                } else {
-                    targetElement.after(sourceElement);
-                }
-                const replaceValue: IAVCellAssetValue[] = [];
-                Array.from(targetElement.parentElement.children).forEach((item: HTMLElement) => {
-                    if (["image", "file"].includes(item.dataset.type)) {
-                        replaceValue.push({
-                            content: item.dataset.content,
-                            name: item.dataset.name,
-                            type: item.dataset.type as "image" | "file",
-                        });
-                    }
-                });
-                updateAssetCell({
-                    protyle: options.protyle,
-                    cellElements: options.cellElements,
-                    replaceValue,
-                    blockElement: options.blockElement
-                });
+                event.preventDefault();
+                event.stopPropagation();
+                const from = Number(sourceElement.dataset.index);
+                const target = Number(targetElement.dataset.index);
+                if (from !== target) moveAsset(options, sourceElement, target + (isTop ? 0 : 1) - (from < target ? 1 : 0));
                 return;
             }
             if (targetElement.querySelector('[data-type="setColOption"]')) {
@@ -478,53 +474,16 @@ export const openMenuPanel = (options: {
                 menuElement.innerHTML = getPropertiesHTML(fields);
                 return;
             }
-            if (targetElement.querySelector('[data-type="hideGroup"]')) {
-                const previousID = (isTop ? targetElement.previousElementSibling?.getAttribute("data-id") : targetElement.getAttribute("data-id")) || "";
-                const undoPreviousID = sourceElement.previousElementSibling?.getAttribute("data-id") || "";
-                if (previousID !== undoPreviousID && previousID !== sourceId) {
-                    transaction(options.protyle, [{
-                        action: "sortAttrViewGroup",
-                        avID,
-                        blockID,
-                        previousID,
-                        id: sourceId,
-                    }], [{
-                        action: "sortAttrViewGroup",
-                        avID,
-                        blockID,
-                        previousID: undoPreviousID,
-                        id: sourceId,
-                    }]);
-                    menuElement.querySelector('[data-type="goGroupsSort"] .b3-menu__accelerator').textContent = getLanguageByIndex(2, "sort");
-                    data.view.group.order = 2;
-                    data.view.groups.find((group, index) => {
-                        if (group.id === sourceId) {
-                            const groupData = data.view.groups.splice(index, 1)[0];
-                            data.view.groups.find((item, index: number) => {
-                                if (item.id === targetId) {
-                                    if (isTop) {
-                                        data.view.groups.splice(index, 0, groupData);
-                                    } else {
-                                        data.view.groups.splice(index + 1, 0, groupData);
-                                    }
-                                    return true;
-                                }
-                            });
-                            return true;
-                        }
-                    });
-                    if (isTop) {
-                        targetElement.before(sourceElement);
-                    } else {
-                        targetElement.after(sourceElement);
-                    }
-                }
-                targetElement.classList.remove("dragover__top", "dragover__bottom");
+            if (targetElement.dataset.type === "hideGroup") {
+                event.preventDefault();
+                event.stopPropagation();
+                const index = data.view.groups.filter(item => item.id !== sourceId).findIndex(item => item.id === targetId);
+                if (index >= 0) changeGroup({protyle: options.protyle, blockElement: options.blockElement, data, menuElement},
+                    sourceElement, index + (isTop ? 0 : 1));
                 return;
             }
         });
-        let dragoverElement: HTMLElement;
-        avPanelElement.addEventListener("dragover", (event: DragEvent) => {
+        const markDrop = (event: DragEvent) => {
             if (event.dataTransfer.types.includes("Files")) {
                 event.preventDefault();
                 return;
@@ -534,37 +493,26 @@ export const openMenuPanel = (options: {
             if (!targetElement) {
                 targetElement = hasClosestByAttribute(document.elementFromPoint(event.clientX, event.clientY - 1), "draggable", "true");
             }
-            if (!targetElement || targetElement === window.scribli.dragElement) {
+            if (!targetElement || targetElement === window.scribli.dragElement || !avPanelElement.contains(targetElement) ||
+                !avPanelElement.contains(window.scribli.dragElement)) {
+                clearDrop();
                 return;
             }
             event.preventDefault();
-            if (dragoverElement && targetElement === dragoverElement) {
-                const nodeRect = targetElement.getBoundingClientRect();
-                avPanelElement.querySelectorAll(".dragover__bottom, .dragover__top").forEach((item: HTMLElement) => {
-                    item.classList.remove("dragover__bottom", "dragover__top");
-                });
-                if (event.clientY > nodeRect.top + nodeRect.height / 2) {
-                    targetElement.classList.add("dragover__bottom");
-                } else {
-                    targetElement.classList.add("dragover__top");
-                }
-                return;
+            const nodeRect = targetElement.getBoundingClientRect();
+            const marker = event.clientY > nodeRect.top + nodeRect.height / 2 ? "dragover__bottom" : "dragover__top";
+            if (!targetElement.classList.contains(marker)) {
+                clearDrop();
+                targetElement.classList.add(marker);
             }
-            dragoverElement = targetElement;
-        });
-        avPanelElement.addEventListener("dragleave", () => {
-            counter--;
-            if (counter === 0) {
-                avPanelElement.querySelectorAll(".dragover__bottom, .dragover__top").forEach((item: HTMLElement) => {
-                    item.classList.remove("dragover__bottom", "dragover__top");
-                });
-            }
-        });
-        avPanelElement.addEventListener("dragenter", (event) => {
-            event.preventDefault();
-            counter++;
+        };
+        avPanelElement.addEventListener("dragover", markDrop);
+        avPanelElement.addEventListener("dragenter", markDrop);
+        avPanelElement.addEventListener("dragleave", (event: DragEvent) => {
+            if (!avPanelElement.contains(event.relatedTarget as Node)) clearDrop();
         });
         avPanelElement.addEventListener("dragend", () => {
+            clearDrop();
             if (window.scribli.dragElement) {
                 window.scribli.dragElement.style.opacity = "";
                 window.scribli.dragElement = undefined;
@@ -597,6 +545,7 @@ export const openMenuPanel = (options: {
             menuElement.innerHTML = getFiltersHTML(data);
             bindInlineFilterEvents(avPanelElement as HTMLElement, data, options.protyle, blockID, avID);
             setPosition(menuElement, tabRect.right - menuElement.clientWidth, tabRect.bottom, tabRect.height, 0, true);
+            menuElement.querySelector<HTMLElement>(`[data-type="toggleCombination"][data-path="${path}"]`)?.focus();
             event.stopPropagation();
         });
         avPanelElement.addEventListener("mousedown", (event: MouseEvent & { target: HTMLElement }) => {
@@ -732,6 +681,13 @@ export const openMenuPanel = (options: {
                     event.preventDefault();
                     event.stopPropagation();
                     break;
+                } else if (type === "sortUp" || type === "sortDown") {
+                    const row = target.parentElement;
+                    const index = data.view.sorts.findIndex(sort => sort.column === row.dataset.id);
+                    moveSort(row, index + (type === "sortUp" ? -1 : 1), target);
+                    event.preventDefault();
+                    event.stopPropagation();
+                    break;
                 } else if (type === "removeSorts") {
                     transaction(options.protyle, [{
                         action: "setAttrViewSorts",
@@ -765,13 +721,8 @@ export const openMenuPanel = (options: {
                     event.stopPropagation();
                     break;
                 } else if (type === "removeSort") {
-                    const oldSorts = Object.assign([], data.view.sorts);
-                    data.view.sorts.find((item: IAVSort, index: number) => {
-                        if (item.column === target.parentElement.dataset.id) {
-                            data.view.sorts.splice(index, 1);
-                            return true;
-                        }
-                    });
+                    const oldSorts = data.view.sorts;
+                    data.view.sorts = oldSorts.filter(item => item.column !== target.parentElement.dataset.id);
                     transaction(options.protyle, [{
                         action: "setAttrViewSorts",
                         avID,
@@ -833,6 +784,7 @@ export const openMenuPanel = (options: {
                     event.stopPropagation();
                     break;
                 } else if (type === "addFilterCondition") {
+                    const anchor = target.getBoundingClientRect();
                     const path = target.dataset.path || target.closest("[data-path]")?.getAttribute("data-path") || "";
                     const depth = parseInt(target.dataset.depth || target.closest("[data-depth]")?.getAttribute("data-depth") || "0", 10);
                     const menu = new Menu("addFilterCondition");
@@ -842,7 +794,7 @@ export const openMenuPanel = (options: {
                         click: () => {
                             addFilter({
                                 data,
-                                rect: {left: event.clientX, bottom: event.clientY, height: 28} as DOMRect,
+                                rect: anchor,
                                 menuElement,
                                 tabRect,
                                 avId: avID,
@@ -858,28 +810,15 @@ export const openMenuPanel = (options: {
                             label: window.scribli.languages.addFilterGroup,
                             click: () => {
                                 const oldFilters = JSON.parse(JSON.stringify(data.view.filters));
-                                addFilterGroup(data, path);
+                                const newGroup = addFilterGroup(data, path);
                                 const fields = getFieldsByData(data);
                                 const blockField = fields.find(f => f.type === "block") || fields.find(f => f.type !== "lineNumber");
                                 if (blockField) {
-                                    let target: IAVFilter[];
-                                    if ("" === path) {
-                                        target = getEditableFilters(data);
-                                    } else {
-                                        const n = getFilterByPath(getEditableFilters(data), path);
-                                        target = n?.filters || getEditableFilters(data);
-                                        if (!target) {
-                                            target = getEditableFilters(data);
-                                        }
-                                    }
-                                    const newGroup = target[target.length - 1];
-                                    if (newGroup?.filters) {
-                                        newGroup.filters.push({
-                                            column: blockField.id,
-                                            operator: getDefaultOperatorByType(blockField.type),
-                                            value: genCellValue(blockField.type, ""),
-                                        });
-                                    }
+                                    newGroup.filters.push({
+                                        column: blockField.id,
+                                        operator: getDefaultOperatorByType(blockField.type),
+                                        value: genCellValue(blockField.type, ""),
+                                    });
                                 }
                                 transaction(options.protyle, [{
                                     action: "setAttrViewFilters",
@@ -897,7 +836,7 @@ export const openMenuPanel = (options: {
                             }
                         });
                     }
-                    menu.open({x: event.clientX, y: event.clientY, h: 28});
+                    menu.open({x: anchor.left, y: anchor.bottom, h: anchor.height});
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -994,7 +933,8 @@ export const openMenuPanel = (options: {
                             setPosition(menuElement, tabRect.right - menuElement.clientWidth, tabRect.bottom, tabRect.height, 0, true);
                         }
                     });
-                    menu.open({x: event.clientX, y: event.clientY, h: 28});
+                    const rect = target.getBoundingClientRect();
+                    menu.open({x: rect.left, y: rect.bottom, h: rect.height});
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -1751,12 +1691,9 @@ export const openMenuPanel = (options: {
                     event.stopPropagation();
                     break;
                 } else if (type === "goGroups") {
-                    if (menuElement.querySelector('[data-type="avGroupRange"]') && closeCB) {
-                        await closeCB();
-                    }
                     closeCB = undefined;
                     if ((data.view.group && data.view.group.field) || target.classList.contains("block__icon")) {
-                        menuElement.innerHTML = getGroupsHTML(fields, data.view);
+                        menuElement.innerHTML = getGroupsHTML(fields, data.view, data.viewType);
                         bindGroupsEvent({
                             protyle: options.protyle,
                             menuElement: menuElement,
@@ -1767,6 +1704,7 @@ export const openMenuPanel = (options: {
                         menuElement.innerHTML = getGroupsMethodHTML(fields, data.view.group, data.viewType);
                     }
                     setPosition(menuElement, tabRect.right - menuElement.clientWidth, tabRect.bottom, tabRect.height, 0, true);
+                    fitGroupPanel(menuElement);
                     event.preventDefault();
                     event.stopPropagation();
                     break;
@@ -1781,7 +1719,7 @@ export const openMenuPanel = (options: {
                     window.scribli.menus.menu.remove();
                     menuElement.innerHTML = getGroupsNumberHTML(data.view.group);
                     setPosition(menuElement, tabRect.right - menuElement.clientWidth, tabRect.bottom, tabRect.height, 0, true);
-                    closeCB = bindGroupsNumber({
+                    bindGroupsNumber({
                         protyle: options.protyle,
                         data,
                         menuElement,
@@ -1790,84 +1728,9 @@ export const openMenuPanel = (options: {
                     event.preventDefault();
                     event.stopPropagation();
                     break;
-                } else if (type === "hideGroup") {
+                } else if (["hideGroup", "hideGroups", "removeGroups"].includes(type)) {
                     window.scribli.menus.menu.remove();
-                    const useElement = target.firstElementChild;
-                    const isHide = useElement.getAttribute("xlink:href") !== "#iconEye";
-                    useElement.setAttribute("xlink:href", isHide ? "#iconEye" : "#iconEyeoff");
-                    let oldGroupHidden;
-                    let showCount = 0;
-                    data.view.groups.forEach((item) => {
-                        if (item.id === target.dataset.id) {
-                            oldGroupHidden = item.groupHidden;
-                            item.groupHidden = isHide ? 0 : 2;
-                        }
-                        if (item.groupHidden === 0) {
-                            showCount++;
-                        }
-                    });
-                    target.parentElement.classList[isHide ? "remove" : "add"]("b3-menu__item--hidden");
-                    menuElement.querySelector('[data-type="hideGroups"]').innerHTML = `${window.scribli.languages[showCount === 0 ? "showAll" : "hideAll"]}
-<span class="fn__space"></span>
-<svg><use xlink:href="#iconEye${showCount === 0 ? "" : "off"}"></use></svg>`;
-                    transaction(options.protyle, [{
-                        action: "hideAttrViewGroup",
-                        avID: data.id,
-                        blockID,
-                        id: target.dataset.id,
-                        data: isHide ? 0 : 2,
-                    }], [{
-                        action: "hideAttrViewGroup",
-                        avID: data.id,
-                        blockID,
-                        id: target.dataset.id,
-                        data: oldGroupHidden
-                    }]);
-                    event.preventDefault();
-                    event.stopPropagation();
-                    break;
-                } else if (type === "hideGroups") {
-                    window.scribli.menus.menu.remove();
-                    const isShow = target.querySelector("use").getAttribute("xlink:href") === "#iconEyeoff";
-                    target.innerHTML = `${window.scribli.languages[isShow ? "showAll" : "hideAll"]}
-<span class="fn__space"></span>
-<svg><use xlink:href="#iconEye${isShow ? "" : "off"}"></use></svg>`;
-                    data.view.groups.forEach((item) => {
-                        item.groupHidden = isShow ? 2 : 0;
-                        const itemElement = target.parentElement.parentElement.querySelector(`.b3-menu__item[data-id="${item.id}"]`);
-                        itemElement.classList[isShow ? "add" : "remove"]("b3-menu__item--hidden");
-                        itemElement.querySelector(".b3-menu__action use")?.setAttribute("xlink:href", `#iconEye${isShow ? "off" : ""}`);
-                    });
-                    transaction(options.protyle, [{
-                        action: "hideAttrViewAllGroups",
-                        avID: data.id,
-                        blockID,
-                        data: isShow,
-                    }], [{
-                        action: "hideAttrViewAllGroups",
-                        avID: data.id,
-                        blockID,
-                        data: !isShow
-                    }]);
-                    event.preventDefault();
-                    event.stopPropagation();
-                    break;
-                } else if (type === "removeGroups") {
-                    window.scribli.menus.menu.remove();
-                    transaction(options.protyle, [{
-                        action: "removeAttrViewGroup",
-                        avID: data.id,
-                        blockID,
-                    }], [{
-                        action: "setAttrViewGroup",
-                        avID: data.id,
-                        blockID,
-                        data: data.view.group
-                    }]);
-                    data.view.group = null;
-                    delete data.view.groups;
-                    menuElement.innerHTML = getGroupsHTML(fields, data.view);
-                    setPosition(menuElement, tabRect.right - menuElement.clientWidth, tabRect.bottom, tabRect.height, 0, true);
+                    changeGroup({protyle: options.protyle, blockElement: options.blockElement, data, menuElement}, target);
                     event.preventDefault();
                     event.stopPropagation();
                     break;

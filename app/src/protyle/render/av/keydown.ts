@@ -207,6 +207,12 @@ export const bindAVPanelKeydown = (event: KeyboardEvent) => {
         if ((avPanelElement.querySelector('[data-type="goSearchRollupCol"]') && !avPanelElement.querySelector(".b3-text-field")) ||
             avPanelElement.querySelector('[data-type="addAssetExist"]')) {
             const menuElement = avPanelElement.querySelector(".b3-menu__items");
+            if (avPanelElement.querySelector('[aria-busy="true"]') && event.key !== "Escape") return true;
+            const focused = event.target instanceof Element && event.target.closest(".b3-menu__item");
+            if (focused && menuElement.contains(focused) && (event.key === "Enter" || event.key === " ")) {
+                menuElement.querySelector(".b3-menu__item--current")?.classList.remove("b3-menu__item--current");
+                focused.classList.add("b3-menu__item--current");
+            }
             if (event.key === "Enter") {
                 const currentElement = menuElement.querySelector(".b3-menu__item--current");
                 if (currentElement) {
@@ -234,7 +240,14 @@ export const bindAVPanelKeydown = (event: KeyboardEvent) => {
             } else if (event.key === "Escape") {
                 avPanelElement.dispatchEvent(new CustomEvent("click", {detail: "close"}));
                 return true;
-            } else if (upDownHint(menuElement, event, "b3-menu__item--current", menuElement.firstElementChild)) {
+            } else if (event.key === "Home" || event.key === "End") {
+                const actions = menuElement.querySelectorAll(".b3-menu__item");
+                menuElement.querySelector(".b3-menu__item--current")?.classList.remove("b3-menu__item--current");
+                const action = actions[event.key === "Home" ? 0 : actions.length - 1];
+                action?.classList.add("b3-menu__item--current");
+                action?.scrollIntoView({block: "nearest"});
+                return true;
+            } else if (upDownHint(menuElement, event, "b3-menu__item--current", menuElement.querySelector(".b3-menu__item"))) {
                 return true;
             }
         }

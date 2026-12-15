@@ -1,19 +1,36 @@
-import {fetchPost, fetchSyncPost} from "../../util/fetch";
+import {fetchSyncPost} from "../../util/fetch";
 import {Constants} from "../../constants";
 import {focusByRange, focusByWbr} from "../util/selection";
 import {writeText} from "../util/compatibility";
 
+const previews = new WeakMap<Element, symbol>();
+
 export const previewTemplate = (pathString: string, element: Element, parentId: string) => {
+    const request = Symbol();
+    previews.set(element, request);
+    element.replaceChildren();
     if (!pathString) {
-        element.innerHTML = "";
         return;
     }
-    fetchPost("/api/template/render", {
+    element.textContent = window.scribli.languages.loading;
+    void fetchSyncPost("/api/template/render", {
         id: parentId,
         path: pathString,
         preview: true
-    }, (response) => {
+    }, undefined, true).then(response => {
+        if (previews.get(element) !== request || !element.isConnected) return;
+        if (response.code || !response.data) throw new Error(response.msg);
         element.innerHTML = `<div class="protyle-wysiwyg" style="padding: 8px">${response.data.content.replace(/contenteditable="true"/g, "")}</div>`;
+    }).catch(() => {
+        if (previews.get(element) !== request || !element.isConnected) return;
+        const retry = document.createElement("button");
+        retry.className = "b3-button b3-button--text";
+        retry.textContent = window.scribli.languages.retry;
+        retry.onclick = event => {
+            event.stopPropagation();
+            previewTemplate(pathString, element, parentId);
+        };
+        element.replaceChildren(window.scribli.languages.templatePreviewFailed, retry);
     });
 };
 

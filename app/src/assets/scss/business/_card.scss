@@ -1,5 +1,104 @@
 @use "../util/function";
 
+[data-key="dialog-makecard"], [data-key="dialog-viewcards"] {
+  [data-type="card-item"].b3-list-item--focus > button.b3-list-item__action,
+  [data-type="card-item"]:focus-within > button.b3-list-item__action {
+    display: flex;
+  }
+
+  button.block__icon, button.b3-list-item__action {
+    border: none;
+    background: transparent;
+    cursor: pointer;
+
+    &:disabled {
+      cursor: default;
+      opacity: .4;
+    }
+
+    &:enabled:hover, &:focus-visible {
+      background: var(--b3-list-icon-hover);
+      color: var(--b3-theme-on-surface);
+    }
+  }
+}
+
+[data-key="dialog-makecard"] {
+  .b3-dialog__container {
+    container-type: inline-size;
+  }
+
+  .b3-list {
+    overflow: auto;
+    min-height: 0;
+  }
+
+  .b3-list-item__text {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+
+  [role="status"] {
+    overflow-wrap: anywhere;
+  }
+
+  @container (max-width: 540px) {
+    .b3-list-item > .b3-list-item__meta {
+      display: none;
+    }
+
+    .b3-list-item {
+      height: auto;
+      min-height: 36px;
+      flex-wrap: wrap;
+    }
+
+    .b3-list-item__text {
+      flex-basis: 100%;
+      line-height: 1.4;
+      padding: 6px 0;
+
+      > span:first-child {
+        word-break: normal;
+        overflow-wrap: anywhere;
+        white-space: normal;
+      }
+    }
+  }
+}
+
+[data-key="dialog-viewcards"] {
+  .b3-dialog__container {
+    container-type: inline-size;
+  }
+
+  .card__panes > .b3-list {
+    min-height: 0;
+    overflow: auto;
+  }
+
+  [data-type="card-item"]:focus-visible,
+  [data-type="card-item"] > button:focus-visible {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -2px;
+  }
+
+  @container (max-width: 740px) {
+    .card__panes {
+      flex-direction: column;
+    }
+
+    .card__panes > * {
+      min-height: 0;
+    }
+
+    [data-type="card-item"] > .b3-list-item__meta--ellipsis {
+      display: none;
+    }
+  }
+}
+
 .card {
   &__main {
     @extend .fn__flex-column;
@@ -112,4 +211,3 @@
     }
   }
 }
-

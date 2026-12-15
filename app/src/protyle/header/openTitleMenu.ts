@@ -45,7 +45,32 @@ export const openTitleMenu = (protyle: IProtyle, position: IPosition, from: stri
     if (isEncryptedBox(protyle.notebookId)) {
         docInfoParam.notebook = protyle.notebookId;
     }
-    fetchPost("/api/block/getDocInfo", docInfoParam, (response) => {
+    const menu = window.scribli.menus.menu;
+    menu.remove();
+    menu.element.setAttribute("data-name", Constants.MENU_TITLE);
+    const pending = new MenuItem({id: "documentDetails", type: "readonly", label: window.scribli.languages.loading}).element as HTMLButtonElement;
+    menu.append(pending);
+    menu.popup(position);
+    const load = async () => {
+        pending.disabled = true;
+        pending.textContent = window.scribli.languages.loading;
+        const response = await fetchSyncPost("/api/block/getDocInfo", docInfoParam).catch(() => null);
+        if (!pending.isConnected) return;
+        if (!protyle.element.isConnected || protyle.block.rootID !== docInfoParam.id) {
+            menu.remove();
+            return;
+        }
+        if (response?.code !== 0 || !response.data?.ial?.id) {
+            pending.disabled = false;
+            pending.classList.remove("b3-menu__item--readonly");
+            pending.textContent = `${window.scribli.languages.documentMenuFailed} - ${window.scribli.languages.retry}`;
+            pending.onclick = event => {
+                event.stopPropagation();
+                void load();
+            };
+            menu.resetPosition();
+            return;
+        }
         window.scribli.menus.menu.remove();
         window.scribli.menus.menu.element.setAttribute("data-name", Constants.MENU_TITLE);
         const isBoxDoc = protyle.notebookId === protyle.block.rootID;
@@ -369,5 +394,6 @@ export const openTitleMenu = (protyle: IProtyle, position: IPosition, from: stri
             label: `${window.scribli.languages.modifiedAt} ${dayjs(response.data.ial.updated).format("YYYY-MM-DD HH:mm:ss")}<br>${window.scribli.languages.createdAt} ${dayjs(response.data.ial.id.substr(0, 14)).format("YYYY-MM-DD HH:mm:ss")}`
         }).element);
         window.scribli.menus.menu.popup(position);
-    });
+    };
+    void load();
 };

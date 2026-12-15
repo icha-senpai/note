@@ -2,7 +2,7 @@ import {getAllModels} from "../../layout/getAll";
 import {hasClosestByAttribute, hasClosestByClassName, hasTopClosestByClassName} from "../../protyle/util/hasClosest";
 import {hideAllElements} from "../../protyle/ui/hideElements";
 import {isWindow} from "../../util/functions";
-import {writeText} from "../../protyle/util/compatibility";
+import {writeTextChecked} from "../../protyle/util/compatibility";
 import {showMessage} from "../../dialog/message";
 import {cancelDrag} from "./dragover";
 import {nbsp2space, removeZWJ} from "../../protyle/util/normalizeText";
@@ -42,9 +42,16 @@ export const globalClick = (event: MouseEvent) => {
 
     const copyElement = hasTopClosestByClassName(target, "protyle-action__copy");
     if (copyElement) {
-        writeText(removeZWJ(nbsp2space(copyElement.parentElement.nextElementSibling.textContent.replace(/\n$/, ""))));
-        showMessage(window.scribli.languages.copied, 2000);
         event.preventDefault();
+        const block = copyElement.parentElement.nextElementSibling;
+        if (!block || copyElement.hasAttribute("aria-busy")) return;
+        const code = block.querySelector(":scope > div[spellcheck]") || block;
+        copyElement.setAttribute("aria-busy", "true");
+        void writeTextChecked(removeZWJ(nbsp2space(code.textContent.replace(/\n$/, "")))).then(ok => {
+            copyElement.removeAttribute("aria-busy");
+            if (ok) showMessage(window.scribli.languages.copied, 2000);
+            else showMessage(window.scribli.languages.clipboardWriteFailed, 4000, "error");
+        });
         return;
     }
 

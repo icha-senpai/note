@@ -17,10 +17,19 @@
 package model
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestAssetPreviewRegexMarksOriginalText(t *testing.T) {
+	text := "dock42 & <dock17>\nLake"
+	got := markedAssetText(text, regexp.MustCompile(`dock\d+|<|&|$`))
+	if got != "<mark>dock42</mark> <mark>&amp;</mark> <mark>&lt;</mark><mark>dock17</mark>&gt;\nLake" {
+		t.Fatalf("unexpected preview: %s", got)
+	}
+}
 
 func TestAssetContentFieldRegexpUsesArguments(t *testing.T) {
 	payload := "x'); DELETE FROM asset_contents_fts_case_insensitive; --"

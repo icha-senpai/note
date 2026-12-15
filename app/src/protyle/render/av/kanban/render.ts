@@ -1,15 +1,16 @@
 import {selectColorStyle, selectColorBackground} from "../../../../util/color";
 import {hasClosestByAttribute, hasClosestByClassName} from "../../../util/hasClosest";
-import {getPageSize} from "../groups";
+import {getPageSize, PageRequest} from "../groups";
 import {fetchSyncPost} from "../../../../util/fetch";
 import {Constants} from "../../../../constants";
 import {avRender, genTabHeaderHTML} from "../render";
-import {afterRenderGallery, renderGallery} from "../gallery/render";
+import {afterRenderGallery, captureCardFocus, getExpandedCards, renderGallery} from "../gallery/render";
 import {escapeAttr, escapeHtml} from "../../../../util/escape";
 import {getRowHTML} from "../row";
-import {getBodyVirtualData} from "../virtualScroll";
+import {getBodyVirtualData, getPagingWindow} from "../virtualScroll";
 import {beginAVRender, getAVLocateParams, isCurrentAVRender, prepareAVLocate} from "../locate";
-import {getKanbanColumnActionsHTML, getKanbanColumnTitleHTML} from "./columns";
+import {captureColumnEditors, getKanbanColumnActionsHTML, getKanbanColumnTitleHTML} from "./columns";
+import {showAVSearchError} from "../search";
 
 interface IIds {
     groupId: string,
@@ -54,7 +55,7 @@ const getKanbanHTML = (data: IAVKanban, e: HTMLElement, virtualData: IAVVirtualD
             if (rowIndex < virtualData.renderedStart) {
                 return;
             }
-        } else if (data.pageSize > 100 && rowIndex > 99) {
+        } else if (rowIndex > 99) {
             e.setAttribute(Constants.ATTRIBUTE_V_SCROLL, "true");
             return true;
         }
@@ -75,6 +76,7 @@ const getKanbanHTML = (data: IAVKanban, e: HTMLElement, virtualData: IAVVirtualD
 };
 
 export const renderKanban = async (options: {
+    pageRequest?: PageRequest,
     blockElement: HTMLElement,
     protyle: IProtyle,
     cb?: (data: IAV) => void,
@@ -83,13 +85,6 @@ export const renderKanban = async (options: {
 }) => {
     const renderToken = beginAVRender(options.blockElement);
     const searchInputElement = options.blockElement.querySelector('[data-type="av-search"]') as HTMLInputElement;
-    const editIds: IIds[] = [];
-    options.blockElement.querySelectorAll(".av__gallery-fields--edit").forEach(item => {
-        editIds.push({
-            groupId: (hasClosestByClassName(item, "av__body") as HTMLElement).dataset.groupId || "",
-            fieldId: item.parentElement.getAttribute("data-id"),
-        });
-    });
     const selectItemIds: IIds[] = [];
     options.blockElement.querySelectorAll(".av__gallery-item--select").forEach(galleryItem => {
         const fieldId = galleryItem.getAttribute("data-id");
@@ -104,7 +99,9 @@ export const renderKanban = async (options: {
     const virtualData: { [key: string]: IAVVirtualData } = {};
     options.blockElement.querySelectorAll(".av__body").forEach((item: HTMLElement) => {
         pageSizes[item.dataset.groupId || "unGroup"] = item.dataset.pageSize;
-        if (item.dataset.avLocateWindow === "true") {
+        const paging = getPagingWindow(item);
+        if (paging) virtualData[item.dataset.groupId] = paging;
+        if (!options.renderAll || item.dataset.avLocateWindow === "true") {
             return;
         }
         if (!item.querySelector(".av__gallery-item") || options.blockElement.getAttribute(Constants.ATTRIBUTE_V_SCROLL) !== "true") {
@@ -119,10 +116,10 @@ export const renderKanban = async (options: {
     });
     const resetData = {
         isSearching: searchInputElement && document.activeElement === searchInputElement,
-        query: searchInputElement?.value || "",
+        query: searchInputElement?.textContent || "",
         alignSelf: options.blockElement.style.alignSelf,
         oldOffset: options.protyle.contentElement.scrollTop,
-        editIds,
+        editIds: [] as IIds[],
         selectItemIds,
         pageSizes,
         left: options.blockElement.querySelector(".av__kanban")?.scrollLeft,
@@ -141,7 +138,7 @@ export const renderKanban = async (options: {
 
     let data: IAV = options.data;
     if (!data) {
-        const avPageSize = getPageSize(options.blockElement);
+        const avPageSize = getPageSize(options.blockElement, options.pageRequest);
         const locateParams = getAVLocateParams(options.blockElement, !created && !snapshot);
         const response = await fetchSyncPost(created ? "/api/av/renderHistoryAttributeView" : (snapshot ? "/api/av/renderSnapshotAttributeView" : "/api/av/renderAttributeView"), {
             id: options.blockElement.getAttribute("data-av-id"),
@@ -155,10 +152,25 @@ export const renderKanban = async (options: {
             targetItemID: locateParams?.targetItemID || "",
             targetGroupID: locateParams?.targetGroupID || "",
         });
+        if (!isCurrentAVRender(options.blockElement, renderToken) ||
+            (searchInputElement && searchInputElement.textContent !== resetData.query)) return;
+        resetData.isSearching = searchInputElement && document.activeElement === searchInputElement;
+        if (response.code || !response.data?.view) {
+            if (!showAVSearchError(options.blockElement, response.msg)) {
+                options.blockElement.firstElementChild.textContent = response.msg || window.scribli.languages.branchUnavailable;
+            }
+            return;
+        }
         data = response.data;
     }
     if (!isCurrentAVRender(options.blockElement, renderToken)) {
         return;
+    }
+    resetData.editIds = getExpandedCards(options.blockElement);
+    resetData.oldOffset = options.protyle.contentElement.scrollTop;
+    options.blockElement.querySelector("[data-search-error]")?.remove();
+    if (options.blockElement.querySelector<HTMLElement>(".av__views .item--focus")?.dataset.id !== data.viewID) {
+        options.renderAll = true;
     }
     prepareAVLocate(options.blockElement, data, resetData);
     if ("columns" in data.view) {
@@ -203,6 +215,8 @@ export const renderKanban = async (options: {
 </div>`;
         }
     });
+    const restoreFocus = captureCardFocus(options.blockElement);
+    const restoreEditors = captureColumnEditors(options.blockElement);
     if (options.renderAll) {
         options.blockElement.firstElementChild.outerHTML = `<div class="av__container fn__block">
     ${genTabHeaderHTML(data, resetData.isSearching || !!resetData.query, !options.protyle.disabled && !hasClosestByAttribute(options.blockElement, "data-type", "NodeBlockQueryEmbed"))}
@@ -231,6 +245,8 @@ export const renderKanban = async (options: {
         protyle: options.protyle,
         blockElement: options.blockElement,
     });
+    restoreFocus?.();
+    restoreEditors();
     if (view.hideAttrViewName) {
         options.blockElement.querySelector(".av__kanban").classList.add("av__gallery--top");
     }

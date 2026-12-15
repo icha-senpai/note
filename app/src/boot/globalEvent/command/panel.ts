@@ -15,7 +15,7 @@ import {addEditorToDatabase, addFilesToDatabase} from "../../../protyle/render/a
 import {hasClosestBlock, hasClosestByClassName, hasTopClosestByTag} from "../../../protyle/util/hasClosest";
 import {onlyProtyleCommand} from "./protyle";
 import {globalCommand} from "./global";
-import {getDisplayName, getNotebookName, getTopPaths, movePathTo, moveToPath, pathPosix} from "../../../util/pathName";
+import {getDisplayName, getNotebookName, getTopPaths, movePathTo, pathPosix} from "../../../util/pathName";
 import {hintMoveBlock} from "../../../protyle/hint/extend";
 import {fetchSyncPost} from "../../../util/fetch";
 import {focusByRange} from "../../../protyle/util/selection";
@@ -398,9 +398,6 @@ export const execByCommand = async (options: {
                 const nodeElement = hasClosestBlock(range.startContainer);
                 if (protyle.title?.editElement.contains(range.startContainer) || !nodeElement || window.scribli.menus.menu.element.getAttribute("data-name") === Constants.MENU_TITLE) {
                     movePathTo({
-                        cb: (toPath, toNotebook) => {
-                            moveToPath([protyle.path], toNotebook[0], toPath[0]);
-                        },
                         paths: [protyle.path],
                         range,
                         flashcard: false,
@@ -426,9 +423,6 @@ export const execByCommand = async (options: {
                     rootIDs.push(item.getAttribute("data-node-id"));
                 });
                 movePathTo({
-                    cb: (toPath, toNotebook) => {
-                        moveToPath(paths, toNotebook[0], toPath[0]);
-                    },
                     paths,
                     rootIDs,
                     flashcard: false

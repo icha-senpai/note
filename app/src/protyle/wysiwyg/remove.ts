@@ -33,11 +33,47 @@ import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {onGet} from "../util/onGet";
 import {setFold} from "../util/blockFold";
 import {isEncryptedBox} from "../../util/pathName";
+import {showMessage} from "../../dialog/message";
 
 export const removeBlock = async (protyle: IProtyle, blockElement: Element, range: Range, type: "Delete" | "Backspace" | "remove") => {
+    const selectElements = Array.from(protyle.wysiwyg.element.querySelectorAll(".protyle-wysiwyg--select"));
+    // Resolve hidden children before changing the DOM, including the predecessor used by undo.
+    const folded = new Map<string, {doOperations: IOperation[], undoOperations: IOperation[]}>();
+    const headings = new Map<string, Element>();
+    for (const item of selectElements) {
+        const top = getTopAloneElement(item);
+        for (const candidate of [top, getPreviousBlockSibling(top)]) {
+            if (candidate?.matches('[data-type="NodeHeading"][fold="1"]')) headings.set(candidate.getAttribute("data-node-id"), candidate);
+        }
+    }
+    if (headings.size) {
+        const active = document.activeElement;
+        try {
+            for (const id of headings.keys()) {
+                const response = await fetchSyncPost("/api/block/getHeadingDeleteTransaction", {id});
+                const {doOperations, undoOperations} = response.data || {};
+                if (response.code !== 0 || !Array.isArray(doOperations) || !Array.isArray(undoOperations) ||
+                    doOperations[0]?.id !== id || doOperations.length !== undoOperations.length ||
+                    doOperations.some((operation, index) => operation.action !== "delete" ||
+                        undoOperations[index]?.id !== operation.id || !undoOperations[index].data)) {
+                    throw new Error("Missing heading transaction");
+                }
+                folded.set(id, response.data);
+            }
+        } catch {
+            showMessage(window.scribli.languages.clipboardSectionFailed, 6000, "error");
+            return;
+        }
+        const current = protyle.wysiwyg.element.querySelectorAll(".protyle-wysiwyg--select");
+        if (protyle.disabled || document.activeElement !== active || current.length !== selectElements.length ||
+            selectElements.some((item, index) => !item.isConnected || item !== current[index]) ||
+            Array.from(headings.values()).some(item => !item.isConnected || item.getAttribute("fold") !== "1")) {
+            showMessage(window.scribli.languages.removeSelectionChanged);
+            return;
+        }
+    }
     protyle.observerLoad?.disconnect();
     preventScroll(protyle);
-    const selectElements = Array.from(protyle.wysiwyg.element.querySelectorAll(".protyle-wysiwyg--select"));
     if (selectElements?.length > 0) {
         const embedSelectElements = selectElements.filter(item => isInEmbedBlock(item));
         if (embedSelectElements.length > 0) {
@@ -105,34 +141,29 @@ export const removeBlock = async (protyle: IProtyle, blockElement: Element, rang
                 sideIsNext = false;
             }
             if (topElement.getAttribute("data-type") === "NodeHeading" && topElement.getAttribute("fold") === "1") {
-                const foldTransaction = await fetchSyncPost("/api/block/getHeadingDeleteTransaction", {
-                    id: topElement.getAttribute("data-node-id"),
-                });
-                deletes.push(...foldTransaction.data.doOperations.slice(1));
-                foldTransaction.data.undoOperations.forEach((operationItem: IOperation, index: number) => {
+                const foldTransaction = folded.get(id);
+                deletes.push(...foldTransaction.doOperations.slice(1));
+                foldTransaction.undoOperations.forEach((operationItem: IOperation, index: number) => {
                     if (index > 0) {
                         operationItem.context = {
                             ignoreProcess: "true"
                         };
                     }
                 });
-                foldTransaction.data.undoOperations.reverse();
+                foldTransaction.undoOperations.reverse();
                 const foldPreviousBlockElement = getPreviousBlockSibling(topElement);
                 if (foldPreviousBlockElement &&
                     foldPreviousBlockElement.getAttribute("data-type") === "NodeHeading" &&
                     foldPreviousBlockElement.getAttribute("fold") === "1") {
                     const foldId = foldPreviousBlockElement.getAttribute("data-node-id");
                     if (!unfoldData[foldId]) {
-                        const foldTransaction = await fetchSyncPost("/api/block/getHeadingDeleteTransaction", {
-                            id: foldId,
-                        });
                         unfoldData[foldId] = {
                             element: foldPreviousBlockElement,
-                            previousID: foldTransaction.data.doOperations[foldTransaction.data.doOperations.length - 1].id
+                            previousID: folded.get(foldId).doOperations.at(-1).id
                         };
                     }
                 }
-                inserts.push(...foldTransaction.data.undoOperations);
+                inserts.push(...foldTransaction.undoOperations);
                 // 
                 topElement.firstElementChild.removeAttribute("contenteditable");
                 topElement.remove();
@@ -148,12 +179,9 @@ export const removeBlock = async (protyle: IProtyle, blockElement: Element, rang
                     previousBlockElement.getAttribute("fold") === "1") {
                     const foldId = previousBlockElement.getAttribute("data-node-id");
                     if (!unfoldData[foldId]) {
-                        const foldTransaction = await fetchSyncPost("/api/block/getHeadingDeleteTransaction", {
-                            id: foldId,
-                        });
                         unfoldData[foldId] = {
                             element: previousBlockElement,
-                            previousID: foldTransaction.data.doOperations[foldTransaction.data.doOperations.length - 1].id
+                            previousID: folded.get(foldId).doOperations.at(-1).id
                         };
                     }
                     previousID = unfoldData[foldId].previousID;

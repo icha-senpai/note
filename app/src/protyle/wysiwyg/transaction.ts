@@ -1,4 +1,5 @@
-import {fetchPost, fetchPostStrict, fetchSyncPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict, fetchSyncPost, RejectedSave} from "../../util/fetch";
+import {confirmDialog} from "../../dialog/confirmDialog";
 import {focusBlock, focusByWbr, focusSideBlock, getEditorRange} from "../util/selection";
 import {
     getContenteditableElement,
@@ -17,11 +18,11 @@ import {processRender} from "../util/processCode";
 import {highlightRender} from "../render/highlightRender";
 import {hasClosestBlock, hasClosestByAttribute, hasTopClosestByAttribute, isInEmbedBlock} from "../util/hasClosest";
 import {zoomOut} from "../../menus/protyle";
-import {disabledProtyle, enableProtyle, onGet} from "../util/onGet";
+import {disabledProtyle, onGet, setReadonlyByConfig} from "../util/onGet";
 import {getAllModels} from "../../layout/getAll";
 import {avRender, refreshAV} from "../render/av/render";
 import {removeFoldHeading} from "../util/heading";
-import {cancelSB, genEmptyElement, genSBElement, refreshSbResize} from "../../block/util";
+import {cancelSB, genEmptyElement, genSBElement, initColumnHandle, refreshSbResize} from "../../block/util";
 import {hideElements} from "../ui/hideElements";
 import {reloadProtyle} from "../util/reload";
 import {countBlockWord} from "../../layout/status";
@@ -30,7 +31,100 @@ import {processClonePHElement} from "../render/util";
 import {scrollCenter} from "../../util/highlightById";
 import {setFold} from "../util/blockFold";
 import {isEncryptedBox} from "../../util/pathName";
-import {queueTransaction} from "../util/transactionQueue";
+import {discardPausedWrites, hasPausedWrites, linkMoveRecovery, queueTransaction, releaseMoveRecovery, retryPausedWrites, storedRevision, waitForPendingTransactions} from "../util/transactionQueue";
+
+const showStructuralFailure = (editor: IProtyle, rootID: string, revision: number, error: unknown, source?: IProtyle) => {
+    if (!hasPausedWrites(editor) || editor.block.rootID !== rootID || editor.element.querySelector(":scope > .protyle-save-error")) return;
+    const panel = document.createElement("div");
+    panel.className = "protyle-save-error";
+    panel.setAttribute("role", "alert");
+    const message = document.createElement("span");
+    const retry = document.createElement("button");
+    retry.className = "b3-button";
+    retry.textContent = window.scribli.languages.retry;
+    const reload = document.createElement("button");
+    reload.className = "b3-button b3-button--outline";
+    reload.textContent = source ? window.scribli.languages.reloadBothNotes : window.scribli.languages.reloadSavedNote;
+    const update = (reason: unknown) => {
+        retry.hidden = !!source || storedRevision(editor) !== revision || !(reason instanceof RejectedSave);
+        message.textContent = source ? window.scribli.languages.moveUnconfirmed :
+            retry.hidden ? window.scribli.languages.editUnconfirmed : window.scribli.languages.editRejected;
+    };
+    update(error);
+    panel.append(message, retry, reload);
+    editor.contentElement.before(panel);
+    const editors = source ? [editor, source] : [editor];
+    if (source) linkMoveRecovery(source, editor);
+    const changed = () => {
+        retry.hidden = true;
+        message.textContent = source ? window.scribli.languages.moveUnconfirmed : window.scribli.languages.editUnconfirmed;
+    };
+    editor.element.addEventListener("scribli:stored-change", changed);
+    const paused = editors.flatMap(item => [item.contentElement, item.breadcrumb?.element.parentElement, item.gutter?.element])
+        .filter(element => element && !element.inert);
+    paused.forEach(element => element.inert = true);
+    const current = () => panel.isConnected && editor.block.rootID === rootID;
+    const finish = () => {
+        editor.element.removeEventListener("scribli:stored-change", changed);
+        panel.remove();
+        paused.forEach(element => element.inert = false);
+    };
+    panel.addEventListener("keydown", event => event.stopPropagation());
+    retry.onclick = async () => {
+        if (!current() || retry.hidden || editor.disabled || window.scribli.config.readonly) return;
+        retry.disabled = reload.disabled = true;
+        await waitForPendingTransactions(editor);
+        if (!current() || retry.hidden) {
+            reload.disabled = false;
+            return;
+        }
+        const results = await retryPausedWrites(editor);
+        if (!current()) return;
+        if (hasPausedWrites(editor)) {
+            const failure = results.find(result => result.status === "rejected");
+            update(failure?.status === "rejected" ? failure.reason : undefined);
+            retry.disabled = reload.disabled = false;
+            (retry.hidden ? reload : retry).focus();
+            return;
+        }
+        finish();
+        editor.wysiwyg.element.focus({preventScroll: true});
+    };
+    const loadSaved = async () => {
+        if (!current() || reload.disabled) return;
+        retry.disabled = reload.disabled = true;
+        await Promise.all(editors.map(item => waitForPendingTransactions(item)));
+        if (!current()) return;
+        let remaining = editors.length;
+        for (const item of editors) {
+            item.wysiwyg.lastHTMLs = {};
+            reloadProtyle(item, item === editor, true, () => {
+                if (--remaining === 0) {
+                    if (source) releaseMoveRecovery(source);
+                    discardPausedWrites(editor);
+                    finish();
+                }
+            });
+        }
+    };
+    reload.onclick = () => {
+        const restore = () => reload.focus({preventScroll: true});
+        const dialog = confirmDialog(reload.textContent, source ? window.scribli.languages.reloadBothNotesConfirm : window.scribli.languages.reloadSavedNoteConfirm,
+            loadSaved, restore, false, restore);
+        const buttons = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-dialog__action button");
+        buttons[0].focus({preventScroll: true});
+        dialog.element.addEventListener("keydown", event => {
+            if (event.key === "Tab") {
+                event.preventDefault();
+                buttons[event.target === buttons[0] ? 1 : 0].focus();
+            } else if (event.key === "Escape") {
+                event.preventDefault();
+                buttons[0].click();
+            }
+            event.stopPropagation();
+        });
+    };
+};
 
 const removeTopElement = (updateElement: Element, protyle: IProtyle) => {
     const topAloneElement = getTopAloneElement(updateElement);
@@ -84,10 +178,12 @@ const syncFoldAttr = (element: Element, operation: IOperation) => {
 
 const promiseTransaction = (options: {
     protyle: IProtyle,
+    moveSource?: IProtyle,
     doOperations: IOperation[],
     undoOperations: IOperation[],
     skipSync: boolean,
     callback?: () => void,
+    onError?: (error: unknown) => void,
 }) => {
     const protyle = options.protyle;
     const pendingEmbedElements = new Set<Element>();
@@ -367,6 +463,10 @@ const promiseTransaction = (options: {
             focusByWbr(emptyElement, range);
         }
     }
+    const rootID = protyle.block.rootID;
+    const revision = storedRevision(protyle);
+    const source = options.moveSource;
+    const sourceID = source?.block.rootID;
     queueTransaction(protyle, () => fetchPostStrict("/api/transactions", {
         session: protyle.id,
         app: Constants.SCRIBLI_APPID,
@@ -395,7 +495,11 @@ const promiseTransaction = (options: {
             }
         });
         options.callback?.();
-    }));
+    }), options.doOperations).catch(error => {
+        options.onError?.(error);
+        showStructuralFailure(protyle, rootID, revision, error,
+            source?.element.isConnected && source.block.rootID === sourceID ? source : undefined);
+    });
 };
 
 const containsOperationAnchor = (element: Element, operation: IOperation) => {
@@ -486,6 +590,15 @@ const updateBlock = (updateElements: Element[], protyle: IProtyle, operation: IO
         item = item.nextElementSibling;
         item.previousElementSibling.remove();
 
+        // History can snapshot a query while its results are still loading.
+        if (item.getAttribute("data-type") === "NodeBlockQueryEmbed") {
+            item.removeAttribute("data-render");
+        }
+        if (item.parentElement?.getAttribute("data-sb-layout") === "col") {
+            [item.previousElementSibling, item.nextElementSibling].forEach(neighbor => {
+                if (neighbor?.classList.contains("sb__resize")) initColumnHandle(neighbor as HTMLElement);
+            });
+        }
         const wbrElement = item.querySelector("wbr");
         if (isRangeBlock && isUndo) {
             if (wbrElement) {
@@ -517,6 +630,9 @@ export const onTransaction = (protyle: IProtyle, operations: IOperation[], isUnd
     if (protyle.wysiwyg.element.firstElementChild?.classList.contains("protyle-password")) {
         return;
     }
+    // A complete document has no child element representing its root.
+    const atEditorRoot = (parentID: string) => !protyle.options.backlinkData && parentID === protyle.block.parentID &&
+        (!protyle.block.showAll || (isUndo && parentID === protyle.block.rootID && protyle.block.id === protyle.block.rootID));
     operations.forEach(operation => {
         const updateElements: Element[] = [];
         Array.from(protyle.wysiwyg.element.querySelectorAll(`[data-node-id="${operation.id}"]`)).forEach(item => {
@@ -706,15 +822,7 @@ export const onTransaction = (protyle: IProtyle, operations: IOperation[], isUnd
                     resize(protyle);
                 }
                 if (data.new[Constants.CUSTOM_SY_READONLY] !== data.old[Constants.CUSTOM_SY_READONLY]) {
-                    let customReadOnly = data.new[Constants.CUSTOM_SY_READONLY];
-                    if (!customReadOnly) {
-                        customReadOnly = window.scribli.config.editor.readOnly ? "true" : "false";
-                    }
-                    if (customReadOnly === "true") {
-                        disabledProtyle(protyle);
-                    } else {
-                        enableProtyle(protyle);
-                    }
+                    setReadonlyByConfig(protyle, true);
                 }
                 if (data.new.icon !== data.old.icon ||
                     data.new["title-img"] !== data.old["title-img"] ||
@@ -852,7 +960,7 @@ export const onTransaction = (protyle: IProtyle, operations: IOperation[], isUnd
                 }
             } else if (updateElements.length > 0) {
                 const parentElement = protyle.wysiwyg.element.querySelectorAll(`[data-node-id="${operation.parentID}"]`);
-                if (!protyle.options.backlinkData && operation.parentID === protyle.block.parentID && !protyle.block.showAll) {
+                if (atEditorRoot(operation.parentID)) {
                     protyle.wysiwyg.element.prepend(processClonePHElement(updateElements[0].cloneNode(true) as Element));
                     hasFind = true;
                 } else if (parentElement.length === 0 && protyle.options.backlinkData && isUndo && getSelection().rangeCount > 0) {
@@ -963,7 +1071,7 @@ export const onTransaction = (protyle: IProtyle, operations: IOperation[], isUnd
                         blockRender(protyle, embedElement);
                     }
                 });
-                if (!protyle.options.backlinkData && operation.parentID === protyle.block.parentID && !protyle.block.showAll) {
+                if (atEditorRoot(operation.parentID)) {
                     protyle.wysiwyg.element.insertAdjacentHTML("afterbegin", operation.data);
                     cursorElements.push(protyle.wysiwyg.element.firstElementChild);
                 } else if (parentElement.length === 0 && protyle.options.backlinkData && isUndo && getSelection().rangeCount > 0) {
@@ -1516,20 +1624,27 @@ export const turnsOneInto = async (options: {
 
 export const transaction = (protyle: IProtyle, doOperations: IOperation[], undoOperations?: IOperation[],
                             options?: {
+                                moveSource?: IProtyle,
                                 skipSync?: boolean,
                                 callback?: () => void,
+                                onError?: (error: unknown) => void,
                             }) => {
     if (doOperations.length === 0) {
         return;
     }
     if (!protyle) {
-        fetchPost("/api/transactions", {
+        const payload = {
             session: Constants.SCRIBLI_APPID,
             app: Constants.SCRIBLI_APPID,
             transactions: [{
                 doOperations
             }]
-        }, options?.callback);
+        };
+        if (options?.onError) {
+            void fetchPostStrict("/api/transactions", payload, options.callback).catch(options.onError);
+        } else {
+            fetchPost("/api/transactions", payload, options?.callback);
+        }
         return;
     }
     if (undoOperations) {
@@ -1544,10 +1659,12 @@ export const transaction = (protyle: IProtyle, doOperations: IOperation[], undoO
     }
     promiseTransaction({
         protyle: protyle,
+        moveSource: options?.moveSource,
         doOperations: doOperations,
         undoOperations: undoOperations,
         skipSync: options?.skipSync,
         callback: options?.callback,
+        onError: options?.onError,
     });
     doOperations.find(item => {
         if (item.action === "insert") {

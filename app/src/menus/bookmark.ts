@@ -1,6 +1,6 @@
 import {MenuItem} from "./Menu";
 import {Dialog} from "../dialog";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchPostStrict} from "../util/fetch";
 import {confirmDialog} from "../dialog/confirmDialog";
 import {escapeHtml} from "../util/escape";
 import {copySubMenu} from "./commonMenuItem";
@@ -25,7 +25,8 @@ export const openBookmarkMenu = (element: HTMLElement, event: MouseEvent, bookma
                 const oldBookmark = element.querySelector(".b3-list-item__text").textContent;
                 const dialog = new Dialog({
                     title: window.scribli.languages.rename,
-                    content: `<div class="b3-dialog__content"><input class="b3-text-field fn__block"></div>
+                    content: `<div class="b3-dialog__content"><input aria-label="${window.scribli.languages.bookmark}" class="b3-text-field fn__block">
+<div class="ft__error ft__breakword" role="alert"></div></div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
     <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
@@ -33,7 +34,7 @@ export const openBookmarkMenu = (element: HTMLElement, event: MouseEvent, bookma
                     width: isMobile() ? "92vw" : "520px",
                 });
                 dialog.element.setAttribute("data-key", Constants.DIALOG_RENAMEBOOKMARK);
-                const btnsElement = dialog.element.querySelectorAll(".b3-button");
+                const btnsElement = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-button");
                 btnsElement[0].addEventListener("click", () => {
                     dialog.destroy();
                 });
@@ -44,13 +45,31 @@ export const openBookmarkMenu = (element: HTMLElement, event: MouseEvent, bookma
                 inputElement.value = oldBookmark;
                 inputElement.focus();
                 inputElement.select();
-                btnsElement[1].addEventListener("click", () => {
-                    fetchPost("/api/bookmark/renameBookmark", {
-                        oldBookmark,
-                        newBookmark: inputElement.value
-                    }, () => {
+                btnsElement[1].addEventListener("click", async () => {
+                    const alert = dialog.element.querySelector('[role="alert"]');
+                    const newBookmark = inputElement.value.trim();
+                    if (!newBookmark) {
+                        alert.textContent = window.scribli.languages._kernel[126];
+                        inputElement.focus();
+                        return;
+                    }
+                    if (newBookmark === oldBookmark) {
                         dialog.destroy();
-                    });
+                        return;
+                    }
+                    dialog.setCloseDisabled(true);
+                    inputElement.disabled = btnsElement[0].disabled = btnsElement[1].disabled = true;
+                    alert.textContent = "";
+                    try {
+                        await fetchPostStrict("/api/bookmark/renameBookmark", {oldBookmark, newBookmark});
+                        dialog.destroy();
+                    } catch (error) {
+                        dialog.setCloseDisabled(false);
+                        inputElement.disabled = btnsElement[0].disabled = btnsElement[1].disabled = false;
+                        alert.textContent = error.message;
+                        btnsElement[1].textContent = window.scribli.languages.retry;
+                        inputElement.focus();
+                    }
                 });
             }
         }).element);
@@ -72,17 +91,14 @@ export const openBookmarkMenu = (element: HTMLElement, event: MouseEvent, bookma
             label: window.scribli.languages.remove,
             click: () => {
                 const bookmarkText = element.querySelector(".b3-list-item__text").textContent;
-                confirmDialog(window.scribli.languages.deleteOpConfirm, window.scribli.languages.removeBookmark.replace("${x}", `<b>${escapeHtml(bookmarkText)}</b>`), () => {
+                confirmDialog(window.scribli.languages.deleteOpConfirm, window.scribli.languages.removeBookmark.replace("${x}", () => `<b>${escapeHtml(bookmarkText)}</b>`), () => {
                     if (id) {
                         fetchPost("/api/attr/setBlockAttrs", {id, attrs: {bookmark: ""}}, () => {
                             bookmarkObj.update();
-                        });
-                        document.querySelectorAll(`.protyle-wysiwyg [data-node-id="${id}"]`).forEach((item) => {
-                            item.setAttribute("bookmark", "");
-                            const bookmarkElement = item.querySelector(".protyle-attr--bookmark");
-                            if (bookmarkElement) {
-                                bookmarkElement.remove();
-                            }
+                            document.querySelectorAll(`.protyle-wysiwyg [data-node-id="${id}"]`).forEach((item) => {
+                                item.removeAttribute("bookmark");
+                                item.querySelector(":scope > .protyle-attr > .protyle-attr--bookmark")?.remove();
+                            });
                         });
                     } else {
                         fetchPost("/api/bookmark/removeBookmark", {bookmark: bookmarkText});

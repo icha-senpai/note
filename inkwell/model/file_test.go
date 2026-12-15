@@ -152,6 +152,30 @@ func TestMoveDocsRejectsInvalidPathsBeforeMoving(t *testing.T) {
 	}
 }
 
+func TestSortRejectsStaleFileTree(t *testing.T) {
+	f := setupFileOperationTest(t)
+	Conf.Sync = conf.NewSync()
+	for _, paths := range [][]string{
+		{f.sourcePath, "/20260718000003-abcdefg.sy"},
+		{f.targetPath, "/20260718000003-abcdefg" + f.sourcePath},
+		{f.sourcePath, f.sourcePath},
+	} {
+		if err := ChangeFileTreeSort(f.box.ID, paths); err == nil {
+			t.Fatalf("accepted stale order %v", paths)
+		}
+	}
+	if err := ChangeBoxSort([]string{f.box.ID, f.box.ID}); err == nil {
+		t.Fatal("accepted duplicate notebook")
+	}
+	if err := ChangeFileTreeSort(f.box.ID, []string{f.targetPath, f.sourcePath}); err != nil {
+		t.Fatal(err)
+	}
+	order, err := readSortConfMap(filepath.Join(util.DataDir, f.box.ID, ".scribli", "sort.json"))
+	if err != nil || order[f.sourceID] != 2 || order[util.GetTreeID(f.targetPath)] != 1 {
+		t.Fatalf("unexpected saved order %v: %v", order, err)
+	}
+}
+
 func TestSortSearchDocResults(t *testing.T) {
 	results := []searchDocResult{
 		{data: map[string]string{"hPath": "A/middle-school-math"}},

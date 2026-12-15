@@ -194,6 +194,15 @@ export const initUI = (protyle: IProtyle) => {
         }
     });
     let overAttr = false;
+    // Typing hides the handle without a mouseleave. Restore it on movement within the same paragraph.
+    protyle.wysiwyg.element.addEventListener("mousemove", (event: MouseEvent & {target: HTMLElement}) => {
+        if (event.buttons || !protyle.gutter?.element.classList.contains("fn__none") ||
+            window.scribli.dragElement || !window.scribli.menus.menu.element.classList.contains("fn__none")) return;
+        const block = hasClosestBlock(event.target);
+        if (block && block.parentElement === protyle.wysiwyg.element && block.dataset.type === "NodeParagraph") {
+            protyle.gutter.render(protyle, block, event.target);
+        }
+    });
     protyle.element.addEventListener("mouseover", (event: KeyboardEvent & {
         target: HTMLElement
     }) => {
@@ -299,7 +308,7 @@ export const removeLoading = (protyle: IProtyle) => {
     });
 };
 
-export const setPadding = (protyle: IProtyle) => {
+export const setPadding = (protyle: IProtyle, preview = false) => {
     if (protyle.options.action.includes(Constants.CB_GET_HISTORY)) {
         return {
             width: 0,
@@ -330,7 +339,7 @@ export const setPadding = (protyle: IProtyle) => {
     protyle.element.style.setProperty("--b3-width-protyle-content", protyle.contentElement.clientWidth + "px");
     const realWidth = protyle.wysiwyg.element.getAttribute("data-realwidth");
     const newWidth = protyle.wysiwyg.element.clientWidth - paddingLeft - paddingRight;
-    protyle.wysiwyg.element.setAttribute("data-realwidth", newWidth.toString());
+    if (!preview) protyle.wysiwyg.element.setAttribute("data-realwidth", newWidth.toString());
     protyle.element.style.setProperty("--b3-width-protyle-wysiwyg", newWidth.toString() + "px");
     return {
         width: realWidth ? Math.abs(parseFloat(realWidth) - newWidth) : 0,

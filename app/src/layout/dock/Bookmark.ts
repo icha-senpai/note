@@ -11,13 +11,11 @@ import {openBookmarkMenu} from "../../menus/bookmark";
 import {App} from "../../index";
 import {Constants} from "../../constants";
 import {checkFold} from "../../util/noRelyPCFunction";
+import {bindTreeKeys, refreshTree} from "./refreshTree";
 
 export class Bookmark extends Model {
-    private openNodes: string[];
     public tree: Tree;
     private element: Element;
-    private updating = false;
-    private updatePending = false;
     private dragoverElement: HTMLElement;
     private dragenterCounter = 0;
 
@@ -133,6 +131,7 @@ export class Bookmark extends Model {
             },
         });
         this.bindDropEvent();
+        bindTreeKeys(this.tree.element);
         this.element.querySelector('[data-type="collapse"]').addEventListener("click", () => {
             this.tree.collapseAll();
         });
@@ -200,39 +199,20 @@ export class Bookmark extends Model {
     }
 
     public update() {
-        const element = this.element.querySelector('.block__icon[data-type="refresh"] svg');
-        if (this.updating) {
-            this.updatePending = true;
-            return;
-        }
-        this.updating = true;
-        element.classList.add("fn__rotate");
-        fetchPost("/api/bookmark/getBookmark", {}, response => {
-            if (this.openNodes) {
-                this.openNodes = this.tree.getExpandIds();
-            }
+        refreshTree(this.element, "/api/bookmark/getBookmark", {}, response => {
+            const openNodes = this.tree.element.querySelector("li[data-treetype]") ? this.tree.getExpandIds() : undefined;
             this.tree.updateData(response.data);
             if (response.data.length === 0) {
                 this.tree.element.querySelector(".b3-list--empty").textContent = window.scribli.languages.bookmarkEmptyAction;
             }
-            if (this.openNodes) {
-                this.tree.setExpandIds(this.openNodes);
-            } else {
-                this.openNodes = this.tree.getExpandIds();
-            }
+            if (openNodes) this.tree.setExpandIds(openNodes);
             this.tree.element.querySelectorAll(":scope > ul > li[data-treetype=\"bookmark\"]:not([data-node-id])").forEach((item: HTMLElement, index) => {
                 const bookmark = response.data[index];
                 if (bookmark) {
                     item.dataset.bookmark = bookmark.name;
                 }
             });
-            element.classList.remove("fn__rotate");
-            this.updating = false;
-            if (this.updatePending) {
-                this.updatePending = false;
-                this.update();
-            }
-        });
+        }, () => this.update());
     }
 
     private bindDropEvent() {

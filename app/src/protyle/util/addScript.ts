@@ -17,8 +17,8 @@ export const addScriptSync = async (path: string, id: string) => {
     }
 };
 
-export const addScript = (path: string, id: string) => {
-    return new Promise((resolve) => {
+export const addScript = (path: string, id: string, failureMessage?: string) => {
+    return new Promise((resolve, reject) => {
         if (document.getElementById(id)) {
             resolve(false);
             return false;
@@ -26,7 +26,12 @@ export const addScript = (path: string, id: string) => {
         const scriptElement = document.createElement("script");
         scriptElement.src = path;
         scriptElement.async = true;
-        document.head.appendChild(scriptElement);
+        if (failureMessage) {
+            scriptElement.onerror = () => {
+                scriptElement.remove();
+                reject(new Error(failureMessage));
+            };
+        }
         scriptElement.onload = () => {
             if (document.getElementById(id)) {
                 scriptElement.remove();
@@ -36,5 +41,6 @@ export const addScript = (path: string, id: string) => {
             scriptElement.id = id;
             resolve(true);
         };
+        document.head.appendChild(scriptElement);
     });
 };

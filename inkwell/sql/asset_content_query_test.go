@@ -21,6 +21,52 @@ import (
 	"testing"
 )
 
+func TestAssetContentRefreshRollbackAndQueuedEdits(t *testing.T) {
+	db, err := gosql.Open("sqlite3_extended", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`CREATE TABLE asset_contents_fts_case_insensitive
+		(id TEXT, name TEXT, ext TEXT, path TEXT, size INTEGER, updated INTEGER, content TEXT CHECK(content != 'reject'))`); err != nil {
+		t.Fatal(err)
+	}
+	oldDB, oldQueue := assetContentDB, assetContentOperationQueue
+	assetContentDB, assetContentOperationQueue = db, nil
+	defer func() { assetContentDB, assetContentOperationQueue = oldDB, oldQueue }()
+	file := func(text string) *AssetContent { return &AssetContent{Path: "assets/test.txt", Content: text} }
+	check := func(want string) {
+		t.Helper()
+		var count int
+		var got string
+		if err := db.QueryRow("SELECT COUNT(*), content FROM asset_contents_fts_case_insensitive").Scan(&count, &got); err != nil || count != 1 || got != want {
+			t.Fatalf("wanted one %q, got %d %q: %v", want, count, got, err)
+		}
+	}
+	ReplaceAssetContentQueue(file("original"))
+	FlushAssetContentQueue()
+	ReplaceAssetContentQueue(file("waiting"))
+	if err := RefreshAssetContentIndex(func() ([]*AssetContent, error) {
+		return []*AssetContent{file("reject")}, nil
+	}); err == nil {
+		t.Fatal("expected failed insert")
+	}
+	check("original")
+	FlushAssetContentQueue()
+	check("waiting")
+	ReplaceAssetContentQueue(file("obsolete"))
+	if err := RefreshAssetContentIndex(func() ([]*AssetContent, error) {
+		ReplaceAssetContentQueue(file("latest"))
+		return []*AssetContent{file("snapshot")}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check("snapshot")
+	FlushAssetContentQueue()
+	check("latest")
+}
+
 func TestAssetContentQueryArguments(t *testing.T) {
 	testDB, err := gosql.Open("sqlite3_extended", ":memory:")
 	if err != nil {

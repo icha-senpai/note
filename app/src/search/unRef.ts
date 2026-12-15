@@ -1,5 +1,6 @@
 import {Constants} from "../constants";
-import {fetchPost} from "../util/fetch";
+import {fetchSyncPost} from "../util/fetch";
+import {beginSearchRead, bindSearchButtons, showSearchRetry} from "./panel";
 import {setStorageVal} from "../protyle/util/compatibility";
 import {getArticle, getAttr} from "./util";
 import {escapeAriaLabel, escapeLessThans} from "../util/escape";
@@ -14,15 +15,12 @@ export const openSearchUnRef = (element: HTMLElement, editor: Protyle) => {
     window.scribli.menus.menu.remove();
     element.previousElementSibling.previousElementSibling.classList.add("fn__none");
     element.classList.remove("fn__none");
-    if (element.querySelector("#searchUnRefResult").innerHTML) {
-        return;
-    }
-    const loadingElement =  element.parentElement.querySelector(".fn__loading") as HTMLElement;
-    loadingElement.classList.remove("fn__none");
-    loadingElement.style.top = "42px";
-    if (element.querySelector("#searchUnRefList").innerHTML !== "") {
-        return;
-    }
+    const list = element.querySelector<HTMLElement>("#searchUnRefList");
+    list.tabIndex = 0;
+    list.focus();
+    if (element.dataset.initialized) return getUnRefList(element, editor);
+    element.dataset.initialized = "true";
+    bindSearchButtons(element.querySelector(".block__icons"));
     const localSearch = window.scribli.storage[Constants.LOCAL_SEARCHUNREF] as ISearchAssetOption;
     if (localSearch.layout === 1) {
         if (localSearch.col) {
@@ -88,17 +86,23 @@ export const openSearchUnRef = (element: HTMLElement, editor: Protyle) => {
 };
 
 export const getUnRefList = (element: Element, edit: Protyle, page = 1) => {
+    const list = element.querySelector("#searchUnRefList");
+    const current = beginSearchRead(list);
+    edit.protyle.element.classList.add("fn__none");
+    element.querySelector(".search__drag").classList.add("fn__none");
+    element.querySelector("#searchUnRefResult").replaceChildren();
     const previousElement = element.querySelector('[data-type="unRefPrevious"]');
-    if (page > 1) {
-        previousElement.removeAttribute("disabled");
-    } else {
-        previousElement.setAttribute("disabled", "disabled");
-    }
-    fetchPost("/api/search/listInvalidBlockRefs", {
-        page,
-    }, (response) => {
-        element.parentElement.querySelector(".fn__loading").classList.add("fn__none");
-        const nextElement = element.querySelector('[data-type="unRefNext"]');
+    const nextElement = element.querySelector('[data-type="unRefNext"]');
+    previousElement.setAttribute("disabled", "disabled");
+    nextElement.setAttribute("disabled", "disabled");
+    void fetchSyncPost("/api/search/listInvalidBlockRefs", {page}, undefined, true).then(response => {
+        if (!current()) return;
+        if (response.code || !Array.isArray(response.data?.blocks)) throw new Error(response.msg);
+        if (page > 1 && !response.data.blocks.length) {
+            getUnRefList(element, edit, Math.min(page - 1, response.data.pageCount || 1));
+            return;
+        }
+        if (page > 1) previousElement.removeAttribute("disabled");
         if (page < response.data.pageCount) {
             nextElement.removeAttribute("disabled");
         } else {
@@ -131,6 +135,10 @@ ${getAttr(item)}
         element.querySelector("#searchUnRefList").innerHTML = resultHTML || `<div class="search__empty">
     ${window.scribli.languages.emptyContent}
 </div>`;
+    }).catch(error => {
+        if (current()) showSearchRetry(list, error.message, () => getUnRefList(element, edit, page));
+    }).finally(() => {
+        if (current()) list.removeAttribute("aria-busy");
     });
 };
 
@@ -184,9 +192,6 @@ export const unRefMoreMenu = (target: Element, element: Element, edit: Protyle) 
         icon: "iconRefresh",
         label: window.scribli.languages.refresh,
         click() {
-            const loadingElement =  element.parentElement.querySelector(".fn__loading") as HTMLElement;
-            loadingElement.classList.remove("fn__none");
-            loadingElement.style.top = "42px";
             getUnRefList(element, edit);
         },
     });

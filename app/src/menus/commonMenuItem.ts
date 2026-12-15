@@ -3,7 +3,7 @@ import {shell} from "electron";
 /// #endif
 import {confirmDialog} from "../dialog/confirmDialog";
 import {getSearch, isMobile, isValidCustomAttrName} from "../util/functions";
-import {isEncryptedBox, isLocalPath, movePathTo, moveToPath, pathPosix} from "../util/pathName";
+import {isEncryptedBox, isLocalPath, movePathTo, pathPosix} from "../util/pathName";
 import {MenuItem} from "./Menu";
 import {onExport, saveExport} from "../protyle/export";
 import {exportMarkdownZip} from "../protyle/export/exportMd";
@@ -879,9 +879,6 @@ export const movePathToMenu = (paths: string[]) => {
                 rootIDs.push(pathPosix().basename(item).replace(".sy", ""));
             });
             movePathTo({
-                cb: (toPath, toNotebook) => {
-                    moveToPath(paths, toNotebook[0], toPath[0]);
-                },
                 paths,
                 flashcard: false,
                 rootIDs,

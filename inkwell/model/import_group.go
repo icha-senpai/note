@@ -27,10 +27,13 @@ func (s *knowledgeState) rollbackGroup(req KnowledgeRequest, source, path string
 	p := kitIntent{Box: req.Notebook, Revision: s.revision}
 	ids := map[string]bool{}
 	dir := filepath.Join(util.DataDir, req.Notebook, "storage", "database-recovery")
+	// A completed rollback changes the tables, so check its receipt before comparing revisions.
 	for _, e := range j.Events {
 		if e.Action == "rollback_import" && e.Object == doc {
 			return nil, errors.New("import already rolled back")
 		}
+	}
+	for _, e := range j.Events {
 		r := e.ImportReceipt
 		if r == nil || !r.Group || r.Document != doc {
 			continue

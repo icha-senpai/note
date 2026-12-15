@@ -7,6 +7,7 @@ import {genLinkText, resolveLinkDest} from "./util";
 
 export class Link extends ToolbarItem {
     public element: HTMLElement;
+    private request = 0;
 
     constructor(protyle: IProtyle, menuItem: IMenuItem) {
         super(protyle, menuItem);
@@ -15,10 +16,13 @@ export class Link extends ToolbarItem {
             event.stopPropagation();
 
             const range = protyle.toolbar.range;
+            const request = ++this.request;
             const nodeElement = hasClosestBlock(range.startContainer);
-            if (!nodeElement) {
+            if (!nodeElement || protyle.disabled) {
                 return;
             }
+            const selection = range.cloneRange();
+            const original = nodeElement.textContent;
             const aElement = hasClosestByAttribute(range.startContainer, "data-type", "a");
             if (aElement) {
                 linkMenu(protyle, aElement);
@@ -63,11 +67,19 @@ export class Link extends ToolbarItem {
             } catch (e) {
                 console.log(e);
             }
+            const active = getSelection();
+            const current = active.rangeCount ? active.getRangeAt(0) : null;
+            if (request !== this.request || protyle.disabled || !nodeElement.isConnected || original !== nodeElement.textContent ||
+                !current || current.compareBoundaryPoints(Range.START_TO_START, selection) !== 0 ||
+                current.compareBoundaryPoints(Range.END_TO_END, selection) !== 0 ||
+                document.activeElement.closest(".protyle-util, #commonMenu") ||
+                document.activeElement.closest(".b3-dialog") !== nodeElement.closest(".b3-dialog")) return;
+            protyle.toolbar.range = selection;
             const linkElements = protyle.toolbar.setInlineMark(protyle, "a", "range", {
                 type: "a",
                 color: dataHref + (dataText ? Constants.ZWSP + dataText : "")
             });
-            if (showMenu) {
+            if (showMenu && linkElements?.length) {
                 linkMenu(protyle, linkElements[0] as HTMLElement, true);
             }
         });

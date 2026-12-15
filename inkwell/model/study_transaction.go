@@ -31,6 +31,7 @@ type studySource struct {
 	Path      string
 	Before    []byte
 	AfterHash string
+	Deleted   bool `json:",omitempty"`
 	after     []byte
 }
 
@@ -299,7 +300,7 @@ func (f *studySource) replace(rollback, checkOnly bool) error {
 		if original {
 			return nil
 		}
-		if raw == nil || resourceHash(raw) != f.AfterHash {
+		if f.Deleted && raw != nil || !f.Deleted && (raw == nil || resourceHash(raw) != f.AfterHash) {
 			return errors.New("study rollback blocked by a newer edit")
 		}
 		data = f.Before
@@ -339,7 +340,7 @@ func (s *studyMutation) install() error {
 	}
 	var files []*studySource
 	for _, f := range s.sources {
-		if f.after == nil || bytes.Equal(f.Before, f.after) {
+		if !f.Deleted && (f.after == nil || bytes.Equal(f.Before, f.after)) {
 			continue
 		}
 		if err := f.replace(false, true); err != nil {
@@ -450,6 +451,10 @@ func recoverStudyMutation() error {
 		if f == nil || len(f.AfterHash) != 64 || f.Before == nil && !strings.HasPrefix(f.Path, "storage/riff/") {
 			return errors.New("invalid study recovery entry")
 		}
+		if f.Deleted && (f.Before == nil || !strings.HasPrefix(f.Path, "storage/riff/") ||
+			!strings.HasSuffix(f.Path, ".deck") && !strings.HasSuffix(f.Path, ".cards")) {
+			return errors.New("invalid study deletion entry")
+		}
 		if err = f.replace(true, true); err != nil {
 			return err
 		}
@@ -488,6 +493,12 @@ func (s *studyMutation) commitLocked() error {
 				return err
 			}
 			raw, err := filelock.ReadFile(path)
+			if f.Deleted {
+				if !os.IsNotExist(err) {
+					return errors.New("study deck changed during removal")
+				}
+				continue
+			}
 			if err != nil || resourceHash(raw) != f.AfterHash {
 				return errors.New("study source changed during commit")
 			}
@@ -498,6 +509,13 @@ func (s *studyMutation) commitLocked() error {
 	}
 	for id := range s.dirty {
 		Decks[id] = s.decks[id]
+	}
+	for id := range s.decks {
+		if s.sources["storage/riff/"+id+".deck"].Deleted {
+			delete(Decks, id)
+			clear(reviewCardCache)
+			clear(skipCardCache)
+		}
 	}
 	return nil
 }

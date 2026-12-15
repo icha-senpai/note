@@ -1,6 +1,7 @@
 import {Constants} from "../constants";
-import {fetchPost} from "../util/fetch";
-import {escapeAriaLabel} from "../util/escape";
+import {fetchSyncPost} from "../util/fetch";
+import {beginSearchRead, bindSearchButtons, showSearchRetry} from "./panel";
+import {escapeAriaLabel, escapeHtml} from "../util/escape";
 import {setStorageVal, updateHotkeyTip} from "../protyle/util/compatibility";
 import {genQueryHTML} from "./util";
 import {MenuItem} from "../menus/Menu";
@@ -14,12 +15,10 @@ export const openSearchAsset = (element: HTMLElement, isStick: boolean) => {
     element.classList.remove("fn__none");
     if (element.innerHTML) {
         (element.querySelector("#searchAssetInput") as HTMLInputElement).select();
+        assetInputEvent(element);
         return;
     }
     const localSearch = window.scribli.storage[Constants.LOCAL_SEARCHASSET] as ISearchAssetOption;
-    const loadingElement = element.parentElement.querySelector(".fn__loading") as HTMLElement;
-    loadingElement.classList.remove("fn__none");
-    loadingElement.style.top = "84px";
     let enterTip = "";
     /// #if !BROWSER
     enterTip = `<kbd>${window.scribli.languages.enterKey}/${window.scribli.languages.doubleClick}</kbd> ${window.scribli.languages.showInFolder}`;
@@ -45,7 +44,7 @@ export const openSearchAsset = (element: HTMLElement, isStick: boolean) => {
             <svg data-menu="true" class="b3-form__icon-icon"><use xlink:href="#iconSearch"></use></svg>
             <svg class="search__arrowdown"><use xlink:href="#iconDown"></use></svg>
         </span>
-        <input id="searchAssetInput" value="${localSearch.k}" class="b3-text-field b3-text-field--text" placeholder="${window.scribli.languages.keyword}">
+        <input id="searchAssetInput" class="b3-text-field b3-text-field--text" placeholder="${window.scribli.languages.keyword}">
     </div>
     <div class="block__icons">
         <span data-type="assetRefresh" aria-label="${window.scribli.languages.refresh}" class="block__icon ariaLabel" data-position="9south">
@@ -87,6 +86,8 @@ export const openSearchAsset = (element: HTMLElement, isStick: boolean) => {
     }
 
     const searchInputElement = element.querySelector("#searchAssetInput") as HTMLInputElement;
+    bindSearchButtons(element);
+    searchInputElement.value = localSearch.k || "";
     searchInputElement.select();
     searchInputElement.addEventListener("compositionend", (event: InputEvent) => {
         if (event.isComposing) {
@@ -124,6 +125,7 @@ export const openSearchAsset = (element: HTMLElement, isStick: boolean) => {
 
         previewElement.classList.remove("fn__flex-1");
         previewElement.style[direction === "lr" ? "width" : "height"] = nextSize + "px";
+        const previousSelect = element.style.userSelect;
         element.style.userSelect = "none";
         documentSelf.onmousemove = (moveEvent: MouseEvent) => {
             moveEvent.preventDefault();
@@ -137,7 +139,7 @@ export const openSearchAsset = (element: HTMLElement, isStick: boolean) => {
         };
 
         documentSelf.onmouseup = () => {
-            element.style.userSelect = "none";
+            element.style.userSelect = previousSelect;
             documentSelf.onmousemove = null;
             documentSelf.onmouseup = null;
             documentSelf.ondragstart = null;
@@ -157,32 +159,41 @@ export const openSearchAsset = (element: HTMLElement, isStick: boolean) => {
     /// #endif
 };
 
-let inputTimeout: number;
+const timers = new WeakMap<Element, number>();
+const rebuilding = new WeakSet<Element>();
 export const assetInputEvent = (element: Element, localSearch?: ISearchAssetOption, page = 1) => {
-    const loadingElement = element.parentElement.querySelector(".fn__loading") as HTMLElement;
-    loadingElement.classList.remove("fn__none");
-    loadingElement.style.top = "84px";
-    clearTimeout(inputTimeout);
-    inputTimeout = window.setTimeout(() => {
+    if (rebuilding.has(element)) return;
+    const list = element.querySelector("#searchAssetList");
+    const current = beginSearchRead(list);
+    const preview = element.querySelector("#searchAssetPreview");
+    preview.classList.add("fn__none");
+    element.querySelector(".search__drag").classList.add("fn__none");
+    element.querySelector("#searchAssetResult").replaceChildren();
+    const previousElement = element.querySelector('[data-type="assetPrevious"]');
+    const nextElement = element.querySelector('[data-type="assetNext"]');
+    previousElement.setAttribute("disabled", "disabled");
+    nextElement.setAttribute("disabled", "disabled");
+    clearTimeout(timers.get(element));
+    timers.set(element, window.setTimeout(() => {
+        if (!current()) return;
         if (!localSearch) {
             localSearch = window.scribli.storage[Constants.LOCAL_SEARCHASSET] as ISearchAssetOption;
         }
-        const previousElement = element.querySelector('[data-type="assetPrevious"]');
-        if (page > 1) {
-            previousElement.removeAttribute("disabled");
-        } else {
-            previousElement.setAttribute("disabled", "disabled");
-        }
         const searchInputElement = element.querySelector("#searchAssetInput") as HTMLInputElement;
-        fetchPost("/api/search/fullTextSearchAssetContent", {
+        void fetchSyncPost("/api/search/fullTextSearchAssetContent", {
             page,
             query: searchInputElement.value,
             types: localSearch.types,
             method: localSearch.method,
             orderBy: localSearch.sort
-        }, (response) => {
-            loadingElement.classList.add("fn__none");
-            const nextElement = element.querySelector('[data-type="assetNext"]');
+        }, undefined, true).then(response => {
+            if (!current()) return;
+            if (response.code || !Array.isArray(response.data?.assetContents)) throw new Error(response.msg);
+            if (page > 1 && !response.data.assetContents.length) {
+                assetInputEvent(element, localSearch, Math.min(page - 1, response.data.pageCount || 1));
+                return;
+            }
+            if (page > 1) previousElement.removeAttribute("disabled");
             if (page < response.data.pageCount) {
                 nextElement.removeAttribute("disabled");
             } else {
@@ -202,7 +213,7 @@ export const assetInputEvent = (element: Element, localSearch?: ISearchAssetOpti
 <span class="fn__space"></span>
 <span class="b3-list-item__text">${item.content}</span>
 <span class="b3-list-item__meta">${item.hSize}</span>
-<span class="b3-list-item__meta b3-list-item__meta--ellipsis ariaLabel" aria-label="${escapeAriaLabel(item.path)}">${item.name}</span>
+<span class="b3-list-item__meta b3-list-item__meta--ellipsis ariaLabel" aria-label="${escapeAriaLabel(item.path)}">${escapeHtml(item.name)}</span>
 </div>`;
             });
             const previewElement = element.querySelector("#searchAssetPreview");
@@ -219,12 +230,19 @@ export const assetInputEvent = (element: Element, localSearch?: ISearchAssetOpti
             element.querySelector("#searchAssetList").innerHTML = resultHTML || `<div class="search__empty">
     ${window.scribli.languages.emptyContent}
 </div>`;
+        }).catch(error => {
+            if (current()) showSearchRetry(list, error.message, () => assetInputEvent(element, localSearch, page));
+        }).finally(() => {
+            if (current()) list.removeAttribute("aria-busy");
         });
-    }, Constants.TIMEOUT_INPUT);
+    }, Constants.TIMEOUT_INPUT));
 };
 
 export const renderPreview = (element: Element, id: string, query: string, queryMethod: number) => {
-    fetchPost("/api/search/getAssetContent", {id, query, queryMethod}, (response) => {
+    const current = beginSearchRead(element);
+    void fetchSyncPost("/api/search/getAssetContent", {id, query, queryMethod}, undefined, true).then(response => {
+        if (!current()) return;
+        if (response.code || typeof response.data?.assetContent?.content !== "string") throw new Error(response.msg);
         element.innerHTML = `<p style="white-space: pre-wrap;">${response.data.assetContent.content}</p>`;
         const matchElement = element.querySelector("mark");
         if (matchElement) {
@@ -232,6 +250,10 @@ export const renderPreview = (element: Element, id: string, query: string, query
             const contentRect = element.getBoundingClientRect();
             element.scrollTop = element.scrollTop + matchElement.getBoundingClientRect().top - contentRect.top - contentRect.height / 2;
         }
+    }).catch(() => {
+        if (current()) showSearchRetry(element, window.scribli.languages.searchPreviewFailed, () => renderPreview(element, id, query, queryMethod));
+    }).finally(() => {
+        if (current()) element.removeAttribute("aria-busy");
     });
 };
 
@@ -297,7 +319,7 @@ export const assetMethodMenu = (target: HTMLElement, cb: () => void) => {
 
 const filterTypesHTML = (types: IObject) => {
     let html = "";
-    Constants.SCRIBLI_ASSETS_SEARCH.sort((a: string, b: string) => {
+    Constants.SCRIBLI_ASSETS_SEARCH.slice().sort((a: string, b: string) => {
         return a.localeCompare(b);
     }).forEach((type: string) => {
         html += `<label class="fn__flex b3-label">
@@ -313,14 +335,17 @@ const filterTypesHTML = (types: IObject) => {
 
 export const assetFilterMenu = (assetsElement: Element) => {
     const localData = window.scribli.storage[Constants.LOCAL_SEARCHASSET].types;
+    let saving = false;
     const filterDialog = new Dialog({
+        beforeDismiss: () => !saving,
         title: window.scribli.languages.type,
         content: `<div class="b3-dialog__content">${filterTypesHTML(localData)}</div>
+<div role="alert" class="ft__error ft__breakword"></div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
     <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
 </div>`,
-        width: "520px",
+        width: "min(520px, 94vw)",
         height: "70vh",
     });
     filterDialog.element.setAttribute("data-key", Constants.DIALOG_SEARCHASSETSTYPE);
@@ -328,13 +353,33 @@ export const assetFilterMenu = (assetsElement: Element) => {
     btnsElement[0].addEventListener("click", () => {
         filterDialog.destroy();
     });
-    btnsElement[1].addEventListener("click", () => {
-        filterDialog.element.querySelectorAll(".b3-switch").forEach((item: HTMLInputElement) => {
-            localData[item.getAttribute("data-type")] = item.checked;
+    btnsElement[1].addEventListener("click", async () => {
+        if (btnsElement[1].hasAttribute("disabled")) return;
+        const types = {...localData};
+        filterDialog.element.querySelectorAll<HTMLInputElement>(".b3-switch").forEach(item => {
+            types[item.dataset.type] = item.checked;
         });
-        assetInputEvent(assetsElement);
-        setStorageVal(Constants.LOCAL_SEARCHASSET, window.scribli.storage[Constants.LOCAL_SEARCHASSET]);
-        filterDialog.destroy();
+        const controls = filterDialog.element.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button");
+        const error = filterDialog.element.querySelector('[role="alert"]');
+        error.textContent = "";
+        saving = true;
+        controls.forEach(control => control.disabled = true);
+        try {
+            if (!window.scribli.config.readonly && !window.scribli.isPublish) {
+                const key = Constants.LOCAL_SEARCHASSET;
+                const response = await fetchSyncPost("/api/storage/setLocalStorageVal", {
+                    app: Constants.SCRIBLI_APPID, key, val: {...window.scribli.storage[key], types},
+                }, undefined, true);
+                if (response.code !== 0) throw new Error(response.msg);
+            }
+            Object.assign(localData, types);
+            if (assetsElement.isConnected) assetInputEvent(assetsElement);
+            filterDialog.destroy();
+        } catch (reason) {
+            saving = false;
+            controls.forEach(control => control.disabled = false);
+            error.textContent = reason instanceof Error && reason.message || window.scribli.languages.settingsSaveFailed;
+        }
     });
 };
 
@@ -366,17 +411,17 @@ export const assetMoreMenu = (target: Element, element: Element, cb: () => void)
     }, {
         iconHTML: "",
         label: window.scribli.languages.modifiedASC,
-        current: localData.sort === 3,
+        current: localData.sort === 2,
         click() {
-            localData.sort = 3;
+            localData.sort = 2;
             cb();
         }
     }, {
         iconHTML: "",
         label: window.scribli.languages.modifiedDESC,
-        current: localData.sort === 2,
+        current: localData.sort === 3,
         click() {
-            localData.sort = 2;
+            localData.sort = 3;
             cb();
         }
     }];
@@ -430,12 +475,32 @@ export const assetMoreMenu = (target: Element, element: Element, cb: () => void)
         iconHTML: "",
         label: window.scribli.languages.rebuildAssetContentIndex,
         click() {
-            const loadingElement = element.parentElement.querySelector(".fn__loading") as HTMLElement;
-            loadingElement.classList.remove("fn__none");
-            loadingElement.style.top = "84px";
-            fetchPost("/api/asset/fullReindexAssetContent", {}, () => {
-                assetInputEvent(element, localData);
-            });
+            const list = element.querySelector("#searchAssetList");
+            const rebuild = async () => {
+                if (rebuilding.has(element)) return;
+                rebuilding.add(element);
+                const current = beginSearchRead(list);
+                element.querySelector("#searchAssetPreview").classList.add("fn__none");
+                element.querySelector(".search__drag").classList.add("fn__none");
+                element.querySelector("#searchAssetResult").replaceChildren();
+                list.textContent = window.scribli.languages._kernel[216];
+                element.querySelectorAll('[data-type="assetPrevious"], [data-type="assetNext"]').forEach(button => button.setAttribute("disabled", "disabled"));
+                try {
+                    const response = await fetchSyncPost("/api/asset/fullReindexAssetContent?wait=true", {}, undefined, true);
+                    if (response.code) throw new Error(response.msg);
+                } catch (error) {
+                    if (current()) {
+                        list.removeAttribute("aria-busy");
+                        element.querySelector("#searchAssetResult").replaceChildren();
+                        showSearchRetry(list, error.message, rebuild);
+                    }
+                    return;
+                } finally {
+                    rebuilding.delete(element);
+                }
+                if (current()) assetInputEvent(element, localData);
+            };
+            void rebuild();
         },
     }).element);
     const rect = target.getBoundingClientRect();

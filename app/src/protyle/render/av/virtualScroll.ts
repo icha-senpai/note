@@ -1,5 +1,6 @@
 import {Constants} from "../../../constants";
 import {getRowHTML} from "./row";
+import {prepareCards} from "./gallery/focus";
 
 const BUFFER_RATIO = 1;
 
@@ -14,13 +15,13 @@ interface IBodyState {
     selectedRowIds?: Set<string>;
 }
 
-const dataStore = new Map<string, {
+const dataStore = new WeakMap<HTMLElement, {
     protyle: IProtyle;
     data: IAV;
+    lastScrollTop: number;
 }>();
 const bodyStates = new WeakMap<HTMLElement, IBodyState>();
 const trimPending = new WeakSet<HTMLElement>();
-let lastScrollTop: number;
 
 const measureHeightDiff = (el: HTMLElement, mutate: () => void): number => {
     const before = el?.scrollHeight || 0;
@@ -35,13 +36,13 @@ const doTrim = (blockElement: HTMLElement, elementRect: DOMRect): void => {
     const bottomLimit = elementRect.bottom + buffer;
     const blockRect = blockElement.getBoundingClientRect();
 
-    const stored = dataStore.get(blockElement.getAttribute("data-av-id") + blockElement.getAttribute(Constants.CUSTOM_SY_AV_VIEW));
+    const stored = dataStore.get(blockElement);
     if (!stored) {
         return;
     }
     const protyle = stored.protyle;
-    const isScrollingUp = lastScrollTop && lastScrollTop > protyle.contentElement.scrollTop;
-    lastScrollTop = protyle.contentElement.scrollTop;
+    const isScrollingUp = stored.lastScrollTop > protyle.contentElement.scrollTop;
+    stored.lastScrollTop = protyle.contentElement.scrollTop;
 
     if ((blockRect.bottom < elementRect.top && !isScrollingUp) || (blockRect.top > elementRect.bottom && isScrollingUp)) {
         return;
@@ -49,6 +50,7 @@ const doTrim = (blockElement: HTMLElement, elementRect: DOMRect): void => {
 
     const type = blockElement.getAttribute("data-av-type") as TAVView;
     const bodies = blockElement.querySelectorAll(".av__body:not(.fn__none)") as NodeListOf<HTMLElement>;
+    let cardsChanged = false;
     bodies.forEach((bodyEl: HTMLElement) => {
         const state = bodyStates.get(bodyEl);
         if (!state) {
@@ -92,6 +94,7 @@ const doTrim = (blockElement: HTMLElement, elementRect: DOMRect): void => {
             state.selectedRowIds = new Set();
         }
         const restoreSelect = () => {
+            cardsChanged = type !== "table";
             if (state.selectedRowIds.size === 0) {
                 return;
             }
@@ -188,6 +191,7 @@ const doTrim = (blockElement: HTMLElement, elementRect: DOMRect): void => {
         }
         if (!isScrollingUp) {
             if (toRemoveAbove.length > 0) {
+                cardsChanged = type !== "table";
                 topElement = toRemoveAbove[toRemoveAbove.length - 1].nextElementSibling as HTMLElement;
                 let removeHeight = 0;
                 if (type === "gallery") {
@@ -245,6 +249,7 @@ const doTrim = (blockElement: HTMLElement, elementRect: DOMRect): void => {
             }
         } else {
             if (toRemoveBelow.length > 0) {
+                cardsChanged = type !== "table";
                 toRemoveBelow.forEach(row => row.remove());
                 state.renderedEnd = state.renderedEnd - toRemoveBelow.length;
             }
@@ -300,6 +305,18 @@ const doTrim = (blockElement: HTMLElement, elementRect: DOMRect): void => {
             bodyStates.set(bodyEl, state);
         }
     });
+    if (cardsChanged) prepareCards(blockElement);
+};
+
+// Keep the current window and materialize the start of the next page before moving focus.
+export const getPagingWindow = (body: HTMLElement): IAVVirtualData | undefined => {
+    if (!body.querySelector('[data-type="av-load-more"][aria-busy="true"]')) return;
+    const first = body.querySelector<HTMLElement>(".av__row[data-index], .av__gallery-item[data-index]");
+    if (!first || body.dataset.avLocateWindow === "true") return;
+    const windowData = getBodyVirtualData(body, ".av__row--util, .av__gallery-add", Number(first.dataset.index));
+    if (windowData.renderedEnd < 99) return;
+    windowData.renderedEnd += 20;
+    return windowData;
 };
 
 export const getBodyVirtualData = (bodyEl: HTMLElement, endSelector: string, firstRowIndex: number): IAVVirtualData => {
@@ -334,7 +351,7 @@ export const getBodyVirtualData = (bodyEl: HTMLElement, endSelector: string, fir
 const getBodyData = (bodyEl: HTMLElement) => {
     const avEl = bodyEl.closest(".av") as HTMLElement;
     if (!avEl) return null;
-    const stored = dataStore.get(avEl.getAttribute("data-av-id") + avEl.getAttribute(Constants.CUSTOM_SY_AV_VIEW));
+    const stored = dataStore.get(avEl);
     if (!stored) return null;
 
     const groupId = bodyEl.dataset.groupId;
@@ -406,10 +423,10 @@ export const initVirtualScroll = (options: {
     if (options.blockElement.getAttribute(Constants.ATTRIBUTE_V_SCROLL) !== "true") {
         return;
     }
-    dataStore.set(options.blockElement.getAttribute("data-av-id") +
-        options.blockElement.getAttribute(Constants.CUSTOM_SY_AV_VIEW), {
+    dataStore.set(options.blockElement, {
         protyle: options.protyle,
         data: options.data,
+        lastScrollTop: options.protyle.contentElement.scrollTop,
     });
 
     options.blockElement.querySelectorAll(".av__body").forEach((item: HTMLElement) => {

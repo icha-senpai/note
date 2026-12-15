@@ -256,7 +256,7 @@ ${window.scribli.config.readonly ? "" : `<button class="b3-menu__item" data-type
 <button class="b3-menu__item" data-type="goGroups">
     <svg class="b3-menu__icon"><use xlink:href="#iconGroups"></use></svg>
     <span class="b3-menu__label">${window.scribli.languages.group}</span>
-    <span class="b3-menu__accelerator">${(data.view.group && data.view.group.field) ? fields.filter((item: IAVColumn) => item.id === data.view.group.field)[0].name : ""}</span>
+    <span class="b3-menu__accelerator">${escapeHtml(fields.find(item => item.id === data.view.group?.field)?.name || "")}</span>
     <svg class="b3-menu__icon b3-menu__icon--small"><use xlink:href="#iconRight"></use></svg>
 </button>
 <button class="b3-menu__separator"></button>
@@ -275,6 +275,12 @@ ${window.scribli.config.readonly ? "" : `<button class="b3-menu__item" data-type
 
 export const bindSwitcherEvent = (options: { protyle: IProtyle, menuElement: Element, blockElement: Element }) => {
     const inputElement = options.menuElement.querySelector(".b3-text-field") as HTMLInputElement;
+    const dismissSwitcher = () => {
+        options.menuElement.closest(".av__panel")?.remove();
+        const trigger = options.blockElement.querySelector<HTMLElement>('[data-type="av-switcher"]');
+        if (trigger) trigger.focus();
+        else focusBlock(options.blockElement);
+    };
     inputElement.focus();
     inputElement.addEventListener("keydown", (event) => {
         event.stopPropagation();
@@ -296,12 +302,10 @@ export const bindSwitcherEvent = (options: { protyle: IProtyle, menuElement: Ele
                     id: options.blockElement.querySelector(".av__views .item--focus").getAttribute("data-id"),
                     avID: options.blockElement.getAttribute("data-av-id"),
                 }]);
-                options.menuElement.remove();
-                focusBlock(options.blockElement);
+                dismissSwitcher();
             }
         } else if (event.key === "Escape") {
-            options.menuElement.remove();
-            focusBlock(options.blockElement);
+            dismissSwitcher();
         }
     });
     inputElement.addEventListener("input", (event: InputEvent) => {
@@ -317,11 +321,9 @@ export const bindSwitcherEvent = (options: { protyle: IProtyle, menuElement: Ele
 
 const filterSwitcher = (menuElement: Element) => {
     const inputElement = menuElement.querySelector(".b3-text-field") as HTMLInputElement;
-    const key = inputElement.value;
+    const key = inputElement.value.trim().toLowerCase();
     menuElement.querySelectorAll('.b3-menu__item[draggable="true"]').forEach(item => {
-        if (!key ||
-            (key.toLowerCase().indexOf(item.textContent.trim().toLowerCase()) > -1 ||
-                item.textContent.trim().toLowerCase().indexOf(key.toLowerCase()) > -1)) {
+        if (item.textContent.trim().toLowerCase().includes(key)) {
             item.classList.remove("fn__none");
         } else {
             item.classList.add("fn__none");
@@ -331,6 +333,7 @@ const filterSwitcher = (menuElement: Element) => {
     if (!menuElement.querySelector(".b3-menu__item--current")) {
         menuElement.querySelector(".fn__flex-1 .b3-menu__item:not(.fn__none)")?.classList.add("b3-menu__item--current");
     }
+    menuElement.querySelector("[data-switcher-empty]").classList.toggle("fn__none", !!menuElement.querySelector(".b3-menu__item--current"));
 };
 
 export const getSwitcherHTML = (views: IAVView[], viewId: string) => {
@@ -340,7 +343,7 @@ export const getSwitcherHTML = (views: IAVView[], viewId: string) => {
     <svg class="b3-menu__icon fn__grab"><use xlink:href="#iconDrag"></use></svg>
     <div class="b3-menu__label fn__flex" data-type="av-view-switch" data-av-type="${item.type}">
         ${item.icon ? unicode2Emoji(item.icon, "b3-menu__icon", true) : `<svg class="b3-menu__icon"><use xlink:href="#${getViewIcon(item.type)}"></use></svg>`}
-        <span class="fn__ellipsis">${item.name}</span>
+        <span class="fn__ellipsis">${escapeHtml(item.name)}</span>
     </div>
     <svg class="b3-menu__action" data-type="av-view-edit"><use xlink:href="#iconEdit"></use></svg>
 </button>`;
@@ -357,6 +360,7 @@ export const getSwitcherHTML = (views: IAVView[], viewId: string) => {
 <div class="fn__flex-1" style="overflow: auto">
     ${html}
 </div>
+<div data-switcher-empty role="status" class="b3-list--empty fn__none">${window.scribli.languages.emptyContent}</div>
 </div>`;
 };
 

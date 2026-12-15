@@ -1,5 +1,5 @@
 import * as path from "path";
-import {fetchPost} from "./fetch";
+import {fetchPost, fetchPostStrict, RejectedSave} from "./fetch";
 import {Dialog} from "../dialog";
 import {escapeHtml} from "./escape";
 import {isMobile} from "./functions";
@@ -199,16 +199,8 @@ export const getTopPaths = (liElements: Element[]) => {
     return fromPaths;
 };
 
-export const moveToPath = (fromPaths: string[], toNotebook: string, toPath: string) => {
-    fetchPost("/api/filetree/moveDocs", {
-        toNotebook,
-        fromPaths,
-        toPath,
-    });
-};
-
 export const movePathTo = (options: {
-    cb: (toPath: string[], toNotebook: string[]) => void,
+    cb?: (toPath: string[], toNotebook: string[]) => void,
     paths?: string[],
     range?: Range,
     title?: string,
@@ -216,8 +208,8 @@ export const movePathTo = (options: {
     rootIDs?: string[],
 }) => {
     const exitDialog = window.scribli.dialogs.find((item) => {
-        if (item.element.querySelector("#foldList")) {
-            item.destroy();
+        if (!item.element.inert && item.element.querySelector("#foldList")) {
+            if (!item.element.hasAttribute("aria-busy")) item.destroy();
             return true;
         }
     });
@@ -234,17 +226,18 @@ export const movePathTo = (options: {
         <svg class="svg--mid"><use xlink:href="#iconSearch"></use></svg>
         <svg class="svg--smaller"><use xlink:href="#iconDown"></use></svg>
     </span>
-    <input class="b3-text-field fn__block" style="padding-left: 42px;" value="" placeholder="${window.scribli.languages.search}">
+    <input class="b3-text-field fn__block" style="padding-left: 42px;" value="" aria-label="${window.scribli.languages.search}" placeholder="${window.scribli.languages.search}">
 </div>
+<div role="alert" class="ft__error fn__none" style="margin:0 12px 8px"></div>
 <ul id="foldList" class="fn__flex-1 fn__none b3-list b3-list--background${isMobile() ? " b3-list--mobile" : ""}" style="overflow: auto;position: relative"></ul>
 <div id="foldTree" class="fn__flex-1${isMobile() ? " b3-list--mobile" : ""}" style="overflow: auto;position: relative"></div>
 <div class="fn__hr"></div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
-    <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
+    <button disabled class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
 </div>`,
-        width: isMobile() ? "92vw" : "50vw",
-        height: isMobile() ? "80vh" : "70vh",
+        width: isMobile() ? "92vw" : "min(92vw, max(420px, 50vw))",
+        height: isMobile() ? "80vh" : "min(70vh, max(240px, 100vh - 216px))",
         destroyCallback() {
             if (options.range) {
                 focusByRange(options.range);
@@ -260,7 +253,81 @@ export const movePathTo = (options: {
     }
     const searchListElement = dialog.element.querySelector("#foldList");
     const searchTreeElement = dialog.element.querySelector("#foldTree");
-    setNoteBook((notebooks) => {
+    const inputElement = dialog.element.querySelector<HTMLInputElement>(".b3-text-field");
+    const confirm = dialog.element.querySelector<HTMLButtonElement>(".b3-button--text");
+    const status = dialog.element.querySelector<HTMLElement>('[role="alert"]');
+    const selected = () => Array.from((inputElement.value.trim() ? searchListElement : searchTreeElement)
+        .querySelectorAll<HTMLElement>(".b3-list-item--focus")).filter(item => !item.closest(".fn__none"));
+    const invalid = (path: string) => options.paths?.some(source => path === source || path.startsWith(source.slice(0, -3) + "/"));
+    const syncSelection = () => {
+        if (inputElement.disabled) return;
+        const items = selected();
+        const blocked = items.some(item => invalid(item.dataset.path));
+        confirm.disabled = !items.length || blocked;
+        if (blocked) message(window.scribli.languages.moveInvalidDestination);
+        else if (status.textContent === window.scribli.languages.moveInvalidDestination) message();
+    };
+    const message = (text = "", retry?: () => void) => {
+        status.textContent = text;
+        status.classList.toggle("fn__none", !text);
+        if (retry) {
+            const button = document.createElement("button");
+            button.className = "b3-button b3-button--outline";
+            button.textContent = window.scribli.languages.retry;
+            button.onclick = event => {
+                event.stopPropagation();
+                inputElement.focus();
+                retry();
+            };
+            status.append(" ", button);
+        }
+    };
+    const submit = async () => {
+        if (confirm.disabled || dialog.element.inert || dialog.element.hasAttribute("aria-busy")) return;
+        const items = selected();
+        if (!items.length || items.some(item => invalid(item.dataset.path))) return;
+        const paths = items.map(item => item.dataset.path);
+        const boxes = items.map(item => item.dataset.box);
+        if (!options.paths) {
+            options.cb(paths, boxes);
+            dialog.destroy();
+            return;
+        }
+        if (!options.paths.length || window.scribli.config.readonly) return;
+        message();
+        dialog.element.setAttribute("aria-busy", "true");
+        dialog.setCloseDisabled(true);
+        const body = dialog.element.querySelector<HTMLElement>(".b3-dialog__body");
+        body.inert = true;
+        try {
+            await fetchPostStrict("/api/filetree/moveDocs", {fromPaths: options.paths, toNotebook: boxes[0], toPath: paths[0]});
+            dialog.destroy();
+        } catch (error) {
+            body.inert = false;
+            dialog.setCloseDisabled(false);
+            dialog.element.removeAttribute("aria-busy");
+            if (error instanceof RejectedSave && options.paths.length === 1) {
+                message(error.message);
+                inputElement.focus();
+            } else {
+                message(window.scribli.languages.documentMoveUnconfirmed);
+                confirm.disabled = inputElement.disabled = true;
+                searchTreeElement.setAttribute("inert", "");
+                searchListElement.setAttribute("inert", "");
+                dialog.element.querySelector<HTMLButtonElement>(".b3-button--cancel").focus();
+            }
+        }
+    };
+    const loadTree = () => {
+        message();
+        searchTreeElement.setAttribute("aria-busy", "true");
+        void fetchPostStrict("/api/notebook/lsNotebooks", {flashcard: options.flashcard}, response => {
+            if (!dialog.element.inert) renderTree(response.data.notebooks);
+        }).catch(error => {
+            if (!inputElement.value.trim() && !dialog.element.inert) message(error.message, loadTree);
+        }).finally(() => searchTreeElement.removeAttribute("aria-busy"));
+    };
+    const renderTree = (notebooks: INotebook[]) => {
         let html = "";
         notebooks.forEach((item) => {
             if (!item.closed) {
@@ -282,28 +349,39 @@ export const movePathTo = (options: {
             }
         });
         searchTreeElement.innerHTML = html;
-    }, options.flashcard);
+        syncSelection();
+    };
+    loadTree();
 
-    const inputElement = dialog.element.querySelector(".b3-text-field") as HTMLInputElement;
     inputElement.value = window.scribli.storage[Constants.LOCAL_MOVE_PATH].k;
     inputElement.select();
+    let generation = 0;
     const inputEvent = (event?: InputEvent) => {
+        const request = ++generation;
+        searchListElement.replaceChildren();
+        searchListElement.removeAttribute("aria-busy");
+        confirm.disabled = true;
+        message();
         if (event && event.isComposing) {
             return;
         }
         if (inputElement.value.trim() === "") {
             searchListElement.classList.add("fn__none");
             searchTreeElement.classList.remove("fn__none");
+            if (!searchTreeElement.children.length && !searchTreeElement.hasAttribute("aria-busy")) loadTree();
+            syncSelection();
             return;
         }
         searchTreeElement.classList.add("fn__none");
         searchListElement.classList.remove("fn__none");
         searchListElement.scrollTo(0, 0);
-        fetchPost("/api/filetree/searchDocs", {
+        searchListElement.setAttribute("aria-busy", "true");
+        void fetchPostStrict("/api/filetree/searchDocs", {
             k: inputElement.value,
             flashcard: options.flashcard,
             excludeIDs: options.rootIDs,
         }, (data) => {
+            if (request !== generation || dialog.element.inert) return;
             let fileHTML = "";
             data.data.forEach((item: {
                 boxIcon: string,
@@ -328,6 +406,12 @@ export const movePathTo = (options: {
 </li>`;
             });
             searchListElement.innerHTML = fileHTML;
+            if (!fileHTML) message(window.scribli.languages.emptyContent);
+            syncSelection();
+        }).catch(error => {
+            if (request === generation && !dialog.element.inert) message(error.message, inputEvent);
+        }).finally(() => {
+            if (request === generation) searchListElement.removeAttribute("aria-busy");
         });
     };
 
@@ -431,6 +515,12 @@ export const movePathTo = (options: {
         if (window.scribli.menus.menu.element.getAttribute("data-name") === Constants.MENU_MOVE_PATH_HISTORY) {
             return;
         }
+        if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) void submit();
+            return;
+        }
         const currentPanelElement = searchListElement.classList.contains("fn__none") ? searchTreeElement : searchListElement;
         const currentItemElements = currentPanelElement.querySelectorAll(".b3-list-item--focus");
         if (currentItemElements.length === 0) {
@@ -438,6 +528,7 @@ export const movePathTo = (options: {
         }
         let currentItemElement: HTMLElement = currentItemElements[0] as HTMLElement;
         if (event.key.startsWith("Arrow")) {
+            queueMicrotask(syncSelection);
             currentItemElements.forEach((item, index) => {
                 if (index !== 0) {
                     item.classList.remove("b3-list-item--focus");
@@ -445,6 +536,11 @@ export const movePathTo = (options: {
             });
         }
         if (searchListElement.classList.contains("fn__none")) {
+            if (event.key === "ArrowLeft" && currentItemElement.dataset.path === "/" &&
+                !currentItemElement.querySelector(".b3-list-item__arrow--open")) {
+                event.preventDefault();
+                return;
+            }
             if ((event.key === "ArrowRight" && !currentItemElement.querySelector(".b3-list-item__arrow--open") && !currentItemElement.querySelector(".b3-list-item__toggle").classList.contains("fn__hidden")) ||
                 (event.key === "ArrowLeft" && currentItemElement.querySelector(".b3-list-item__arrow--open"))) {
                 getLeaf(currentItemElement, options.flashcard);
@@ -512,7 +608,8 @@ export const movePathTo = (options: {
                             if (previousElement.previousElementSibling.tagName === "LI") {
                                 previousElement = previousElement.previousElementSibling as HTMLElement;
                             } else {
-                                const liElements = previousElement.previousElementSibling.querySelectorAll(".b3-list-item");
+                                const liElements = Array.from(previousElement.previousElementSibling.querySelectorAll(".b3-list-item"))
+                                    .filter(item => !item.closest(".fn__none"));
                                 previousElement = liElements[liElements.length - 1] as HTMLElement;
                             }
                             break;
@@ -569,24 +666,11 @@ export const movePathTo = (options: {
                 return;
             }
         }
-        if (event.key === "Enter") {
-            const currentItemElements = currentPanelElement.querySelectorAll(".b3-list-item--focus");
-            if (currentItemElements.length === 0) {
-                return;
-            }
-            const pathList: string[] = [];
-            const notebookIdList: string[] = [];
-            currentItemElements.forEach(item => {
-                pathList.push(item.getAttribute("data-path"));
-                notebookIdList.push(item.getAttribute("data-box"));
-            });
-            options.cb(pathList, notebookIdList);
-            dialog.destroy();
-            event.preventDefault();
-        }
     });
     dialog.element.addEventListener("click", (event) => {
+        if (dialog.element.hasAttribute("aria-busy")) return;
         let target = event.target as HTMLElement;
+        if (inputElement.disabled && !target.closest(".b3-button--cancel")) return;
         while (target && !target.isEqualNode(dialog.element)) {
             if (target.classList.contains("b3-list-item__toggle")) {
                 getLeaf(target.parentElement, options.flashcard);
@@ -599,22 +683,10 @@ export const movePathTo = (options: {
                 event.stopPropagation();
                 break;
             } else if (target.classList.contains("b3-button--text")) {
-                const currentPanelElement = searchListElement.classList.contains("fn__none") ? searchTreeElement : searchListElement;
-                const currentItemElements = currentPanelElement.querySelectorAll(".b3-list-item--focus");
-                if (currentItemElements.length === 0) {
-                    return;
-                }
-                const pathList: string[] = [];
-                const notebookIdList: string[] = [];
-                currentItemElements.forEach(item => {
-                    pathList.push(item.getAttribute("data-path"));
-                    notebookIdList.push(item.getAttribute("data-box"));
-                });
-                options.cb(pathList, notebookIdList);
-                dialog.destroy();
+                void submit();
                 event.preventDefault();
                 event.stopPropagation();
-                break;
+                return;
             } else if (target.classList.contains("b3-button--cancel")) {
                 dialog.destroy();
                 event.preventDefault();
@@ -636,7 +708,7 @@ export const movePathTo = (options: {
                     currentItemElements[0].classList.remove("b3-list-item--focus");
                     target.classList.add("b3-list-item--focus");
                 }
-                if (target.getAttribute("data-path") === "/") {
+                if (target.getAttribute("data-path") === "/" && searchTreeElement.contains(target)) {
                     getLeaf(target, options.flashcard);
                 }
                 event.preventDefault();
@@ -645,6 +717,7 @@ export const movePathTo = (options: {
             }
             target = target.parentElement;
         }
+        syncSelection();
         inputElement.focus();
     });
 };
@@ -654,6 +727,10 @@ const getLeaf = (liElement: HTMLElement, flashcard: boolean) => {
     if (toggleElement.classList.contains("b3-list-item__arrow--open")) {
         toggleElement.classList.remove("b3-list-item__arrow--open");
         if (liElement.nextElementSibling && liElement.nextElementSibling.tagName === "UL") {
+            if (liElement.nextElementSibling.querySelector(".b3-list-item--focus")) {
+                liElement.nextElementSibling.querySelectorAll(".b3-list-item--focus").forEach(item => item.classList.remove("b3-list-item--focus"));
+                liElement.classList.add("b3-list-item--focus");
+            }
             liElement.nextElementSibling.classList.add("fn__none");
         }
         return;
@@ -668,7 +745,7 @@ const getLeaf = (liElement: HTMLElement, flashcard: boolean) => {
     }
     liElement.setAttribute("data-loading", "true");
     const notebookId = liElement.getAttribute("data-box");
-    fetchPost("/api/filetree/listDocsByPath", {
+    void fetchPostStrict("/api/filetree/listDocsByPath", {
         notebook: notebookId,
         path: liElement.getAttribute("data-path"),
         flashcard,
@@ -704,6 +781,9 @@ const getLeaf = (liElement: HTMLElement, flashcard: boolean) => {
         toggleElement.classList.add("b3-list-item__arrow--open");
         liElement.insertAdjacentHTML("afterend", `<ul>${fileHTML}</ul>`);
         expandFileTree(liElement.nextElementSibling as HTMLElement);
+    }).catch(error => {
+        liElement.removeAttribute("data-loading");
+        if (!(error instanceof RejectedSave)) showMessage(error.message);
     });
 };
 

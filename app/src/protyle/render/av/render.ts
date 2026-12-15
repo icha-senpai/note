@@ -14,14 +14,14 @@ import {isMobile} from "../../../util/functions";
 import {renderGallery} from "./gallery/render";
 import {getFieldsByData, getViewIcon} from "./view";
 import {openMenuPanel} from "./openMenuPanel";
-import {getPageSize} from "./groups";
+import {getPageSize, PageRequest} from "./groups";
 import {clearSelect} from "../../util/clear";
 import {showMessage} from "../../../dialog/message";
 import {renderKanban} from "./kanban/render";
 import {renderCalendar} from "./calendar";
 import {renderProjection} from "./projection";
-import {bindAvSearch} from "./search";
-import {getBodyVirtualData, initVirtualScroll} from "./virtualScroll";
+import {bindAvSearch, showAVSearchError} from "./search";
+import {getBodyVirtualData, getPagingWindow, initVirtualScroll} from "./virtualScroll";
 import {beginAVRender, finishAVLocate, getAVLocateParams, isCurrentAVRender, prepareAVLocate, setAVLocateRequest} from "./locate";
 
 interface IIds {
@@ -115,7 +115,7 @@ export const genTabHeaderHTML = (data: IAV, showSearch: boolean, editable: boole
                 <svg><use xlink:href="#iconSearch"></use></svg>
             </button>
             <div style="position: relative" class="fn__flex">
-                <div contenteditable="plaintext-only" style="${showSearch ? "width:128px" : "width:0;padding-left: 0;padding-right: 0;"}" data-type="av-search" class="b3-text-field b3-text-field--text" placeholder="${window.scribli.languages.search}"></div>
+                <div contenteditable="plaintext-only" role="searchbox" aria-label="${window.scribli.languages.search}" tabindex="${showSearch ? 0 : -1}" style="${showSearch ? "width:128px" : "width:0;padding-left: 0;padding-right: 0;"}" data-type="av-search" class="b3-text-field b3-text-field--text" placeholder="${window.scribli.languages.search}"></div>
             </div>
             <div class="fn__space"></div>
             <span data-type="av-more" aria-label="${window.scribli.languages.config}" data-position="8south" class="ariaLabel block__icon">
@@ -213,7 +213,7 @@ style="width: ${escapeAttr(escapeHtml(column.width)) || "200px"}">${getCalcValue
             if (rowIndex < virtualData.renderedStart) {
                 return;
             }
-        } else if (data.pageSize > 100 && rowIndex > 99) {
+        } else if (rowIndex > 99) {
             e.setAttribute(Constants.ATTRIBUTE_V_SCROLL, "true");
             return true;
         }
@@ -238,6 +238,8 @@ style="width: ${escapeAttr(escapeHtml(column.width)) || "200px"}">${getCalcValue
 
 export const getGroupTitleHTML = (group: IAVView, counter: number) => {
     let nameHTML = "";
+    const label = group.groupValue.type === "checkbox" ?
+        (group.groupValue.checkbox.checked ? window.scribli.languages.checked : window.scribli.languages.unchecked) : group.name;
     if (["mSelect", "select"].includes(group.groupValue.type)) {
         group.groupValue.mSelect.forEach((item) => {
             nameHTML += `<span class="b3-chip" style="${selectColorStyle(item.color)}">${escapeHtml(item.content)}</span>`;
@@ -245,12 +247,12 @@ export const getGroupTitleHTML = (group: IAVView, counter: number) => {
     } else if (group.groupValue.type === "checkbox") {
         nameHTML = `<svg style="width:calc(1.625em - 12px);height:calc(1.625em - 12px)"><use xlink:href="#icon${group.groupValue.checkbox.checked ? "Check" : "Uncheck"}"></use></svg>`;
     } else {
-        nameHTML = group.name;
+        nameHTML = escapeHtml(group.name);
     }
     return `<div class="av__group-title">
-    <div class="av__group-icon" data-type="av-group-fold" data-id="${group.id}">
+    <button type="button" class="av__group-icon" data-type="av-group-fold" data-id="${escapeAttr(escapeHtml(group.id))}" aria-label="${escapeAttr(escapeHtml(label))}" aria-expanded="${!group.groupFolded}">
         <svg class="${group.groupFolded ? "" : "av__group-arrow--open"}"><use xlink:href="#iconRight"></use></svg>
-    </div>
+    </button>
     <span class="fn__space"></span>
     <span class="av__group-name">${nameHTML}</span>
     ${(!counter || counter === 0) ? '<span class="fn__space"></span>' : `<span aria-label="${window.scribli.languages.entryNum}" data-position="north" class="av__group-counter ariaLabel">${counter}</span>`}
@@ -313,6 +315,7 @@ const afterRenderTable = (options: ITableOptions) => {
             stickyRow(options.blockElement, options.protyle.contentElement, "bottom");
         }, Constants.TIMEOUT_LOAD);
     }
+    const toolbarFocused = options.blockElement.querySelector(".av__views")?.contains(document.activeElement);
     if (options.resetData.selectCellId) {
         let newCellElement = options.blockElement.querySelector(`.av__body[data-group-id="${options.resetData.selectCellId.groupId}"] .av__row[data-id="${options.resetData.selectCellId.rowId}"] .av__cell[data-col-id="${options.resetData.selectCellId.colId}"]`);
         if (!newCellElement) {
@@ -326,7 +329,7 @@ const afterRenderTable = (options: ITableOptions) => {
         const avPanelElement = document.querySelector(".av__panel");
         if (avMaskElement) {
             (avMaskElement.querySelector("textarea, input") as HTMLTextAreaElement)?.focus();
-        } else if (!avPanelElement && !options.resetData.isSearching && getSelection().rangeCount > 0) {
+        } else if (!avPanelElement && !toolbarFocused && !options.resetData.isSearching && getSelection().rangeCount > 0) {
             const range = getSelection().getRangeAt(0);
             const blockElement = hasClosestBlock(range.startContainer);
             if (blockElement && options.blockElement === blockElement) {
@@ -373,7 +376,7 @@ const afterRenderTable = (options: ITableOptions) => {
         const range = getSelection().getRangeAt(0);
         if (!hasClosestByClassName(range.startContainer, "av__title")) {
             const blockElement = hasClosestBlock(range.startContainer);
-            if (blockElement && options.blockElement === blockElement && !options.resetData.isSearching) {
+            if (blockElement && options.blockElement === blockElement && !toolbarFocused && !options.resetData.isSearching) {
                 focusBlock(options.blockElement);
             }
         }
@@ -382,6 +385,7 @@ const afterRenderTable = (options: ITableOptions) => {
     if (options.cb) {
         options.cb(options.data);
     }
+    initVirtualScroll(options);
     if (!options.renderAll) {
         finishAVLocate(options.blockElement, options.protyle, options.data);
         return;
@@ -392,11 +396,10 @@ const afterRenderTable = (options: ITableOptions) => {
         isSearching: options.resetData.isSearching,
         onChange: () => updateSearch(options.blockElement, options.protyle),
     });
-    initVirtualScroll(options);
     finishAVLocate(options.blockElement, options.protyle, options.data);
 };
 
-export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: IAV) => void, renderAll = true, avData?: IAV) => {
+export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: IAV) => void, renderAll = true, avData?: IAV, pageRequest?: PageRequest) => {
     let avElements: Element[] = [];
     if (element.getAttribute("data-type") === "NodeAttributeView") {
         avElements = [element];
@@ -418,11 +421,11 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
         const renderToken = beginAVRender(e);
 
         if (e.getAttribute("data-av-type") === "gallery") {
-            await renderGallery({blockElement: e, protyle, cb, renderAll});
+            await renderGallery({blockElement: e, protyle, cb, renderAll, pageRequest});
             continue;
         }
         if (e.getAttribute("data-av-type") === "kanban") {
-            await renderKanban({blockElement: e, protyle, cb, renderAll});
+            await renderKanban({blockElement: e, protyle, cb, renderAll, pageRequest});
             continue;
         }
 
@@ -467,7 +470,9 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
         const virtualData: { [key: string]: IAVVirtualData } = {};
         e.querySelectorAll(".av__body").forEach((item: HTMLElement) => {
             pageSizes[item.dataset.groupId || "unGroup"] = item.dataset.pageSize;
-            if (item.dataset.avLocateWindow === "true") {
+            const paging = getPagingWindow(item);
+            if (paging) virtualData[item.dataset.groupId || "all"] = paging;
+            if (!renderAll || item.dataset.avLocateWindow === "true") {
                 return;
             }
             const secondRow = item.querySelectorAll(".av__row")[1] as HTMLElement;
@@ -513,7 +518,7 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
             });
             e.firstElementChild.innerHTML = html;
         }
-        const avPageSize = getPageSize(e);
+        const avPageSize = getPageSize(e, pageRequest);
         const created = protyle.options.history?.created;
         const snapshot = protyle.options.history?.snapshot;
         const locateParams = getAVLocateParams(e, !created && !snapshot);
@@ -532,8 +537,11 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
                 targetItemID: locateParams?.targetItemID || "",
                 targetGroupID: locateParams?.targetGroupID || "",
             });
+            if (searchInputElement && searchInputElement.textContent !== resetData.query) continue;
+            resetData.isSearching = searchInputElement && document.activeElement === searchInputElement;
             if (response.code || !response.data?.view) {
                 if (isCurrentAVRender(e, renderToken)) {
+                    if (!renderAll && showAVSearchError(e, response.msg)) continue;
                     const message = document.createElement("div");
                     message.className = "ft__error";
                     message.textContent = created || snapshot ? window.scribli.languages.databaseNotCaptured :
@@ -549,6 +557,9 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
         if (!isCurrentAVRender(e, renderToken)) {
             continue;
         }
+        e.querySelector("[data-search-error]")?.remove();
+        // A view switch can finish while a search is waiting for its response.
+        const fullHeader = renderAll || e.querySelector<HTMLElement>(".av__views .item--focus")?.dataset.id !== data.viewID;
         prepareAVLocate(e, data, resetData);
         if ((data.view as IAVTable).projection) {
             renderProjection(e, protyle, data, cb);
@@ -560,24 +571,24 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
         }
         if (data.viewType === "gallery") {
             e.setAttribute("data-av-type", data.viewType);
-            await renderGallery({blockElement: e, protyle, cb, renderAll, data});
+            await renderGallery({blockElement: e, protyle, cb, renderAll: fullHeader, data});
             continue;
         }
         if (data.viewType === "kanban") {
             e.setAttribute("data-av-type", data.viewType);
-            await renderKanban({blockElement: e, protyle, cb, renderAll, data});
+            await renderKanban({blockElement: e, protyle, cb, renderAll: fullHeader, data});
             continue;
         }
         e.dataset.avType = "table";
         const view = data.view as IAVTable;
         if (view.groups?.length > 0) {
-            renderGroupTable({blockElement: e, protyle, cb, renderAll, data, resetData});
+            renderGroupTable({blockElement: e, protyle, cb, renderAll: fullHeader, data, resetData});
             continue;
         }
         const avBodyHTML = `<div class="av__body" data-group-id="" data-page-size="${view.pageSize}"${resetData.virtualData.all?.locate ? ' data-av-locate-window="true"' : ""} style="float: left">
     ${getTableHTMLs(view, e, resetData.virtualData.all)}
 </div>`;
-        if (renderAll) {
+        if (fullHeader) {
             e.firstElementChild.outerHTML = `<div class="av__container">
     ${genTabHeaderHTML(data, resetData.isSearching || !!resetData.query, !protyle.disabled)}
     <div class="av__scroll">
@@ -589,7 +600,7 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
             e.firstElementChild.querySelector(".av__scroll").innerHTML = avBodyHTML;
         }
         afterRenderTable({
-            renderAll,
+            renderAll: fullHeader,
             data,
             cb,
             protyle,
@@ -600,14 +611,16 @@ export const avRender = async (element: Element, protyle: IProtyle, cb?: (data: 
     }
 };
 
-let searchTimeout: number;
+const searchTimeouts = new WeakMap<HTMLElement, number>();
 
 export const updateSearch = (e: HTMLElement, protyle: IProtyle) => {
-    clearTimeout(searchTimeout);
-    searchTimeout = window.setTimeout(() => {
+    clearTimeout(searchTimeouts.get(e));
+    searchTimeouts.set(e, window.setTimeout(() => {
+        searchTimeouts.delete(e);
+        if (!e.isConnected) return;
         e.removeAttribute("data-render");
-        avRender(e, protyle, undefined, false);
-    }, Constants.TIMEOUT_INPUT);
+        void avRender(e, protyle, undefined, false);
+    }, Constants.TIMEOUT_INPUT));
 };
 
 const refreshTimeouts: {
@@ -872,10 +885,7 @@ export const refreshAV = (protyle: IProtyle, operation: IOperation) => {
         getAVElements(protyle, operation.avID).forEach((item) => {
             const foldElement = item.querySelector(`[data-type="av-group-fold"][data-id="${operation.id}"]`);
             if (foldElement) {
-                if (foldElement.getAttribute("data-processed") === "true") {
-                    foldElement.removeAttribute("data-processed");
-                    return;
-                }
+                foldElement.setAttribute("aria-expanded", String(!operation.data));
                 if (operation.data) {
                     foldElement.firstElementChild.classList.remove("av__group-arrow--open");
                     foldElement.parentElement.nextElementSibling.classList.add("fn__none");

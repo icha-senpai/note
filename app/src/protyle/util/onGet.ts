@@ -1,9 +1,10 @@
 import {Constants} from "../../constants";
+import {initColumnHandle} from "../../block/util";
 import {refreshEditorLayout} from "../../editorLayout";
 import {hideElements} from "../ui/hideElements";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {processRender} from "./processCode";
-import {highlightRender} from "../render/highlightRender";
+import {highlightRender, syncCodeActions} from "../render/highlightRender";
 import {blockRender} from "../render/blockRender";
 import {bgFade, scrollCenter} from "../../util/highlightById";
 import {pushBack} from "../../util/backForward";
@@ -20,6 +21,44 @@ import {stickyRow} from "../render/av/row";
 import {getContenteditableElement} from "../wysiwyg/getBlock";
 import {isEncryptedBox} from "../../util/pathName";
 import {clearChildDocs, renderChildDocs} from "./childDocs";
+
+const loadingDocument = new WeakMap<IProtyle, symbol>();
+
+export const loadDocument = (protyle: IProtyle, url: string, params: IObject, loaded: (response: IWebSocketData) => void) => {
+    const token = Symbol();
+    loadingDocument.set(protyle, token);
+    const initial = !protyle.wysiwyg.element.childElementCount;
+    if (initial) protyle.wysiwyg.element.inert = true;
+    const load = async () => {
+        const response = await fetchSyncPost(url, params).catch(() => null);
+        if (loadingDocument.get(protyle) !== token) return;
+        const doc = url === "/api/filetree/getDoc";
+        if ((response?.code === 0 && (doc ? typeof response.data?.content === "string" : response.data?.ial?.id === params.id)) ||
+            (doc && (response?.code === 1 || response?.code === 3))) {
+            if (initial && response.code === 0) protyle.wysiwyg.element.inert = false;
+            loaded(response);
+            return;
+        }
+        removeLoading(protyle);
+        const status = document.createElement("div");
+        status.className = "fn__loading wysiwygLoading";
+        status.style.cssText = "background:var(--b3-theme-background);flex-direction:column;gap:12px";
+        status.setAttribute("role", "alert");
+        status.textContent = window.scribli.languages.documentLoadFailed;
+        const retry = document.createElement("button");
+        retry.className = "b3-button";
+        retry.textContent = window.scribli.languages.retry;
+        retry.onclick = () => {
+            if (loadingDocument.get(protyle) !== token) return;
+            retry.disabled = true;
+            retry.textContent = window.scribli.languages.loading;
+            void load();
+        };
+        status.append(" ", retry);
+        protyle.element.append(status);
+    };
+    void load();
+};
 
 export const onGet = (options: {
     data: IWebSocketData,
@@ -110,7 +149,8 @@ export const onGet = (options: {
     if (isEncryptedBox(options.protyle.notebookId)) {
         docInfoParam.notebook = options.protyle.notebookId;
     }
-    fetchPost("/api/block/getDocInfo", docInfoParam, (response) => {
+    loadDocument(options.protyle, "/api/block/getDocInfo", docInfoParam, (response) => {
+        if (docInfoParam.id !== options.protyle.block.rootID) return;
         if (options.protyle.options.render.title) {
             options.protyle.title.render(options.protyle, response);
         } else {
@@ -229,6 +269,7 @@ const setHTML = (options: {
     processRender(protyle.wysiwyg.element);
     highlightRender(protyle.wysiwyg.element);
     avRender(protyle.wysiwyg.element, protyle);
+    protyle.wysiwyg.element.querySelectorAll<HTMLElement>(".sb__resize").forEach(initColumnHandle);
     blockRender(protyle, protyle.wysiwyg.element);
     protyle.databaseAttributePanel?.render();
     if (options.action.includes(Constants.CB_GET_HISTORY)) {
@@ -285,7 +326,7 @@ const setHTML = (options: {
 
 
     if (protyle.options.render.breadcrumb) {
-        protyle.breadcrumb.toggleExit(!options.action.includes(Constants.CB_GET_ALL));
+        protyle.breadcrumb.toggleExit(!protyle.block.showAll || protyle.block.id === protyle.block.rootID);
         protyle.breadcrumb.render(protyle);
     }
     if (options.afterCB) {
@@ -371,6 +412,8 @@ export const disabledWYSIWYG = (element: HTMLElement) => {
     element.style.userSelect = "text";
     element.setAttribute("contenteditable", "false");
     element.setAttribute("data-readonly", "true");
+    syncCodeActions(element, true);
+    element.querySelectorAll(".scribli-canvas").forEach(board => board.dispatchEvent(new Event("canvas-lock")));
     element.querySelectorAll('[contenteditable="true"][spellcheck]').forEach(item => {
         item.setAttribute("contenteditable", "false");
     });
@@ -388,10 +431,12 @@ export const disabledProtyle = (protyle: IProtyle) => {
         protyle.title.editElement.style.userSelect = "text";
     }
     if (protyle.background) {
+        protyle.background.cancelHeaderEdit();
         protyle.background.element.classList.remove("protyle-background--enable");
         protyle.background.element.classList.remove("protyle-background--mobileshow");
     }
     disabledWYSIWYG(protyle.wysiwyg.element);
+    protyle.wysiwyg.element.querySelectorAll<HTMLElement>(".sb__resize").forEach(initColumnHandle);
     if (protyle.breadcrumb) {
         const readonlyButton = protyle.breadcrumb.element.parentElement.querySelector('[data-type="readonly"]');
         readonlyButton.querySelector("use").setAttribute("xlink:href", "#iconLock");
@@ -420,6 +465,9 @@ export const enableProtyle = (protyle: IProtyle) => {
         protyle.wysiwyg.element.style.userSelect = "";
     }
     protyle.wysiwyg.element.setAttribute("data-readonly", "false");
+    syncCodeActions(protyle.wysiwyg.element, false);
+    protyle.wysiwyg.element.querySelectorAll(".scribli-canvas").forEach(board => board.dispatchEvent(new Event("canvas-lock")));
+    protyle.wysiwyg.element.querySelectorAll<HTMLElement>(".sb__resize").forEach(initColumnHandle);
     if (protyle.title && protyle.title.editElement) {
         protyle.title.editElement.setAttribute("contenteditable", "true");
         protyle.title.editElement.style.userSelect = "";
@@ -489,6 +537,9 @@ const focusElementById = (protyle: IProtyle, action: string[], scrollAttr?: IScr
     }
     if (action.includes(Constants.CB_GET_FOCUS) || action.includes(Constants.CB_GET_FOCUSFIRST)) {
         setTimeout(() => {
+            // A dialog or inline editor may have taken focus while the document was loading.
+            const panel = document.activeElement?.closest(".b3-dialog, .protyle-util:not(.fn__none)");
+            if (panel && !panel.contains(focusElement)) return;
             let range: Range;
             if (scrollAttr && scrollAttr.focusId) {
                 range = focusByOffset(focusElement, scrollAttr.focusStart, scrollAttr.focusEnd) as Range;

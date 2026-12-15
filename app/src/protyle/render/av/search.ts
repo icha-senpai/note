@@ -1,12 +1,43 @@
 import {addClearButton} from "../../../util/addClearButton";
-import {focusBlock} from "../../util/selection";
 import {electronUndo} from "../../undo";
 
 const collapseAvSearch = (searchInputElement: HTMLElement, viewsElement: HTMLElement) => {
+    searchInputElement.tabIndex = -1;
     viewsElement.classList.remove("av__views--show");
     searchInputElement.style.width = "0";
     searchInputElement.style.paddingLeft = "0";
     searchInputElement.style.marginRight = "0";
+};
+
+export const showAVSearchError = (block: HTMLElement, message: string) => {
+    const paging = block.querySelector<HTMLElement>('[data-type="av-load-more"][aria-busy="true"]');
+    if (paging) {
+        const status = document.createElement("span");
+        status.className = "ft__error";
+        status.setAttribute("role", "alert");
+        status.textContent = message || window.scribli.languages.branchUnavailable;
+        paging.parentElement.querySelector("[role=alert]")?.remove();
+        paging.after(status);
+        return true;
+    }
+    const header = block.querySelector(".av__header");
+    const search = header?.querySelector<HTMLElement>('[data-type="av-search"]');
+    if (!search) return false;
+    header.querySelector("[data-search-error]")?.remove();
+    const error = document.createElement("div");
+    error.dataset.searchError = "";
+    error.className = "ft__error";
+    error.setAttribute("role", "alert");
+    const retry = document.createElement("button");
+    retry.className = "b3-button b3-button--text";
+    retry.textContent = window.scribli.languages.retry;
+    retry.onclick = event => {
+        event.stopPropagation();
+        search.dispatchEvent(new Event("input"));
+    };
+    error.append(message || window.scribli.languages.branchUnavailable, retry);
+    header.append(error);
+    return true;
 };
 
 export const bindAvSearch = (options: {
@@ -17,6 +48,37 @@ export const bindAvSearch = (options: {
 }) => {
     const viewsElement = options.blockElement.querySelector(".av__views") as HTMLElement;
     const searchInputElement = options.blockElement.querySelector('[data-type="av-search"]') as HTMLElement;
+    const trigger = viewsElement.querySelector<HTMLElement>('[data-type="av-search-icon"]');
+    const container = viewsElement.closest(".av__container");
+    const handleBodyKey = (event: KeyboardEvent) => {
+        if (["av-load-more", "av-group-fold"].includes((event.target as HTMLElement).dataset.type) && ["Tab", "Enter", " "].includes(event.key)) {
+            event.stopPropagation();
+            if (event.repeat && event.key !== "Tab") event.preventDefault();
+        }
+    };
+    container?.addEventListener("keydown", handleBodyKey);
+    container?.addEventListener("keyup", handleBodyKey);
+    // The surrounding editor treats Tab as indentation, even in the database title.
+    options.blockElement.querySelector(".av__title")?.addEventListener("keydown", (event: KeyboardEvent) => {
+        if (event.key === "Tab") event.stopPropagation();
+    });
+    viewsElement.querySelectorAll<HTMLElement>(".layout-tab-bar .item, span.block__icon[data-type]").forEach(control => {
+        control.setAttribute("role", "button");
+        control.tabIndex = 0;
+        if (control.classList.contains("item")) {
+            control.setAttribute("aria-pressed", String(control.classList.contains("item--focus")));
+        }
+    });
+    viewsElement.addEventListener("keydown", event => {
+        const control = (event.target as HTMLElement).closest<HTMLElement>("button, [role=button]");
+        if (!control || event.isComposing || !["Enter", " ", "Tab"].includes(event.key)) return;
+        event.stopPropagation();
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            if (!event.repeat) control.click();
+        }
+    });
+    viewsElement.addEventListener("keyup", event => event.stopPropagation());
     searchInputElement.textContent = options.query || "";
     if (options.isSearching) {
         searchInputElement.focus();
@@ -28,7 +90,18 @@ export const bindAvSearch = (options: {
         if (event.isComposing) {
             return;
         }
-        electronUndo(event);
+        if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            const hadQuery = !!searchInputElement.textContent;
+            searchInputElement.textContent = "";
+            trigger.focus();
+            if (hadQuery) searchInputElement.dispatchEvent(new Event("input"));
+        } else if (event.key === "Enter") {
+            event.preventDefault();
+        } else {
+            electronUndo(event);
+        }
     });
     const searchInputChange = (event: Event) => {
         event.stopPropagation();
@@ -66,7 +139,7 @@ export const bindAvSearch = (options: {
         height: searchInputElement.clientHeight,
         clearCB() {
             collapseAvSearch(searchInputElement, viewsElement);
-            focusBlock(options.blockElement);
+            trigger.focus();
             options.onChange();
         }
     });

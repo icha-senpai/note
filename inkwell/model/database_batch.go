@@ -792,6 +792,58 @@ func prepareDatabaseCells(raw []byte, db *av.AttributeView, changes []DatabaseCe
 		columns[i]["values"], _ = json.Marshal(values)
 	}
 	root["keyValues"], _ = json.Marshal(columns)
+	if err := patchBatchGroups(root, db, deltas); err != nil {
+		return nil, nil, err
+	}
 	next, err := json.Marshal(root)
 	return next, deltas, err
+}
+
+// Native grouped views persist membership separately from the cells. Patch only
+// those lists so manual order, group IDs and unknown view properties survive.
+func patchBatchGroups(root map[string]json.RawMessage, db *av.AttributeView, deltas []DatabaseDelta) error {
+	type object = map[string]json.RawMessage
+	var views []object
+	var updated av.AttributeView
+	fields := map[string]bool{}
+	for _, delta := range deltas {
+		fields[delta.KeyID] = true
+	}
+	for i, view := range db.Views {
+		if view == nil || len(view.Groups) == 0 || !view.IsGroupView() || !fields[view.Group.Field] {
+			continue
+		}
+		if views == nil && (json.Unmarshal(root["views"], &views) != nil || len(views) != len(db.Views) ||
+			json.Unmarshal(root["keyValues"], &updated.KeyValues) != nil) {
+			return errors.New("invalid database views")
+		}
+		reconciled := reconcileValueGroups(&updated, view)
+		if reconciled == nil {
+			continue
+		}
+		var groups []object
+		if json.Unmarshal(views[i]["groups"], &groups) != nil || len(groups) != len(view.Groups) {
+			return errors.New("invalid database groups")
+		}
+		for j, group := range reconciled {
+			if j < len(view.Groups) {
+				groups[j]["groupItemIds"], _ = json.Marshal(group.GroupItemIDs)
+				continue
+			}
+			data, err := json.Marshal(group)
+			if err != nil {
+				return err
+			}
+			var entry object
+			if err = json.Unmarshal(data, &entry); err != nil {
+				return err
+			}
+			groups = append(groups, entry)
+		}
+		views[i]["groups"], _ = json.Marshal(groups)
+	}
+	if views != nil {
+		root["views"], _ = json.Marshal(views)
+	}
+	return nil
 }

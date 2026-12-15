@@ -1,4 +1,4 @@
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {insertHTML} from "../util/insertHTML";
 import {getIconByType} from "../../editor/getIcon";
 import {updateHotkeyTip} from "../util/compatibility";
@@ -557,28 +557,31 @@ export const hintEmbed = (key: string, protyle: IProtyle): IHintData[] => {
     return [];
 };
 
-export const hintRenderTemplate = (value: string, protyle: IProtyle, nodeElement: Element) => {
-    fetchPost("/api/template/render", {
+export const hintRenderTemplate = async (value: string, protyle: IProtyle, nodeElement: Element, active: () => boolean) => {
+    const range = protyle.toolbar.range.cloneRange();
+    const before = nodeElement.textContent;
+    const response = await fetchSyncPost("/api/template/render", {
         id: protyle.block.parentID,
         path: value
-    }, (response) => {
-        focusByRange(protyle.toolbar.range);
-        const editElement = getContenteditableElement(nodeElement);
-        if (editElement && editElement.textContent.trim() === "") {
-            insertHTML(response.data.content, protyle, true);
-        } else {
-            insertHTML(response.data.content, protyle);
-        }
-        // 
-        protyle.wysiwyg.element.querySelectorAll('[status="temp"]').forEach(item => {
-            item.remove();
-        });
-        blockRender(protyle, protyle.wysiwyg.element);
-        processRender(protyle.wysiwyg.element);
-        highlightRender(protyle.wysiwyg.element);
-        avRender(protyle.wysiwyg.element, protyle);
-        hideElements(["util"], protyle);
-    });
+    }, undefined, true);
+    if (!active()) return;
+    if (response.code || !response.data?.content || protyle.disabled || !nodeElement.isConnected ||
+        !nodeElement.contains(range.startContainer) || nodeElement.textContent !== before) {
+        throw new Error(response.msg || window.scribli.languages.templateInsertFailed);
+    }
+    focusByRange(range);
+    const editElement = getContenteditableElement(nodeElement);
+    if (editElement && editElement.textContent.trim() === "") {
+        insertHTML(response.data.content, protyle, true);
+    } else {
+        insertHTML(response.data.content, protyle);
+    }
+    protyle.wysiwyg.element.querySelectorAll('[status="temp"]').forEach(item => item.remove());
+    blockRender(protyle, protyle.wysiwyg.element);
+    processRender(protyle.wysiwyg.element);
+    highlightRender(protyle.wysiwyg.element);
+    avRender(protyle.wysiwyg.element, protyle);
+    hideElements(["util"], protyle);
 };
 
 export const hintRenderWidget = (value: string, protyle: IProtyle) => {

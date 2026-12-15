@@ -87,17 +87,18 @@ type KitRequest struct {
 }
 
 type KitResult struct {
-	History    []ImportReceipt `json:"history,omitempty"`
-	Import     *ImportSummary  `json:"import,omitempty"`
-	ParentID   string          `json:"parentID,omitempty"`
-	ParentPath string          `json:"parentPath,omitempty"`
-	Document   string          `json:"document,omitempty"`
-	Definition string          `json:"definition,omitempty"`
-	Name       string          `json:"name"`
-	Impact     []KitImpact     `json:"impact"`
-	Warnings   []string        `json:"warnings,omitempty"`
-	Plan       string          `json:"plan,omitempty"`
-	Applied    bool            `json:"applied"`
+	RolledBackGroups []string        `json:"rolledBackGroups,omitempty"`
+	History          []ImportReceipt `json:"history,omitempty"`
+	Import           *ImportSummary  `json:"import,omitempty"`
+	ParentID         string          `json:"parentID,omitempty"`
+	ParentPath       string          `json:"parentPath,omitempty"`
+	Document         string          `json:"document,omitempty"`
+	Definition       string          `json:"definition,omitempty"`
+	Name             string          `json:"name"`
+	Impact           []KitImpact     `json:"impact"`
+	Warnings         []string        `json:"warnings,omitempty"`
+	Plan             string          `json:"plan,omitempty"`
+	Applied          bool            `json:"applied"`
 }
 
 type KitImpact struct {
@@ -832,6 +833,9 @@ func (s *knowledgeState) workspaceKit(req KnowledgeRequest, source, path string,
 			return nil, errors.New("read import history separately")
 		}
 		for i := len(j.Events) - 1; i >= 0; i-- {
+			if j.Events[i].Action == "rollback_import" {
+				out.RolledBackGroups = append(out.RolledBackGroups, j.Events[i].Object)
+			}
 			if r := j.Events[i].ImportReceipt; r != nil {
 				out.History = append(out.History, *r)
 			}

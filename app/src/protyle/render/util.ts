@@ -20,8 +20,8 @@ export const genIconHTML = (element?: false | HTMLElement, actions = ["edit", "m
 </div>`;
     } else {
         return `<div class="protyle-icons">
-    <span aria-label="${window.scribli.languages.edit}" data-position="4north" class="ariaLabel protyle-icon protyle-icon--first protyle-action__edit${enable ? "" : " fn__none"}"><svg><use xlink:href="#iconEdit"></use></svg></span>
-    <span aria-label="${window.scribli.languages.more}" data-position="4north" class="ariaLabel protyle-icon protyle-action__menu protyle-icon--last${enable ? "" : " protyle-icon--first"}"><svg><use xlink:href="#iconMore"></use></svg></span>
+    <span role="button" tabindex="0" contenteditable="false" aria-label="${window.scribli.languages.edit}" data-position="4north" class="ariaLabel protyle-icon protyle-icon--first protyle-action__edit${enable ? "" : " fn__none"}"><svg><use xlink:href="#iconEdit"></use></svg></span>
+    <span role="button" tabindex="0" contenteditable="false" aria-label="${window.scribli.languages.more}" data-position="4north" class="ariaLabel protyle-icon protyle-action__menu protyle-icon--last${enable ? "" : " protyle-icon--first"}"><svg><use xlink:href="#iconMore"></use></svg></span>
 </div>`;
     }
 };

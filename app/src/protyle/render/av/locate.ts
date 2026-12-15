@@ -335,7 +335,9 @@ export const finishAVLocate = (blockElement: HTMLElement, protyle: IProtyle, dat
     const bodyElement = blockElement.querySelector(groupQuery) as HTMLElement;
     if (bodyElement?.classList.contains("fn__none")) {
         bodyElement.classList.remove("fn__none");
-        bodyElement.previousElementSibling?.querySelector("[data-type=\"av-group-fold\"] svg")?.classList.add("av__group-arrow--open");
+        const fold = bodyElement.previousElementSibling?.querySelector('[data-type="av-group-fold"]');
+        fold?.setAttribute("aria-expanded", "true");
+        fold?.querySelector("svg")?.classList.add("av__group-arrow--open");
     }
     let targetElement: HTMLElement;
     if ((data.view as IAVTable).projection) {

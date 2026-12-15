@@ -1,5 +1,6 @@
 import {Constants} from "../../constants";
 import {getAllEditor} from "../../layout/getAll";
+import {hasPendingCanvasText} from "../../protyle/render/canvasRender";
 import {setInlineStyle} from "../../util/assets";
 import {reloadProtyle} from "../../protyle/util/reload";
 import {resize} from "../../protyle/util/resize";
@@ -9,7 +10,9 @@ const applyEditorConfig = (data: Config.IEditor) => {
     window.scribli.config.editor = data;
     getAllEditor().forEach((editorItem) => {
         const protyle = editorItem.protyle;
-        reloadProtyle(protyle, false);
+        // Read-only notifications already update the live editor. A second
+        // reload here would replace a pending or rejected Canvas draft.
+        if (!hasPendingCanvasText(protyle.wysiwyg.element)) reloadProtyle(protyle, false);
         let isFullWidth = protyle.wysiwyg.element.getAttribute(Constants.CUSTOM_SY_FULLWIDTH);
         if (!isFullWidth) {
             isFullWidth = window.scribli.config.editor.fullWidth ? "true" : "false";

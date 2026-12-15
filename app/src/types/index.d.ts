@@ -761,6 +761,9 @@ interface IBlockTree {
 
 interface IBlock {
     riffCard?: IRiffCard,
+    riffCardID?: string,
+    riffDeckID?: string,
+    riffDeckName?: string,
     depth?: number,
     box?: string;
     path?: string;
@@ -785,6 +788,7 @@ interface IBlock {
 }
 
 interface IRiffCard {
+    scheduleRevision?: string;
     due?: string;
     reps?: number;
 }

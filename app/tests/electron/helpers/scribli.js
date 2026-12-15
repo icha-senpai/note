@@ -1,7 +1,7 @@
 const fs = require("fs");
 const childProcess = require("child_process");
 const {randomBytes} = require("crypto");
-const net = require("net");
+const getFreePort = require("../../../electron/availablePort");
 const path = require("path");
 const {chromium, expect} = require("./playwright");
 
@@ -11,16 +11,6 @@ const actionTimeout = 15000;
 const cdpTimeout = 15000;
 const mainWindowTimeout = 55000;
 const readyTimeout = 20000;
-
-const getFreePort = () => new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-        const address = server.address();
-        server.close(() => resolve(address.port));
-    });
-});
 
 const readTail = (filePath) => {
     try {
@@ -102,7 +92,10 @@ const waitForMainPage = async (browser) => {
 
 const waitForRenderer = async (page) => {
     // Hidden Electron windows can suspend the default animation-frame polling.
-    await page.waitForFunction(() => Boolean(window.scribli?.layout?.centerLayout?.children?.length && window.openFileByURL), null, {timeout: readyTimeout, polling: 100});
+    const started = Date.now();
+    await page.waitForFunction(() => Boolean(window.scribli?.layout?.centerLayout?.children?.length && window.openFileByURL), null, {timeout: mainWindowTimeout, polling: 100});
+    const elapsed = Date.now() - started;
+    if (elapsed >= readyTimeout) console.warn(`[Scribli] Slow renderer initialization: ${elapsed}ms`);
 };
 
 const startSession = async (testInfo, options, shared) => {
@@ -133,7 +126,7 @@ const startSession = async (testInfo, options, shared) => {
     }
 
     const port = await getFreePort();
-    const cdpPort = await getFreePort();
+    const cdpPort = await getFreePort(port);
     const electronPath = packaged ? path.resolve(packaged) : require("electron");
     const outLogPath = path.join(artifactDir, "electron.out.log");
     const errLogPath = path.join(artifactDir, "electron.err.log");
@@ -203,6 +196,12 @@ const startSession = async (testInfo, options, shared) => {
         await waitForCDP(cdpPort, electronProcess, errLogPath);
         browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
         page = await waitForMainPage(browser);
+        if (options.scaleFactor) {
+            const session = await page.context().newCDPSession(page);
+            await session.send("Emulation.setDeviceMetricsOverride", {
+                width: 960, height: 600, deviceScaleFactor: options.scaleFactor, mobile: false,
+            });
+        }
         page.setDefaultTimeout(actionTimeout);
         page.on("pageerror", (error) => pageErrors.push(error.stack || error.message));
         page.on("console", (message) => {
@@ -214,7 +213,19 @@ const startSession = async (testInfo, options, shared) => {
             const session = await page.context().newCDPSession(page);
             await session.send("Emulation.setFocusEmulationEnabled", {enabled: true});
         }
-        await waitForRenderer(page);
+        try {
+            await waitForRenderer(page);
+        } catch (error) {
+            const state = await page.evaluate(() => ({
+                ready: document.readyState,
+                hasLayout: Boolean(window.scribli?.layout?.centerLayout),
+                children: window.scribli?.layout?.centerLayout?.children?.length,
+                onboarding: Boolean(document.querySelector(".onboarding__close")),
+                openFile: typeof window.openFileByURL,
+            })).catch(() => null);
+            error.message += `\nRenderer state: ${JSON.stringify(state)}`;
+            throw error;
+        }
     } catch (error) {
         await cleanup({preserveArtifacts: true});
         error.message = `${error.message}\nElectron logs: ${outLogPath}\n${errLogPath}`;

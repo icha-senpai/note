@@ -41,6 +41,7 @@ import {editGalleryItem, openGalleryItemMenu} from "./gallery/util";
 import {clearSelect} from "../../util/clear";
 import {removeCompressURL} from "../../../util/image";
 import {createAttributeViewItem, openNewItemTemplateMenu} from "./newItemTemplate";
+import {hideTooltip} from "../../../dialog/tooltip";
 import {openDatabaseRowByData} from "./openDatabaseRow";
 import {kanbanColumnAction} from "./kanban/columns";
 import {openMoveToColumnMenu} from "./kanban/move";
@@ -101,7 +102,54 @@ const openDatabaseRowMore = (protyle: IProtyle, target: HTMLElement) => {
     menu.open({x: rect.left, y: rect.bottom, h: rect.height});
 };
 
-let foldTimeout: number;
+const loadMore = async (block: HTMLElement, button: HTMLElement, protyle: IProtyle) => {
+    const body = button.closest<HTMLElement>(".av__body");
+    const step = Number(button.querySelector<HTMLElement>('[data-type="set-page-size"]')?.dataset.size);
+    if (!body || !(step > 0)) return;
+    const previous = body.dataset.pageSize;
+    const group = body.dataset.groupId;
+    const last = body.querySelector<HTMLElement>(".av__gallery-add, .av__row--util")?.previousElementSibling as HTMLElement;
+    const index = Number(last?.dataset.index) + 1;
+    let follow = true;
+    const leave = (event: Event) => {
+        if (event.target !== button && !(event.target instanceof Node && button.contains(event.target))) follow = false;
+    };
+    document.addEventListener("pointerdown", leave, true);
+    document.addEventListener("keydown", leave, true);
+    button.setAttribute("aria-busy", "true");
+    const requested = (Number(previous) || step) + step;
+    block.removeAttribute("data-render");
+    try {
+        await avRender(block, protyle, () => {
+            const refreshed = block.querySelector<HTMLElement>(`.av__body[data-group-id="${CSS.escape(group)}"]`);
+            if (refreshed) refreshed.dataset.pageSize = String(requested);
+            if (!follow) return;
+            const next = refreshed?.querySelector<HTMLElement>(`.av__gallery-item[data-index="${index}"], .av__row[data-index="${index}"] [data-type="av-row-open"]`);
+            next?.focus();
+        }, false, undefined, {body, size: requested});
+    } catch (error) {
+        if (button.isConnected) showMessage(error.message || window.scribli.languages.branchUnavailable);
+    } finally {
+        document.removeEventListener("pointerdown", leave, true);
+        document.removeEventListener("keydown", leave, true);
+        if (button.isConnected) {
+            button.removeAttribute("aria-busy");
+            block.setAttribute("data-render", "true");
+        }
+        if (block.isConnected && block.dataset.refreshAfterPaging) {
+            delete block.dataset.refreshAfterPaging;
+            const alert = button.parentElement?.querySelector('[role="alert"]');
+            const hadFocus = button === document.activeElement;
+            block.removeAttribute("data-render");
+            await avRender(block, protyle, () => {
+                const replacement = block.querySelector<HTMLElement>(`.av__body[data-group-id="${CSS.escape(group)}"] [data-type="av-load-more"]`);
+                if (alert && replacement && !replacement.classList.contains("fn__none")) replacement.after(alert);
+                if (hadFocus) replacement?.focus();
+            });
+        }
+    }
+};
+
 export const avClick = (protyle: IProtyle, event: MouseEvent & { target: HTMLElement }) => {
     if (isOnlyMeta(event)) {
         return false;
@@ -315,44 +363,35 @@ export const avClick = (protyle: IProtyle, event: MouseEvent & { target: HTMLEle
             event.stopPropagation();
             return true;
         } else if (type === "av-group-fold") {
-            target.setAttribute("data-processed", "true");
-            const isOpen = target.firstElementChild.classList.contains("av__group-arrow--open");
-            if (isOpen) {
-                target.firstElementChild.classList.remove("av__group-arrow--open");
-                target.parentElement.nextElementSibling.classList.add("fn__none");
-            } else {
-                target.firstElementChild.classList.add("av__group-arrow--open");
-                target.parentElement.nextElementSibling.classList.remove("fn__none");
-            }
-            clearTimeout(foldTimeout);
-            foldTimeout = window.setTimeout(() => {
-                transaction(protyle, [{
-                    action: "foldAttrViewGroup",
-                    avID: blockElement.dataset.avId,
-                    blockID: blockElement.dataset.nodeId,
-                    id: target.dataset.id,
-                    data: isOpen
-                }], [{
-                    action: "foldAttrViewGroup",
-                    avID: blockElement.dataset.avId,
-                    blockID: blockElement.dataset.nodeId,
-                    id: target.dataset.id,
-                    data: !isOpen
-                }]);
-            }, Constants.TIMEOUT_COUNT);
             event.preventDefault();
             event.stopPropagation();
+            const button = target;
+            if (button.hasAttribute("aria-busy")) return true;
+            const wasOpen = button.getAttribute("aria-expanded") === "true";
+            const expand = (open: boolean) => {
+                button.setAttribute("aria-expanded", String(open));
+                button.firstElementChild.classList.toggle("av__group-arrow--open", open);
+                button.parentElement?.nextElementSibling?.classList.toggle("fn__none", !open);
+                button.removeAttribute("aria-busy");
+            };
+            expand(!wasOpen);
+            if (protyle.disabled || protyle.options.history || protyle.lite) return true;
+            button.setAttribute("aria-busy", "true");
+            const operation: IOperation = {
+                action: "foldAttrViewGroup", avID: blockElement.dataset.avId,
+                blockID: blockElement.dataset.nodeId, id: button.dataset.id, data: wasOpen,
+            };
+            transaction(protyle, [operation], [{...operation, data: !wasOpen}], {
+                callback: () => button.removeAttribute("aria-busy"),
+                onError: () => expand(wasOpen),
+            });
             return true;
         } else if (type === "av-load-more") {
-            blockElement.querySelectorAll(".av__row--footer").forEach((item: HTMLElement) => {
-                item.style.transform = "";
-            });
-            blockElement.removeAttribute("data-render");
-            const bodyElement = hasClosestByClassName(target, "av__body") as HTMLElement;
-            bodyElement.dataset.pageSize = (parseInt(bodyElement.dataset.pageSize) + parseInt(bodyElement.querySelector('[data-type="set-page-size"]').getAttribute("data-size"))).toString();
-            avRender(blockElement, protyle);
             event.preventDefault();
             event.stopPropagation();
+            if (!blockElement.querySelector('[data-type="av-load-more"][aria-busy="true"]')) {
+                void loadMore(blockElement, target, protyle);
+            }
             return true;
         } else if (target.classList.contains("av__firstcol")) {
             window.scribli.menus.menu.remove();
@@ -410,8 +449,10 @@ export const avClick = (protyle: IProtyle, event: MouseEvent & { target: HTMLEle
             event.stopPropagation();
             return true;
         } else if (type === "av-search-icon") {
+            hideTooltip();
             const searchElement = blockElement.querySelector('div[data-type="av-search"]') as HTMLInputElement;
             searchElement.style.width = "128px";
+            searchElement.tabIndex = 0;
             searchElement.style.paddingLeft = "";
             searchElement.style.marginRight = "1em";
             const viewsElement = hasClosestByClassName(searchElement, "av__views");
@@ -845,6 +886,7 @@ ${window.scribli.languages[avType === "table" ? "insertRowAfter" : "insertItemAf
         if (avType === "table") {
             rowElement.parentElement.querySelectorAll(".av__row--header .av__cell").forEach((cellElement: HTMLElement) => {
                 const selectElements: HTMLElement[] = Array.from(blockElement.querySelectorAll(`.av__row--select:not(.av__row--header) .av__cell[data-col-id="${cellElement.dataset.colId}"]`));
+                const rowIds = selectElements.map(cell => cell.closest<HTMLElement>(".av__row").dataset.id);
                 const type = cellElement.getAttribute("data-dtype") as TAVCol;
                 if (!["updated", "created"].includes(type)) {
                     const icon = cellElement.dataset.icon;
@@ -852,7 +894,11 @@ ${window.scribli.languages[avType === "table" ? "insertRowAfter" : "insertItemAf
                         iconHTML: icon ? unicode2Emoji(icon, "b3-menu__icon", true) : `<svg class="b3-menu__icon"><use xlink:href="#${getColIconByType(type)}"></use></svg>`,
                         label: escapeHtml(cellElement.querySelector(".av__celltext").textContent.trim()),
                         click() {
-                            popTextCell(protyle, selectElements);
+                            // A background render can replace rows while the Fields submenu is open.
+                            const cells = rowIds.map(id => blockElement.querySelector<HTMLElement>(
+                                `.av__row[data-id="${id}"] .av__cell[data-col-id="${cellElement.dataset.colId}"]`));
+                            if (!cells.length || cells.some(cell => !cell) || protyle.disabled) return;
+                            popTextCell(protyle, cells);
                         }
                     });
                 }
@@ -870,6 +916,7 @@ ${window.scribli.languages[avType === "table" ? "insertRowAfter" : "insertItemAf
                         click() {
                             rowElement.querySelector(".av__gallery-fields").classList.add("av__gallery-fields--edit");
                             rowElement.querySelector('[data-type="av-gallery-edit"]').setAttribute("aria-label", window.scribli.languages.hideEmptyFields);
+                            rowElement.querySelector('[data-type="av-gallery-edit"]').setAttribute("aria-pressed", "true");
                             popTextCell(protyle, selectElements);
                         }
                     });

@@ -364,6 +364,16 @@ func TestStudyMembershipRollbackAndReset(t *testing.T) {
 		}
 	}
 	remove := &Operation{Action: "removeFlashcards", BlockIDs: []string{f.childID}, DeckID: d.ID}
+	stale := *remove
+	stale.ExpectedSchedule = "older review"
+	if err = PerformTxSync(&Transaction{DoOperations: []*Operation{&stale}}); err == nil {
+		t.Fatal("stale removal accepted")
+	}
+	check()
+	if err = ResetPreviewedFlashcards("deck", d.ID, d.ID, previewRevision(d.ID, nil)); err == nil {
+		t.Fatal("reset accepted after card added")
+	}
+	check()
 	add := &Operation{Action: "addFlashcards", BlockIDs: []string{f.sourceID}, DeckID: d.ID}
 	bad := &Operation{Action: "addFlashcards", BlockIDs: []string{ast.NewNodeID()}, DeckID: d.ID}
 	if err = PerformTxSync(&Transaction{DoOperations: []*Operation{remove, add, bad}}); err == nil {
@@ -531,6 +541,94 @@ func TestCheckedReviewAndCorrection(t *testing.T) {
 	}
 	if _, err = rate(reset.ScheduleRevision, false); err != nil || card(a).Reps != 1 {
 		t.Fatal("cannot rate after reset", err)
+	}
+}
+
+func TestStudyDeckDeletionRollback(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows file sharing semantics")
+	}
+	f := setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	d, err := CreateDeck("Field notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = PerformTxSync(&Transaction{DoOperations: []*Operation{{Action: "addFlashcards", DeckID: d.ID, BlockIDs: []string{f.childID}}}}); err != nil {
+		t.Fatal(err)
+	}
+	d = Decks[d.ID]
+	revision := previewRevision(d.ID, d.GetCardsByBlockIDs(d.GetBlockIDs()))
+	if RemovePreviewedDeck(d.ID, "Old name", revision) == nil || RemovePreviewedDeck(d.ID, d.Name, "stale") == nil {
+		t.Fatal("stale confirmation accepted")
+	}
+	files := map[string][]byte{}
+	for _, path := range []string{filepath.Join(util.DataDir, f.box.ID, f.sourcePath), filepath.Join(getRiffDir(), d.ID+".cards"), filepath.Join(getRiffDir(), d.ID+".deck")} {
+		files[path], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	held, err := os.Open(filepath.Join(getRiffDir(), d.ID+".deck"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = RemovePreviewedDeck(d.ID, d.Name, revision)
+	held.Close()
+	if err == nil || Decks[d.ID] == nil {
+		t.Fatal("locked metadata should prevent deletion")
+	}
+	for path, before := range files {
+		if after, e := os.ReadFile(path); e != nil || !bytes.Equal(before, after) {
+			t.Fatal("incomplete rollback", path, e)
+		}
+	}
+	if err = RemovePreviewedDeck(d.ID, d.Name, revision); err != nil {
+		t.Fatal(err)
+	}
+	LoadFlashcards()
+	if Decks[d.ID] != nil {
+		t.Fatal("deleted deck returned")
+	}
+	for path := range files {
+		if filepath.Ext(path) == ".sy" {
+			if data, e := os.ReadFile(path); e != nil || bytes.Contains(data, []byte(d.ID)) {
+				t.Fatal("membership not cleared", e)
+			}
+		} else if _, e := os.Stat(path); !os.IsNotExist(e) {
+			t.Fatal("deck file survived", path)
+		}
+	}
+}
+
+func TestStudyDeckRenameFailureAndRetry(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows file sharing semantics")
+	}
+	setupFileOperationTest(t)
+	Conf.Flashcard, Conf.Sync = conf.NewFlashcard(), conf.NewSync()
+	old, review, skip := Decks, reviewCardCache, skipCardCache
+	t.Cleanup(func() { Decks, reviewCardCache, skipCardCache = old, review, skip })
+	LoadFlashcards()
+	deck, err := CreateDeck("Before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := deck.Updated
+	held, err := os.Open(filepath.Join(getRiffDir(), deck.ID+".deck"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = RenameDeck(deck.ID, "After")
+	held.Close()
+	if err == nil || deck.Name != "Before" || deck.Updated != updated {
+		t.Fatal("failed rename changed live deck metadata", err, deck.Name, deck.Updated)
+	}
+	if err = RenameDeck(deck.ID, "After"); err != nil || deck.Name != "After" {
+		t.Fatal("retry did not rename deck", err)
 	}
 }
 

@@ -437,9 +437,10 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
         };
     };
     const edit = async (entry: Entry, back: () => void) => {
+        if (window.scribli.config.readonly) return;
         const current = ++selection;
         main.replaceChildren();
-        button(main, lang.cancel, back);
+        const cancel = button(main, lang.cancel, back) as HTMLButtonElement;
         try {
             const {database: db} = await request("describe_database", {object: entry.id, includeItems: true});
             if (current !== selection) return;
@@ -462,6 +463,7 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
             field.selectedIndex = Math.max(0, fields.findIndex(f => !["select", "mSelect"].includes(f.type) || f.options?.length));
             const value = node(form, "input", "") as HTMLInputElement;
             value.placeholder = lang.databaseBatchValue;
+            value.setAttribute("aria-label", lang.databaseBatchValue);
             value.className = "b3-text-field";
             const checked = node(form, "select", "") as HTMLSelectElement;
             checked.className = "b3-select";
@@ -549,11 +551,18 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
             submit.disabled = !fields.length;
             const preview = node(main, "div", "");
             preview.setAttribute("role", "status");
+            preview.className = "database-batch-preview";
             let version = 0;
-            form.oninput = () => { version++; preview.replaceChildren(); };
-            const review = async (undo: boolean) => {
-                const token = ++version;
+            let saving = false;
+            form.oninput = () => {
+                if (saving) return;
+                version++;
                 preview.replaceChildren();
+            };
+            const review = async (undo: boolean) => {
+                if (saving || current !== selection) return;
+                const token = ++version;
+                preview.textContent = lang.loading;
                 const millis = (input: HTMLInputElement) => new Date(timed.checked ? input.value : `${input.value}T00:00`).getTime();
                 const scalar = !dates.hidden ? {start: millis(start), dateOnly: !timed.checked, ...end.value ? {end: millis(end)} : {}} :
                     !options.hidden ? Array.from(options.selectedOptions, o => o.value) :
@@ -566,15 +575,22 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                     const batch = {revision: db.revision, ...undo ? {undo: true} : {changes}};
                     const {batch: result} = await request("preview_cells", {object: entry.id, batch});
                     if (token !== version || current !== selection) return;
+                    preview.replaceChildren();
                     if (!result.changes.length) {
                         preview.textContent = lang.databaseBatchEmpty;
                         return;
                     }
                     const table = node(preview, "table", "");
+                    const headings = node(node(table, "thead", ""), "tr", "");
+                    for (const title of [lang.databaseBulk, lang.formattingBefore, lang.formattingAfter]) {
+                        node(headings, "th", title).setAttribute("scope", "col");
+                    }
+                    const body = node(table, "tbody", "");
                     for (const change of result.changes) {
-                        const row = node(table, "tr", "");
+                        const row = node(body, "tr", "");
                         node(row, "th", `${names.get(change.itemID) || change.itemID} / ${fields.find(f => f.id === change.keyID)?.name || change.keyID}`);
                         const display = (v: unknown) => {
+                            if (v === null || v === undefined) return lang.empty;
                             if (typeof v === "object" && v && "start" in v) {
                                 const range = v as {start: number; end?: number; dateOnly: boolean};
                                 const format = (ms: number) => range.dateOnly ? new Date(ms).toLocaleDateString() : new Date(ms).toLocaleString();
@@ -586,32 +602,44 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
                         node(row, "td", display(change.after));
                     }
                     button(preview, `${undo ? lang.undo : lang.apply} (${result.changes.length})`, async () => {
-                        if (token !== version || current !== selection) return;
+                        if (saving || token !== version || current !== selection) return;
+                        if (window.scribli.config.readonly) {
+                            preview.textContent = lang.recordReadOnly;
+                            return;
+                        }
                         version++;
-                        preview.replaceChildren();
+                        saving = form.inert = cancel.disabled = undoButton.disabled = true;
+                        preview.textContent = lang.settingsSaving;
                         try {
                             await request("apply_cells", {object: entry.id, batch: {...batch, plan: result.plan}});
                             if (current === selection) back();
                         } catch (error) {
-                            if (current === selection) preview.textContent = error.message;
+                            if (current !== selection) return;
+                            saving = form.inert = cancel.disabled = undoButton.disabled = false;
+                            preview.textContent = error.message;
+                            button(preview, lang.databaseBatchReviewAgain, () => review(undo)).focus();
                         }
                     });
+                    preview.scrollIntoView({block: "nearest"});
                 } catch (error) {
                     if (token === version && current === selection) preview.textContent = error.message;
                 }
             };
             form.onsubmit = event => { event.preventDefault(); review(false); };
             form.onkeydown = event => {
-                if (event.ctrlKey && event.key === "Enter") {
+                if (event.ctrlKey && event.key === "Enter" && !event.isComposing) {
                     event.preventDefault();
                     event.stopPropagation();
-                    form.requestSubmit(submit);
+                    if (!event.repeat && !submit.disabled && !saving) form.requestSubmit(submit);
                 }
             };
-            button(main, lang.databaseBatchUndo, () => review(true));
+            const undoButton = button(main, lang.databaseBatchUndo, () => review(true)) as HTMLButtonElement;
             main.append(preview);
+            field.focus();
         } catch (error) {
-            if (current === selection) node(main, "span", error.message);
+            if (current !== selection) return;
+            node(main, "span", error.message);
+            button(main, lang.retry, () => edit(entry, back)).focus();
         }
     };
     const showHierarchy = async (entry: Entry, field: Description["fields"][number], back: () => void) => {
@@ -859,7 +887,7 @@ export const openDatabaseCatalog = (box: string, source = "", initialDatabase = 
             if (importing) return transfer();
             node(main, "h2", db.name || db.id);
             node(main, "span", `${lang.databaseRecords}: ${db.records} / ${lang.databaseDetached}: ${db.detached}`);
-            button(main, lang.databaseBulk, () => edit(entry, () => describe(entry, membership)));
+            if (!window.scribli.config.readonly) button(main, lang.databaseBulk, () => edit(entry, () => describe(entry, membership)));
             if (!window.scribli.config.readonly) button(main, lang.removalTitle, async () => {
                 const version = ++selection;
                 main.replaceChildren();

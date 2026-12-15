@@ -49,14 +49,14 @@ func FlushAssetContentTxJob() {
 }
 
 func FlushAssetContentQueue() {
+	assetContentTxLock.Lock()
+	defer assetContentTxLock.Unlock()
 	ops := getAssetContentOperations()
 	total := len(ops)
 	if 1 > total {
 		return
 	}
 
-	assetContentTxLock.Lock()
-	defer assetContentTxLock.Unlock()
 	start := time.Now()
 
 	groupOpsTotal := map[string]int{}
@@ -107,8 +107,46 @@ func FlushAssetContentQueue() {
 	}
 }
 
+// Keep the old searchable snapshot until the full replacement commits. Edits
+// queued during the scan still run afterwards, in their original order.
+func RefreshAssetContentIndex(scan func() ([]*AssetContent, error)) error {
+	assetContentTxLock.Lock()
+	defer assetContentTxLock.Unlock()
+	assetContentDBQueueLock.Lock()
+	before := len(assetContentOperationQueue)
+	assetContentDBQueueLock.Unlock()
+	contents, err := scan()
+	if err != nil {
+		return err
+	}
+	tx, err := assetContentDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	defer closeTxPreparedStmts(tx)
+	if _, err = tx.Exec("DELETE FROM asset_contents_fts_case_insensitive"); err != nil {
+		return err
+	}
+	progress := map[string]any{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar, "current": 1, "total": 1}
+	if err = insertAssetContents(tx, contents, progress); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	assetContentDBQueueLock.Lock()
+	assetContentOperationQueue = append([]*assetContentDBQueueOperation(nil), assetContentOperationQueue[before:]...)
+	assetContentDBQueueLock.Unlock()
+	return nil
+}
+
 func execAssetContentOp(op *assetContentDBQueueOperation, tx *sql.Tx, context map[string]any) (err error) {
 	switch op.action {
+	case "replace":
+		if err = deleteAssetContentsByPath(tx, op.path); err == nil {
+			err = insertAssetContents(tx, op.assetContents, context)
+		}
 	case "index":
 		err = insertAssetContents(tx, op.assetContents, context)
 	case "deletePath":
@@ -119,6 +157,15 @@ func execAssetContentOp(op *assetContentDBQueueOperation, tx *sql.Tx, context ma
 		err = errors.New(msg)
 	}
 	return
+}
+
+// A rebuild must not split a file update between its delete and insert.
+func ReplaceAssetContentQueue(content *AssetContent) {
+	assetContentDBQueueLock.Lock()
+	defer assetContentDBQueueLock.Unlock()
+	assetContentOperationQueue = append(assetContentOperationQueue, &assetContentDBQueueOperation{
+		inQueueTime: time.Now(), action: "replace", path: content.Path, assetContents: []*AssetContent{content},
+	})
 }
 
 func DeleteAssetContentsByPathQueue(path string) {

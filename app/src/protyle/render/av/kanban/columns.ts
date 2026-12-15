@@ -17,13 +17,16 @@ interface ColumnContext {
     values: IAVCellValue[];
 }
 
-const changeColumns = (protyle: IProtyle, blockElement: HTMLElement, doOperations: IOperation[], undoOperations: IOperation[]) => {
+type ColumnSave = {callback: () => void; onError: (error: unknown) => void};
+
+const changeColumns = (protyle: IProtyle, blockElement: HTMLElement, doOperations: IOperation[], undoOperations: IOperation[], save?: ColumnSave) => {
+    if (!blockElement.isConnected || protyle.disabled || protyle.options.history || blockElement.dataset.avType !== "kanban") return;
     const updated = dayjs().format("YYYYMMDDHHmmss");
     transaction(protyle, [...doOperations, {
         action: "doUpdateUpdated", id: blockElement.dataset.nodeId, data: updated,
     }], [...undoOperations, {
         action: "doUpdateUpdated", id: blockElement.dataset.nodeId, data: blockElement.getAttribute("updated") || updated,
-    }]);
+    }], save);
 };
 
 const getColumnContext = async (blockElement: HTMLElement, includeValues = false): Promise<ColumnContext> => {
@@ -58,7 +61,7 @@ const optionOperation = (context: ColumnContext, option: ColumnOption, name: str
     data: {oldName: option.name, newName: name, newColor: color, newDesc: option.desc || ""},
 });
 
-const addOptions = (protyle: IProtyle, blockElement: HTMLElement, context: ColumnContext, added: ColumnOption[]) => {
+const addOptions = (protyle: IProtyle, blockElement: HTMLElement, context: ColumnContext, added: ColumnOption[], save?: ColumnSave) => {
     const existing = context.key.options || [];
     const doOperations: IOperation[] = [{
         action: "updateAttrViewColOptions",
@@ -83,15 +86,47 @@ const addOptions = (protyle: IProtyle, blockElement: HTMLElement, context: Colum
         blockID: blockElement.dataset.nodeId,
         data: context.data.view.group,
     });
-    changeColumns(protyle, blockElement, doOperations, undoOperations);
+    changeColumns(protyle, blockElement, doOperations, undoOperations, save);
 };
 
 const deleteColumn = async (protyle: IProtyle, blockElement: HTMLElement, keyID: string, name: string) => {
     await deleteDatabaseOption(protyle, blockElement.dataset.avId, blockElement.dataset.nodeId, keyID, name);
 };
 
+// A board refresh replaces the entire header, including any live column editor.
+export const captureColumnEditors = (block: HTMLElement) => {
+    const active = document.activeElement as HTMLElement;
+    const button = block.contains(active) && active.matches('button[data-type^="av-kanban-"]') ? active : null;
+    const drafts = Array.from(block.querySelectorAll<HTMLInputElement>(".av__kanban-column-input"), input => {
+        input.dataset.refreshing = "true";
+        return {input, focused: document.activeElement === input, start: input.selectionStart, end: input.selectionEnd};
+    });
+    return () => {
+        if (button && !button.isConnected) {
+            const replacement = Array.from(block.querySelectorAll<HTMLElement>('button[data-type^="av-kanban-"]'))
+                .find(item => item.dataset.type === button.dataset.type && item.dataset.optionName === button.dataset.optionName);
+            replacement?.focus({preventScroll: true});
+        }
+        for (const {input, focused, start, end} of drafts) {
+            delete input.dataset.refreshing;
+            const name = input.dataset.optionName;
+            if (input.dataset.submitted && block.querySelector(`[data-type="av-kanban-rename-column"][data-option-name="${CSS.escape(input.dataset.submitted)}"]`)) {
+                continue;
+            }
+            const control = block.querySelector<HTMLElement>(name === undefined ? '[data-type="av-kanban-add-column"]' :
+                `[data-type="av-kanban-rename-column"][data-option-name="${CSS.escape(name)}"]`);
+            if (!control) continue;
+            control.replaceWith(input);
+            if (focused) {
+                input.focus({preventScroll: true});
+                input.setSelectionRange(start, end);
+            }
+        }
+    };
+};
+
 const editColumnName = (protyle: IProtyle, blockElement: HTMLElement, button: HTMLElement, oldName?: string) => {
-    if (!button.isConnected) {
+    if (!button.isConnected || protyle.disabled || protyle.options.history) {
         return;
     }
     const input = document.createElement("input");
@@ -99,15 +134,28 @@ const editColumnName = (protyle: IProtyle, blockElement: HTMLElement, button: HT
     input.setAttribute("aria-label", window.scribli.languages.kanbanColumnName);
     input.placeholder = window.scribli.languages.kanbanColumnName;
     input.value = oldName || "";
+    if (oldName !== undefined) input.dataset.optionName = oldName;
     button.replaceWith(input);
     input.focus();
     input.select();
     let saving = false;
     let cancelled = false;
+    let submitted = false;
     const restore = () => {
         cancelled = true;
+        const focused = document.activeElement === input;
         input.replaceWith(button);
+        if (focused && button.isConnected) button.focus();
     };
+    const failed = () => {
+        saving = submitted = input.readOnly = false;
+        delete input.dataset.submitted;
+        input.removeAttribute("aria-busy");
+        if (!input.isConnected || cancelled) return;
+        input.setAttribute("aria-invalid", "true");
+        if (document.activeElement === document.body) input.focus();
+    };
+    const handlers = {callback: restore, onError: failed};
     const save = async () => {
         if (saving || cancelled) {
             return;
@@ -118,15 +166,19 @@ const editColumnName = (protyle: IProtyle, blockElement: HTMLElement, button: HT
             return;
         }
         saving = true;
+        input.removeAttribute("aria-invalid");
+        input.readOnly = true;
+        input.setAttribute("aria-busy", "true");
         try {
             const context = await getColumnContext(blockElement);
-            if (cancelled || protyle.disabled || !input.isConnected) {
+            if (cancelled) return;
+            if (protyle.disabled || protyle.options.history || !input.isConnected) {
                 restore();
                 return;
             }
             if (/^_@.*@_$/.test(name) || context.key.options?.some(option => option.name === name)) {
                 showMessage(window.scribli.languages.kanbanColumnNameInvalid);
-                input.focus();
+                failed();
                 return;
             }
             if (oldName !== undefined) {
@@ -135,22 +187,27 @@ const editColumnName = (protyle: IProtyle, blockElement: HTMLElement, button: HT
                     restore();
                     return;
                 }
-                restore();
+                submitted = true;
+                input.dataset.submitted = name;
                 changeColumns(protyle, blockElement, [optionOperation(context, option, name)], [
                     optionOperation(context, {...option, name}, oldName),
-                ]);
+                ], handlers);
             } else {
-                restore();
-                addOptions(protyle, blockElement, context, [{name, color: String((context.key.options?.length || 0) % 14 + 1)}]);
+                submitted = true;
+                input.dataset.submitted = name;
+                addOptions(protyle, blockElement, context, [{name, color: String((context.key.options?.length || 0) % 14 + 1)}], handlers);
             }
         } catch (error) {
+            if (cancelled) return;
             showMessage(error.message);
-            input.focus();
-        } finally {
-            saving = false;
+            failed();
         }
     };
-    input.addEventListener("blur", () => { void save(); });
+    input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
+    input.addEventListener("blur", () => {
+        if (!input.dataset.refreshing && !input.hasAttribute("aria-invalid")) void save();
+    });
+    input.addEventListener("keyup", event => event.stopPropagation());
     input.addEventListener("click", event => event.stopPropagation());
     input.addEventListener("keydown", event => {
         event.stopPropagation();
@@ -159,31 +216,47 @@ const editColumnName = (protyle: IProtyle, blockElement: HTMLElement, button: HT
         }
         if (event.key === "Escape") {
             event.preventDefault();
-            restore();
-            button.focus();
+            if (!submitted) restore();
         } else if (event.key === "Enter") {
             event.preventDefault();
-            void save();
+            if (!event.repeat) void save();
         }
     });
 };
 
-const openColumnMenu = async (protyle: IProtyle, blockElement: HTMLElement, button: HTMLElement) => {
-    const context = await getColumnContext(blockElement);
-    if (protyle.disabled || !button.isConnected) {
+const openColumnMenu = async (protyle: IProtyle, blockElement: HTMLElement, opener: HTMLElement) => {
+    const {optionName: name, groupId} = opener.dataset;
+    const currentButton = () => blockElement.querySelector<HTMLElement>(
+        `[data-type="av-kanban-column-menu"][data-group-id="${CSS.escape(groupId)}"][data-option-name="${CSS.escape(name)}"]`);
+    let cancelled = false;
+    const cancel = () => { cancelled = true; };
+    document.addEventListener("pointerdown", cancel, true);
+    document.addEventListener("keydown", cancel, true);
+    let context: ColumnContext;
+    try {
+        context = await getColumnContext(blockElement);
+    } catch (error) {
+        if (!cancelled) throw error;
         return;
+    } finally {
+        document.removeEventListener("pointerdown", cancel, true);
+        document.removeEventListener("keydown", cancel, true);
     }
-    const name = button.dataset.optionName;
+    const button = currentButton();
+    if (cancelled || protyle.disabled || protyle.options.history || !button?.isConnected ||
+        blockElement.querySelector<HTMLElement>(".av__views .item--focus")?.dataset.id !== context.data.viewID) return;
     const option = context.key.options?.find(item => item.name === name);
     if (!option) {
         return;
     }
-    const title = button.parentElement.querySelector<HTMLElement>('[data-type="av-kanban-rename-column"]');
     const menu = new Menu("av-kanban-column");
     menu.addItem({
         icon: "iconEdit",
         label: window.scribli.languages.rename,
-        click() { editColumnName(protyle, blockElement, title, name); },
+        click() {
+            const title = currentButton()?.parentElement.querySelector<HTMLElement>('[data-type="av-kanban-rename-column"]');
+            if (title) editColumnName(protyle, blockElement, title, name);
+        },
     });
     menu.addItem({
         icon: "iconPaintBucket",
@@ -203,15 +276,26 @@ const openColumnMenu = async (protyle: IProtyle, blockElement: HTMLElement, butt
     });
     const groups = context.data.view.groups;
     const index = groups.findIndex(group => group.id === button.dataset.groupId);
-    const visibleGroups = groups.filter(group => group.groupHidden !== 2 && ["select", "mSelect"].includes(group.groupValue.type));
+    const visibleGroups = groups.filter(group => group.groupHidden === 0 && ["select", "mSelect"].includes(group.groupValue.type));
     const visibleIndex = visibleGroups.findIndex(group => group.id === button.dataset.groupId);
     const moveColumn = (offset: number) => {
         const neighbour = visibleGroups[visibleIndex + offset];
+        if (!neighbour || visibleIndex < 0) return;
+        // A background refresh replaces the menu opener. Only accept a
+        // replacement if both columns are still adjacent in the same view.
+        const current = Array.from(blockElement.querySelectorAll<HTMLElement>('[data-type="av-kanban-column-menu"]'));
+        const at = current.findIndex(item => item.dataset.groupId === button.dataset.groupId && item.dataset.optionName === name);
+        if (at < 0 || current[at + offset]?.dataset.groupId !== neighbour.id ||
+            blockElement.querySelector<HTMLElement>(".av__views .item--focus")?.dataset.id !== context.data.viewID) {
+            showMessage(window.scribli.languages.kanbanMoveChanged);
+            return;
+        }
         const neighbourIndex = groups.findIndex(group => group.id === neighbour.id);
         const previousID = offset > 0 ? neighbour.id : (groups[neighbourIndex - 1]?.id || "");
         changeColumns(protyle, blockElement, [{
             action: "sortAttrViewGroup",
             avID: context.data.id,
+            viewID: context.data.viewID,
             blockID: blockElement.dataset.nodeId,
             id: button.dataset.groupId,
             previousID,
@@ -221,11 +305,6 @@ const openColumnMenu = async (protyle: IProtyle, blockElement: HTMLElement, butt
             blockID: blockElement.dataset.nodeId,
             id: button.dataset.groupId,
             previousID: groups[index - 1]?.id || "",
-        }, {
-            action: "setAttrViewGroup",
-            avID: context.data.id,
-            blockID: blockElement.dataset.nodeId,
-            data: context.data.view.group,
         }]);
     };
     menu.addItem({icon: "iconLeft", label: window.scribli.languages.kanbanMoveLeft, disabled: visibleIndex <= 0, click() { moveColumn(-1); }});
@@ -254,7 +333,7 @@ export const getKanbanColumnActionsHTML = (data: IAV, editable: boolean) => {
     const hasColumns = data.view.groups.some(group => ["select", "mSelect"].includes(group.groupValue.type));
     return `<div class="av__kanban-column-actions">
     <button type="button" class="b3-button b3-button--outline" data-type="av-kanban-add-column"><svg><use xlink:href="#iconAdd"></use></svg>${window.scribli.languages.kanbanAddColumn}</button>
-    ${hasColumns ? "" : `<button type="button" class="b3-button b3-button--outline" data-type="av-kanban-starter">${window.scribli.languages.kanbanStarter}</button>`}
+    ${hasColumns ? "" : `<button type="button" class="b3-button b3-button--outline" data-type="av-kanban-starter" data-view-id="${escapeAttr(data.viewID)}" data-key-id="${escapeAttr(key.id)}">${window.scribli.languages.kanbanStarter}</button>`}
 </div>`;
 };
 
@@ -269,21 +348,36 @@ export const getKanbanColumnTitleHTML = (group: IAVView, nameHTML: string, edita
     };
 };
 
+const pendingStarters = new WeakSet<HTMLElement>();
+
 export const kanbanColumnAction = (protyle: IProtyle, blockElement: HTMLElement, target: HTMLElement, type: string) => {
     if (type === "av-kanban-add-column" || type === "av-kanban-rename-column") {
         editColumnName(protyle, blockElement, target, type === "av-kanban-rename-column" ? target.dataset.optionName : undefined);
     } else if (type === "av-kanban-column-menu") {
         void openColumnMenu(protyle, blockElement, target).catch(error => showMessage(error.message));
     } else if (type === "av-kanban-starter") {
+        if (pendingStarters.has(blockElement)) return;
+        pendingStarters.add(blockElement);
+        target.setAttribute("aria-busy", "true");
+        const finish = () => {
+            pendingStarters.delete(blockElement);
+            target.removeAttribute("aria-busy");
+        };
         void getColumnContext(blockElement).then(context => {
-            if (protyle.disabled || context.key.options?.length) {
-                return;
+            const current = blockElement.querySelector<HTMLElement>('[data-type="av-kanban-starter"]');
+            if (protyle.disabled || protyle.options.history || !current?.isConnected || context.key.options?.length ||
+                current.dataset.viewId !== target.dataset.viewId || current.dataset.keyId !== target.dataset.keyId ||
+                context.data.viewID !== target.dataset.viewId || context.key.id !== target.dataset.keyId) {
+                return finish();
             }
             addOptions(protyle, blockElement, context, [
                 {name: window.scribli.languages.kanbanTodo, color: "1"},
                 {name: window.scribli.languages.kanbanInProgress, color: "2"},
                 {name: window.scribli.languages.kanbanDone, color: "3"},
-            ]);
-        }).catch(error => showMessage(error.message));
+            ], {callback: finish, onError: finish});
+        }).catch(error => {
+            finish();
+            showMessage(error.message);
+        });
     }
 };

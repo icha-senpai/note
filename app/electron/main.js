@@ -53,7 +53,7 @@ if (markdownArgs[0] === "--scribli-markdown" || (markdownArgs.length === 1 && /\
     require("./markdown/main")(markdownArgs[0] === "--scribli-markdown" ? markdownArgs[1] : markdownArgs[0]);
     return;
 }
-const gNet = require("net");
+const availablePort = require("./availablePort");
 const childProcess = require("child_process");
 const remote = require("@electron/remote/main");
 const {
@@ -916,22 +916,14 @@ const initInkwell = (workspace, port, lang, safeMode) => {
         if (port && "" !== port) {
             inkwellPort = port;
         } else if (workspaces.length > 0) {
-            const getAvailablePort = () => {
-                // https://gist.github.com/mikeal/1840641
-                return new Promise((portResolve, portReject) => {
-                    const server = gNet.createServer();
-                    server.on("error", error => {
-                        writeLog(error);
-                        inkwellPort = "";
-                        portReject();
-                    });
-                    server.listen(0, () => {
-                        inkwellPort = server.address().port;
-                        server.close(() => portResolve(inkwellPort));
-                    });
-                });
-            };
-            await getAvailablePort();
+            try {
+                inkwellPort = await availablePort();
+            } catch (error) {
+                writeLog(error.message);
+                bootWindow.destroy();
+                resolve(false);
+                return;
+            }
         }
         writeLog("got Inkwell port [" + inkwellPort + "]");
         if (!inkwellPort) {
@@ -974,14 +966,18 @@ const initInkwell = (workspace, port, lang, safeMode) => {
             writeLog(`Inkwell spawn failed [port=${currentInkwellPort}]: ${error.message}`);
         });
         inkwellProcess.on("close", (code, signal) => {
-            if (inkwellProcesses.get(inkwellPortKey) === inkwellProcess) {
-                branchApprovalKeys.delete(inkwellPortKey);
-                inkwellProcesses.delete(inkwellPortKey);
-            }
+            if (inkwellProcesses.get(inkwellPortKey) !== inkwellProcess) return;
+            branchApprovalKeys.delete(inkwellPortKey);
+            inkwellProcesses.delete(inkwellPortKey);
             const expectedExit = expectedInkwellExitPorts.delete(inkwellPortKey);
-            if (!expectedExit) void checkDefender?.();
             writeLog(`Inkwell [pid=${inkwellProcess.pid}, port=${currentInkwellPort}] exited with code [${code}], signal [${signal}], expected [${expectedExit}]`);
+            // A local API shutdown has no renderer to send the usual scribli-quit IPC.
+            if (code === 0 && !expectedExit && workspaces.some(item => String(item.port) === inkwellPortKey)) {
+                exitApp(currentInkwellPort);
+                return;
+            }
             if (0 !== code && !expectedExit) {
+                void checkDefender?.();
                 let errorWindowId;
                 switch (code) {
                     case 20:
@@ -1581,7 +1577,8 @@ app.whenReady().then(() => {
         const mainScreen = screen.getDisplayNearestPoint({x: mainBounds.x, y: mainBounds.y});
         const win = new BrowserWindow({
             title: "Scribli",
-            show: true,
+            show: !backgroundTest,
+            focusable: !backgroundTest,
             trafficLightPosition: {x: 8, y: 13},
             width: Math.floor(data.width || mainScreen.size.width * 0.7),
             height: Math.floor(data.height || mainScreen.size.height * 0.9),
@@ -1592,6 +1589,8 @@ app.whenReady().then(() => {
             icon: path.join(appDir, "stage", "icon-large.png"),
             titleBarStyle: "hidden",
             webPreferences: {
+                offscreen: backgroundTest,
+                backgroundThrottling: !backgroundTest,
                 contextIsolation: false,
                 nodeIntegration: true,
                 webviewTag: true,

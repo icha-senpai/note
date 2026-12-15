@@ -1,9 +1,10 @@
 import {Constants} from "../../constants";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchSyncPost} from "../../util/fetch";
 import {confirmDialog} from "../../dialog/confirmDialog";
 import {showMessage} from "../../dialog/message";
-import {waitForPendingTransactions} from "../util/transactionQueue";
+import {hasPausedWrites, waitForPendingTransactions} from "../util/transactionQueue";
 import {getActiveTab} from "../../layout/tabUtil";
+import {escapeHtml} from "../../util/escape";
 
 interface IUndoStateMirror {
     canUndo: boolean;
@@ -11,7 +12,7 @@ interface IUndoStateMirror {
 }
 
 const undoStateMirror = new Map<string, IUndoStateMirror>();
-let isUndoing = false;
+const pending = new Map<string, Promise<void>>();
 
 export const markMirror = (rootID: string, state: Partial<IUndoStateMirror>) => {
     const cur = undoStateMirror.get(rootID) || {canUndo: false, canRedo: false};
@@ -91,16 +92,8 @@ export const getActiveProtyle = (): IProtyle => {
 const resolveRootNames = async (rootIDs: string[]): Promise<string[]> => {
     const names: string[] = [];
     for (const id of rootIDs) {
-        await new Promise<void>((resolve) => {
-            fetchPost("/api/filetree/getHPathByID", {id}, (response: IWebSocketData) => {
-                if (response.code === 0 && response.data) {
-                    names.push(response.data as string);
-                } else {
-                    names.push(id);
-                }
-                resolve();
-            });
-        });
+        const response = await fetchSyncPost("/api/filetree/getHPathByID", {id});
+        names.push(response.code === 0 && response.data ? response.data : id);
     }
     return names;
 };
@@ -118,32 +111,10 @@ const focusRootIDs = (rootIDs: string[], focusBlockId?: string) => {
     }
 };
 
-export const requestUndo = async (protyle: IProtyle) => {
-    if (!protyle || isUndoing) {
-        return;
-    }
-    const rootID = protyle.block?.rootID;
-    if (!rootID) {
-        return;
-    }
-
-    const state = getMirror(rootID);
-    if (!state.canUndo) {
-        return;
-    }
-
-    isUndoing = true;
-    await waitForPendingTransactions(protyle);
-
-    let peekMutatedRootIDs: string[] = [];
-    await new Promise<void>((resolve) => {
-        fetchPost("/api/transactions/undoState", {rootID}, (response) => {
-            if (response.data?.peekMutatedRootIDs) {
-                peekMutatedRootIDs = response.data.peekMutatedRootIDs;
-            }
-            resolve();
-        });
-    });
+const confirmUndo = async (protyle: IProtyle, rootID: string) => {
+    const response = await fetchSyncPost("/api/transactions/undoState", {rootID});
+    if (response.code !== 0 || !response.data) throw new Error("Missing undo state");
+    const peekMutatedRootIDs: string[] = response.data.peekMutatedRootIDs || [];
 
     if (peekMutatedRootIDs.length > 1) {
         const names = await resolveRootNames(peekMutatedRootIDs);
@@ -151,102 +122,81 @@ export const requestUndo = async (protyle: IProtyle) => {
             e.stopImmediatePropagation();
             e.preventDefault();
         };
-        protyle.wysiwyg.element.addEventListener("keydown", blockInput, true);
-        protyle.wysiwyg.element.addEventListener("beforeinput", blockInput, true);
-        const confirmed = await new Promise<boolean>((resolve) => {
-            confirmDialog(`⚠️ ${window.scribli.languages.undo}`,
-                `${window.scribli.languages.undoCrossDocConfirm}<div style="margin-top: 8px;">${names.map(n => `• ${n}`).join("<br>")}</div>`,
-                () => resolve(true),
-                () => resolve(false));
+        const editor = protyle.wysiwyg.element;
+        const previousFocus = document.activeElement as HTMLElement;
+        editor.addEventListener("keydown", blockInput, true);
+        editor.addEventListener("beforeinput", blockInput, true);
+        try {
+            return await new Promise<boolean>((resolve) => {
+                const cancel = () => resolve(false);
+                const dialog = confirmDialog(`⚠️ ${window.scribli.languages.undo}`,
+                    `${window.scribli.languages.undoCrossDocConfirm}<div style="margin-top: 8px;">${names.map(n => `• ${escapeHtml(n)}`).join("<br>")}</div>`,
+                    () => resolve(true), cancel, false, cancel);
+                const buttons = dialog.element.querySelectorAll<HTMLButtonElement>(".b3-dialog__action button");
+                buttons[0].focus({preventScroll: true});
+                dialog.element.addEventListener("keydown", event => {
+                    if (event.key === "Tab") {
+                        event.preventDefault();
+                        buttons[event.target === buttons[0] ? 1 : 0].focus();
+                    } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        buttons[0].click();
+                    }
+                    event.stopPropagation();
+                });
+            });
+        } finally {
+            editor.removeEventListener("keydown", blockInput, true);
+            editor.removeEventListener("beforeinput", blockInput, true);
+            if (editor.contains(previousFocus) && (document.activeElement === document.body ||
+                document.activeElement.closest(`[data-key="${Constants.DIALOG_CONFIRM}"]`))) {
+                previousFocus.focus({preventScroll: true});
+            }
+        }
+    }
+    return true;
+};
+
+const requestHistory = async (protyle: IProtyle, action: "undo" | "redo") => {
+    const rootID = protyle?.block?.rootID;
+    if (!rootID) return;
+    const current = () => protyle.block?.rootID === rootID && !protyle.disabled && protyle.wysiwyg.element.isConnected;
+    // A fast Redo must consult the state returned by the preceding Undo, not the old mirror.
+    const previous = pending.get(rootID);
+    const task = (async () => {
+        if (previous) await previous;
+        if (!current() || !getMirror(rootID)[action === "undo" ? "canUndo" : "canRedo"]) return;
+        await waitForPendingTransactions(protyle);
+        if (hasPausedWrites(protyle)) return;
+        if (action === "undo" && !(await confirmUndo(protyle, rootID))) return;
+        if (!current()) return;
+        const response = await fetchSyncPost(`/api/transactions/${action}`, {
+            rootID, app: Constants.SCRIBLI_APPID, session: protyle.id,
         });
-        protyle.wysiwyg.element.removeEventListener("keydown", blockInput, true);
-        protyle.wysiwyg.element.removeEventListener("beforeinput", blockInput, true);
-        if (!confirmed) {
-            isUndoing = false;
-            return;
-        }
-    }
-
-    fetchPost("/api/transactions/undo", {
-        rootID,
-        app: Constants.SCRIBLI_APPID,
-        session: protyle.id,
-    }, (response) => {
-        isUndoing = false;
         const data = response.data;
-        if (!data) {
-            return;
-        }
+        if (response.code !== 0 || !data) throw new Error("Missing history response");
         if (data.failed) {
-            if (data.msg) {
-                showMessage(data.msg);
-            }
-            return;
-        }
-        if (!data.undoOperations || data.undoOperations.length === 0) {
-            markMirror(rootID, {canUndo: !!data.canUndo, canRedo: !!data.canRedo});
-            refreshUndoButtons(protyle);
-            return;
+            throw new Error(data.msg || "History operation failed");
         }
         markMirror(rootID, {canUndo: !!data.canUndo, canRedo: !!data.canRedo});
+        if (!current()) return;
         const mutatedRootIDs: string[] = data.mutatedRootIDs || [];
-        if (mutatedRootIDs.length > 1) {
-            refreshUndoButtons(protyle);
-        } else {
+        if (mutatedRootIDs.length <= 1 && data.doOperations?.length) {
             protyle.undo.renderLocal(protyle, data.doOperations);
-            refreshUndoButtons(protyle);
             const focusBlockId = data.doOperations?.find((op: IOperation) => op.id)?.id;
             focusRootIDs(mutatedRootIDs, focusBlockId);
         }
-    });
+        refreshUndoButtons(protyle);
+    })();
+    pending.set(rootID, task);
+    try {
+        await task;
+    } catch {
+        if (pending.get(rootID) === task) showMessage(window.scribli.languages.editorHistoryFailed, 6000, "error");
+    } finally {
+        if (pending.get(rootID) === task) pending.delete(rootID);
+    }
 };
 
-export const requestRedo = async (protyle: IProtyle) => {
-    if (!protyle || isUndoing) {
-        return;
-    }
-    const rootID = protyle.block?.rootID;
-    if (!rootID) {
-        return;
-    }
-
-    const state = getMirror(rootID);
-    if (!state.canRedo) {
-        return;
-    }
-
-    isUndoing = true;
-    await waitForPendingTransactions(protyle);
-    fetchPost("/api/transactions/redo", {
-        rootID,
-        app: Constants.SCRIBLI_APPID,
-        session: protyle.id,
-    }, (response) => {
-        isUndoing = false;
-        const data = response.data;
-        if (!data) {
-            return;
-        }
-        if (data.failed) {
-            if (data.msg) {
-                showMessage(data.msg);
-            }
-            return;
-        }
-        if (!data.doOperations || data.doOperations.length === 0) {
-            markMirror(rootID, {canUndo: !!data.canUndo, canRedo: !!data.canRedo});
-            refreshUndoButtons(protyle);
-            return;
-        }
-        markMirror(rootID, {canUndo: !!data.canUndo, canRedo: !!data.canRedo});
-        const mutatedRootIDs: string[] = data.mutatedRootIDs || [];
-        if (mutatedRootIDs.length > 1) {
-            refreshUndoButtons(protyle);
-        } else {
-            protyle.undo.renderLocal(protyle, data.doOperations);
-            refreshUndoButtons(protyle);
-            const focusBlockId = data.doOperations?.find((op: IOperation) => op.id)?.id;
-            focusRootIDs(mutatedRootIDs, focusBlockId);
-        }
-    });
-};
+export const requestUndo = (protyle: IProtyle) => requestHistory(protyle, "undo");
+export const requestRedo = (protyle: IProtyle) => requestHistory(protyle, "redo");

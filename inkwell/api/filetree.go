@@ -1069,7 +1069,9 @@ func changeSort(c *gin.Context) {
 	for _, p := range pathsArg {
 		paths = append(paths, p.(string))
 	}
-	model.ChangeFileTreeSort(notebook, paths)
+	if err := model.ChangeFileTreeSort(notebook, paths); err != nil {
+		ret.Code, ret.Msg = -1, err.Error()
+	}
 }
 
 func searchDocs(c *gin.Context) {

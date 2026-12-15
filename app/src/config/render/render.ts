@@ -9,7 +9,7 @@ import {
     type StackRight,
     type SwitchQueryItem
 } from "./parts";
-import {escapeAttr} from "../../util/escape";
+import {escapeAttr, escapeHtml} from "../../util/escape";
 import {buildRangeValues} from "../setting/domIO";
 import {genConfigItemMainHtml, genConfigItemName, genSwitchRow} from "./fragments";
 
@@ -69,7 +69,7 @@ const genTextBlockFieldHtml = (
 ): string => {
     const spellcheck = window.scribli.config.editor.spellcheck ? "true" : "false";
     if (mode === "textarea") {
-        return `<textarea class="b3-text-field fn__block" id="${id}" spellcheck="${spellcheck}">${value}</textarea>`;
+        return `<textarea class="b3-text-field fn__block" id="${id}" spellcheck="${spellcheck}">\n${escapeHtml(value)}</textarea>`;
     }
     if (mode === "input-password") {
         return `<div class="b3-form__icona fn__block">
@@ -92,11 +92,11 @@ const genSwitchQueryItemHtml = (item: SwitchQueryItem): string => {
 </label>`;
         }
         case "number":
-            return `<div class="fn__flex label fn__flex-1" style="overflow: visible;">
+            return `<label class="fn__flex label fn__flex-1" style="overflow: visible;">
     <input class="b3-text-field" id="${item.id}" type="number" min="${item.min ?? ""}" max="${item.max ?? ""}" value="${item.readConfig()}"/>
     <span class="fn__space"></span>
     <div>${item.label}</div>
-</div>`;
+</label>`;
     }
 };
 

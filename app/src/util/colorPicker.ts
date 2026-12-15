@@ -24,7 +24,7 @@ export const openColorPicker = (options: {
     const languages = window.scribli.languages;
     let current = resolveColor(options.color || "");
     let busy = false;
-    const dialog = new Dialog({title: options.title || languages.color, width: "min(95vw, 440px)", content: `<div class="b3-dialog__content scribli-color-picker">
+    const dialog = new Dialog({beforeDismiss: () => !busy, title: options.title || languages.color, width: "min(95vw, 440px)", content: `<div class="b3-dialog__content scribli-color-picker">
 <div class="scribli-color-picker__inputs"><input type="color" data-color-picker="native" aria-label="${languages.color}">
 <label>HEX<input class="b3-text-field" data-color-picker="hex" aria-label="HEX" spellcheck="false" maxlength="32"></label>
 ${["R", "G", "B"].map(channel => `<label>${channel}<input class="b3-text-field" type="number" min="0" max="255" step="1" data-color-picker="rgb" aria-label="${channel}"></label>`).join("")}</div>
@@ -38,6 +38,12 @@ ${["R", "G", "B"].map(channel => `<label>${channel}<input class="b3-text-field" 
     const rgb = Array.from(root.querySelectorAll<HTMLInputElement>('[data-color-picker="rgb"]'));
     const apply = root.querySelector<HTMLButtonElement>('[data-color-picker="apply"]');
     const error = root.querySelector<HTMLElement>('[role="status"]');
+    const nameInput = root.querySelector<HTMLInputElement>('[data-color-picker="name"]');
+    const setBusy = (value: boolean) => {
+        busy = value;
+        root.setAttribute("aria-busy", String(value));
+        root.querySelectorAll("input").forEach(input => input.disabled = value);
+    };
     const swatch = (color: string) => `<button type="button" class="scribli-color-picker__swatch" data-color-swatch="${color}" aria-label="${color}" title="${color}" style="background-color:${color}"></button>`;
     const renderLibrary = () => {
         const library = readLibrary();
@@ -54,19 +60,23 @@ ${library.palettes.map(palette => `<div class="scribli-color-picker__section fn_
         colorRGB(color).forEach((channel, index) => { rgb[index].value = String(channel); });
         error.textContent = "";
         apply.disabled = false;
-        root.querySelectorAll<HTMLElement>("[data-color-swatch]").forEach(button => button.classList.toggle("scribli-color-picker__swatch--current", button.dataset.colorSwatch === color));
+        root.querySelectorAll<HTMLElement>("[data-color-swatch]").forEach(button => {
+            const selected = button.dataset.colorSwatch === color;
+            button.classList.toggle("scribli-color-picker__swatch--current", selected);
+            button.setAttribute("aria-pressed", String(selected));
+        });
     };
     const invalid = () => { error.textContent = languages.colorInvalid; apply.disabled = true; };
     const write = async (library: ColorLibrary) => {
-        busy = true;
+        setBusy(true);
         try {
             const value = sanitizeColorLibrary(library);
-            const response = await fetchSyncPost("/api/storage/setLocalStorageVal", {app: Constants.SCRIBLI_APPID, key: storageKey, val: value});
+            const response = await fetchSyncPost("/api/storage/setLocalStorageVal", {app: Constants.SCRIBLI_APPID, key: storageKey, val: value}, undefined, true);
             if (response.code !== 0) { throw new Error(languages.colorSaveFailed); }
             window.scribli.storage[storageKey] = value;
             renderLibrary(); sync(current); return true;
         } catch { error.textContent = languages.colorSaveFailed; return false; }
-        finally { busy = false; }
+        finally { setBusy(false); }
     };
     hex.addEventListener("input", () => { const color = normalizeColor(hex.value); if (color) { sync(color, false); } else { invalid(); } });
     hex.addEventListener("blur", () => { const color = normalizeColor(hex.value); if (color) { sync(color); } });
@@ -75,6 +85,18 @@ ${library.palettes.map(palette => `<div class="scribli-color-picker__section fn_
         sync(normalizeColor(`rgb(${rgb.map(channel => channel.value).join(",")})`));
     }));
     native.addEventListener("input", () => sync(native.value));
+    root.addEventListener("keydown", event => {
+        if (event.isComposing || busy || event.key !== "Enter") return;
+        const input = event.target as HTMLInputElement;
+        if (input !== hex && input !== nameInput && !rgb.includes(input)) return;
+        event.stopPropagation();
+        event.preventDefault();
+        if (!event.repeat) {
+            if (input === nameInput) root.querySelector<HTMLButtonElement>('[data-color-picker="create"]').click();
+            else apply.click();
+        }
+    });
+    let appliedColor: string;
     root.addEventListener("click", async event => {
         const target = (event.target as HTMLElement).closest<HTMLElement>("button");
         if (!target || busy) { return; }
@@ -84,15 +106,18 @@ ${library.palettes.map(palette => `<div class="scribli-color-picker__section fn_
         const library = readLibrary();
         if (action === "create") {
             if (apply.disabled || library.palettes.length >= 8) { return; }
-            const nameInput = root.querySelector<HTMLInputElement>('[data-color-picker="name"]');
-            if (!nameInput.value.trim()) { nameInput.focus(); return; }
+            if (!nameInput.value.trim()) { error.textContent = languages.colorNameRequired; nameInput.focus(); return; }
             library.palettes.push({id: Lute.NewNodeID(), name: nameInput.value.trim(), colors: [current]});
             if (await write(library)) { nameInput.value = ""; }
             return;
         }
         if (target.dataset.colorAdd && !apply.disabled) {
-            library.palettes.find(palette => palette.id === target.dataset.colorAdd)?.colors.push(current);
-            await write(library); return;
+            const palette = library.palettes.find(item => item.id === target.dataset.colorAdd);
+            if (!palette || palette.colors.includes(current)) return;
+            palette.colors.push(current);
+            await write(library);
+            root.querySelector<HTMLButtonElement>(`[data-color-add="${CSS.escape(palette.id)}"]`)?.focus();
+            return;
         }
         if (target.dataset.colorRemove) {
             library.palettes = library.palettes.filter(palette => palette.id !== target.dataset.colorRemove);
@@ -101,18 +126,34 @@ ${library.palettes.map(palette => `<div class="scribli-color-picker__section fn_
         if (action === "apply" || action === "reset") {
             if (action === "apply" && apply.disabled) { return; }
             target.setAttribute("disabled", "");
-            busy = true;
+            setBusy(true);
             try {
-                await options.onApply(action === "reset" ? undefined : current);
-                if (action === "apply") { library.recent = [current, ...library.recent.filter(color => color !== current)]; if (!await write(library)) { target.removeAttribute("disabled"); return; } }
+                if (action === "reset") {
+                    await options.onApply(undefined);
+                } else {
+                    if (appliedColor !== current) {
+                        await options.onApply(current);
+                        appliedColor = current;
+                    }
+                    const latest = readLibrary();
+                    latest.recent = [current, ...latest.recent.filter(color => color !== current)];
+                    if (!await write(latest)) {
+                        error.textContent = languages.colorRecentFailed;
+                        apply.disabled = false;
+                        apply.focus();
+                        return;
+                    }
+                }
                 dialog.destroy();
             } catch (reason) {
-                error.textContent = reason instanceof Error ? reason.message : languages.failed;
+                error.textContent = reason instanceof Error && reason.message || languages.colorSaveFailed;
                 target.removeAttribute("disabled");
+                target.focus();
             }
-            finally { busy = false; }
+            finally { setBusy(false); }
         }
     });
     renderLibrary(); sync(current);
+    hex.select();
     return dialog;
 };

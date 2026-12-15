@@ -304,7 +304,9 @@ func notebookSetIcon(args map[string]any) (CallToolResult, error) {
 		return CallToolResult{Content: []ContentItem{{Type: "text", Text: "notebook not found: " + id}}, IsError: true}, nil
 	}
 
-	model.SetBoxIcon(id, icon)
+	if err := model.SetBoxIcon(id, icon); err != nil {
+		return CallToolResult{Content: []ContentItem{{Type: "text", Text: err.Error()}}, IsError: true}, nil
+	}
 	util.PushReloadFiletree()
 
 	return structuredTextResult("notebook icon set: "+id+" -> "+icon, map[string]any{
@@ -346,7 +348,10 @@ func notebookRandomIcon(args map[string]any) (CallToolResult, error) {
 	for _, nb := range targets {
 		oldIcon := nb.Icon
 		newIcon := randomEmoji()
-		model.SetBoxIcon(nb.ID, newIcon)
+		if err := model.SetBoxIcon(nb.ID, newIcon); err != nil {
+			util.PushReloadFiletree()
+			return CallToolResult{Content: []ContentItem{{Type: "text", Text: err.Error()}}, IsError: true}, nil
+		}
 		sb.WriteString(fmt.Sprintf("- %s (id: %s): %s -> %s\n", nb.Name, nb.ID, oldIcon, newIcon))
 		items = append(items, map[string]any{
 			"id":      nb.ID,

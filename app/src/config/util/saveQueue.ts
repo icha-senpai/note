@@ -1,6 +1,6 @@
 import {mergeRecordByDottedPath} from "./dotPath";
 
-export type SettingSaveState = "saving" | "saved" | "failed";
+export type SettingSaveState = "saving" | "saved" | "failed" | "idle";
 
 export const createSettingSaveQueue = <T>(options: {
     read: () => T;
@@ -10,7 +10,7 @@ export const createSettingSaveQueue = <T>(options: {
 }) => {
     let running = false;
     let base: T;
-    const pending: Array<{path: string, value: unknown, applied?: (data: T) => void}> = [];
+    const pending: Array<{path: string, value: unknown, applied?: (data: T) => void, rejected?: (error: unknown) => void}> = [];
     const flush = async () => {
         if (running || pending.length === 0) {
             return;
@@ -26,9 +26,14 @@ export const createSettingSaveQueue = <T>(options: {
                 });
                 try {
                     base = await options.save(payload);
-                } catch {
-                    pending.unshift(...batch);
-                    options.status("failed");
+                } catch (error) {
+                    // Dialog edits are retried by the dialog, not by a later unrelated settings save.
+                    const waiting = [...batch, ...pending.splice(0)];
+                    waiting.forEach(edit => {
+                        if (edit.rejected) edit.rejected(error);
+                        else pending.push(edit);
+                    });
+                    options.status(pending.length ? "failed" : "idle");
                     return;
                 }
                 options.apply(base);
@@ -49,6 +54,13 @@ export const createSettingSaveQueue = <T>(options: {
     };
     return {
         patch(path: string, value: unknown, applied?: (data: T) => void) { patchMany([{path, value}], applied); },
+        patchConfirmed(path: string, value: unknown) {
+            return new Promise<void>((resolve, rejected) => {
+                if (!running && !pending.length) base = options.read();
+                pending.push({path, value, applied: () => resolve(), rejected});
+                void flush();
+            });
+        },
         patchMany,
         retry() { void flush(); },
         apply(data: T) { base = data; options.apply(data); },

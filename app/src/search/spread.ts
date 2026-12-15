@@ -52,7 +52,7 @@ export const openSearch = async (options: {
         page: options.key ? 1 : localData.page
     };
     const exitDialog = window.scribli.dialogs.find((item) => {
-        if (item.element.querySelector("#searchList")) {
+        if (!item.element.inert && item.element.querySelector("#searchList")) {
             const searchElement = item.element.querySelector(".b3-dialog__body");
             const cloneData = JSON.parse(JSON.stringify(item.data)) as Config.IUILayoutTabSearchConfig;
             const selectText = getSelection().rangeCount > 0 ? getSelection().getRangeAt(0).toString() : undefined;
@@ -95,7 +95,7 @@ export const openSearch = async (options: {
         width: "80vw",
         height: "90vh",
         destroyCallback(options: IObject) {
-            if (range && !options) {
+            if (range && !options && !window.scribli.dialogs.some(item => !item.element.inert && item.element.querySelector("#searchList"))) {
                 focusByRange(range);
             }
             dialog.editors.edit.destroy();

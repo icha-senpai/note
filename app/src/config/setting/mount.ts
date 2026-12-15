@@ -7,6 +7,20 @@ import {getSettingTab, type TSettingTab} from "./tabs";
 export const mountSettingTab = async (tabId: string, root: HTMLElement) => {
     const {html, items} = buildGroupedItemsView(tabId);
     root.innerHTML = html;
+    root.querySelectorAll<HTMLElement>(".config-item").forEach(row => {
+        const name = row.querySelector<HTMLElement>(".config-name");
+        if (!name || row.querySelectorAll(".config-name").length !== 1) return;
+        const controls = row.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("input, select, textarea");
+        if (controls.length !== 1 && !row.classList.contains("config-wrap--range")) return;
+        const id = controls[0].id;
+        if (!id) return;
+        name.id ||= `settings-label-${id}`;
+        controls.forEach(control => {
+            if (!control.hasAttribute("aria-label") && !control.hasAttribute("aria-labelledby") && !control.labels?.length) {
+                control.setAttribute("aria-labelledby", name.id);
+            }
+        });
+    });
 
     for (const item of items) {
         await item.afterMount?.(root);

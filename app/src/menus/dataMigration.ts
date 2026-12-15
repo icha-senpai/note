@@ -1,7 +1,7 @@
 import {Dialog} from "../dialog";
 import {Constants} from "../constants";
 import {escapeHtml} from "../util/escape";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {confirmDialog} from "../dialog/confirmDialog";
 import {showMessage} from "../dialog/message";
 import {importObsidianVault} from "./importObsidian";
@@ -201,7 +201,7 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
         const targetDialog = new Dialog({
             title: window.scribli.languages.targetNotebook,
             content: `<div class="b3-dialog__content">
-    <select class="b3-select fn__block">${notebookOptions}</select>
+    <select class="b3-select fn__block" aria-label="${window.scribli.languages.targetNotebook}">${notebookOptions}</select>
 </div>
 <div class="b3-dialog__action">
     <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
@@ -216,6 +216,7 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
         });
         const selectElement = targetDialog.element.querySelector("select") as HTMLSelectElement;
         selectElement.value = targetNotebookID;
+        selectElement.focus();
         const buttons = targetDialog.element.querySelectorAll(".b3-button");
         buttons[0].addEventListener("click", () => targetDialog.destroy());
         buttons[1].addEventListener("click", () => {
@@ -349,15 +350,109 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
     };
     dialog.element.querySelector('[data-type="markdown-file"]')?.addEventListener("click", () => void importMarkdown(true));
     dialog.element.querySelector('[data-type="markdown-folder"]')?.addEventListener("click", () => void importMarkdown(false));
-    dialog.element.querySelector('[data-type="migration-history"]')?.addEventListener("click", () => {
+    const historyTrigger = dialog.element.querySelector<HTMLButtonElement>('[data-type="migration-history"]');
+    historyTrigger?.addEventListener("click", () => {
         const lang = window.scribli.languages;
-        fetchPost("/api/import/notebookHistory", {}, response => {
-            const history = new Dialog({title: lang.importNotebookHistory, width: "540px", content: "<div class=\"b3-dialog__content\"></div>"});
-            const list = history.element.querySelector(".b3-dialog__content");
-            if (!response.data.length) list.textContent = lang.importEmpty;
-            for (const r of response.data) {
+        historyTrigger.disabled = true;
+        const history = new Dialog({
+            title: lang.importNotebookHistory, width: "min(560px, 94vw)",
+            content: `<div class="b3-dialog__content" data-import-history>
+    <div role="status"></div>
+    <div role="alert" class="ft__error ft__breakword"></div>
+    <div data-receipts></div>
+    <div data-review class="ft__breakword"></div>
+</div>
+<div class="b3-dialog__action">
+    <button class="b3-button b3-button--cancel" data-close>${lang.close}</button>
+    <div class="fn__space"></div>
+    <button class="b3-button b3-button--text" data-refresh>${lang.refresh}</button>
+</div>`,
+            destroyCallback: () => {
+                historyTrigger.disabled = false;
+                if (dialog.element.classList.contains("b3-dialog--open")) historyTrigger.focus();
+            },
+        });
+        const root = history.element.querySelector<HTMLElement>("[data-import-history]");
+        const status = root.querySelector('[role="status"]');
+        const error = root.querySelector('[role="alert"]');
+        const list = root.querySelector<HTMLElement>("[data-receipts]");
+        const review = root.querySelector<HTMLElement>("[data-review]");
+        const refresh = history.element.querySelector<HTMLButtonElement>("[data-refresh]");
+        const close = history.element.querySelector<HTMLButtonElement>("[data-close]");
+        close.onclick = () => history.destroy();
+        history.element.addEventListener("keydown", event => {
+            if (event.key === "Escape" && !event.isComposing && review.querySelector("button")) {
+                event.preventDefault();
+                event.stopPropagation();
+                review.querySelector("button").click();
+            }
+        });
+        close.focus();
+        const request = async (url: string, args: object) => {
+            const res = await fetchSyncPost(url, args);
+            if (res.code !== 0 || !res.data) throw new Error(res.msg || lang.importHistoryFailed);
+            return res.data;
+        };
+        const run = async (action: () => Promise<void>, loading = false) => {
+            if (refresh.disabled) return;
+            refresh.disabled = true;
+            refresh.textContent = lang.refresh;
+            list.inert = true;
+            review.replaceChildren();
+            error.textContent = "";
+            status.textContent = lang.loading;
+            try {
+                await action();
+            } catch (err) {
+                error.textContent = err instanceof TypeError ? lang.importHistoryFailed : err.message || lang.importHistoryFailed;
+                if (loading) refresh.textContent = lang.retry;
+                root.scrollTop = 0;
+            } finally {
+                status.textContent = "";
+                list.inert = false;
+                refresh.disabled = false;
+                if (window.scribli.dialogs.at(-1) === history && history.element.style.pointerEvents !== "none") {
+                    if (error.textContent) refresh.focus();
+                    else if (!review.querySelector("button")) close.focus();
+                }
+            }
+        };
+        const confirmReview = (source: HTMLButtonElement, text: string, apply: () => Promise<void>) => {
+            review.innerHTML = `<p style="white-space:pre-line"></p>
+<button class="b3-button b3-button--cancel">${lang.cancel}</button>
+<button class="b3-button">${lang.apply}</button>`;
+            review.querySelector("p").textContent = text;
+            const [cancel, confirm] = Array.from(review.querySelectorAll("button"));
+            cancel.onclick = () => {
+                review.replaceChildren();
+                source.focus();
+            };
+            confirm.onclick = () => void run(async () => {
+                history.setCloseDisabled(true);
+                close.disabled = true;
+                status.textContent = lang.importRollbackPending;
+                try {
+                    await apply();
+                } finally {
+                    history.setCloseDisabled(false);
+                    close.disabled = false;
+                }
+            });
+            if (window.scribli.dialogs.at(-1) === history) {
+                cancel.focus();
+                review.scrollIntoView({block: "nearest"});
+            }
+        };
+        const archive = "/api/import/archiveNotebookImport";
+        const study = "/api/riff/study";
+        const load = () => run(async () => {
+            const records = await request("/api/import/notebookHistory", {});
+            list.replaceChildren();
+            refresh.textContent = lang.refresh;
+            if (!records.length) list.textContent = lang.importNotebookEmpty;
+            for (const r of records) {
                 const row = document.createElement("div");
-                row.className = "b3-label";
+                row.className = "b3-label ft__breakword";
                 row.textContent = `${r.name} / ${r.format} / ${new Date(r.created).toLocaleString()}`;
                 const stats = document.createElement("div");
                 stats.className = "b3-label__text";
@@ -371,22 +466,21 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
                         preview.className = "b3-button b3-button--outline";
                         preview.textContent = lang.reviewImportStudy;
                         row.append(preview);
-                        preview.onclick = () => fetchPost("/api/riff/study", {action: "inventory"}, current => {
-                            const args = {revision: current.data.revision, backupID: r.studyBackup, importID: r.notebook};
-                            fetchPost("/api/riff/study", {action: "preview_restore_import", ...args}, result => {
-                                const change = result.data;
-                                const diff = change.reviewDiff;
-                                if (!change.changedSchedules && !diff.liveOnly && !diff.backupOnly && !diff.changed) {
-                                    showMessage(lang.importStudyUnchanged);
-                                    return;
-                                }
-                                const text = `${escapeHtml(r.name)} (${r.cards})<br>${lang.importStudyScope}<br>${lang.importStudyChanges}: ${change.changedSchedules || 0}<br>${lang.importStudyLater}: ${diff.liveOnly}<br>${lang.importStudyRestore}: ${diff.backupOnly}<br>${lang.importStudyReplace}: ${diff.changed}`;
-                                confirmDialog(lang.reviewImportStudy, text, () => {
-                                    fetchPost("/api/riff/study", {action: "restore_import", ...args, plan: change.plan}, () => {
-                                        history.destroy();
-                                        showMessage(lang.rollbackCompleted);
-                                    });
-                                });
+                        preview.onclick = () => run(async () => {
+                            const current = await request(study, {action: "inventory"});
+                            const args = {revision: current.revision, backupID: r.studyBackup, importID: r.notebook};
+                            const change = await request(study, {action: "preview_restore_import", ...args});
+                            const diff = change.reviewDiff;
+                            if (!change.changedSchedules && !diff.liveOnly && !diff.backupOnly && !diff.changed) {
+                                review.textContent = lang.importStudyUnchanged;
+                                return;
+                            }
+                            if (!change.plan) throw new Error(lang.importHistoryFailed);
+                            const text = `${r.name} (${r.cards})\n${lang.importStudyScope}\n${lang.importStudyChanges}: ${change.changedSchedules || 0}\n${lang.importStudyLater}: ${diff.liveOnly}\n${lang.importStudyRestore}: ${diff.backupOnly}\n${lang.importStudyReplace}: ${diff.changed}`;
+                            confirmReview(preview, text, async () => {
+                                await request(study, {action: "restore_import", ...args, plan: change.plan});
+                                history.destroy();
+                                showMessage(lang.rollbackCompleted);
                             });
                         });
                     }
@@ -396,17 +490,21 @@ export const openDataMigration = (options: IDataMigrationOptions = {}) => {
                 button.textContent = lang.importArchive;
                 button.className = "b3-button b3-button--outline";
                 row.append(button);
-                button.onclick = () => fetchPost("/api/import/archiveNotebookImport", {notebook: r.notebook}, preview => {
-                    confirmDialog(lang.importArchive, `${escapeHtml(r.name)}<br>${lang.importArchiveHint}`, () => {
-                        fetchPost("/api/import/archiveNotebookImport", {notebook: r.notebook, plan: preview.data.plan}, () => {
-                            history.destroy();
-                            dialog.destroy();
-                            options.onContentImportComplete?.();
-                        });
+                button.onclick = () => run(async () => {
+                    const preview = await request(archive, {notebook: r.notebook});
+                    if (!preview.plan) throw new Error(lang.importHistoryFailed);
+                    confirmReview(button, `${r.name}\n${stats.textContent}\n${lang.importArchiveHint}`, async () => {
+                        await request(archive, {notebook: r.notebook, plan: preview.plan});
+                        history.destroy();
+                        dialog.destroy();
+                        showMessage(lang.rollbackCompleted);
+                        options.onContentImportComplete?.();
                     });
                 });
             }
-        });
+        }, true);
+        refresh.onclick = load;
+        void load();
     });
     dialog.element.querySelector('[data-type="notebook-export"]')?.addEventListener("click", async () => {
         const selected = await ipcRenderer.invoke(Constants.SCRIBLI_GET, {

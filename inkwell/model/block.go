@@ -69,16 +69,19 @@ type Block struct {
 	Created  string            `json:"created"`
 	Updated  string            `json:"updated"`
 
-	RiffCardID string    `json:"riffCardID"`
-	RiffCard   *RiffCard `json:"riffCard"`
+	RiffCardID   string    `json:"riffCardID"`
+	RiffDeckID   string    `json:"riffDeckID,omitempty"`
+	RiffDeckName string    `json:"riffDeckName,omitempty"`
+	RiffCard     *RiffCard `json:"riffCard"`
 }
 
 type RiffCard struct {
-	Due        time.Time  `json:"due"`
-	Reps       uint64     `json:"reps"`
-	Lapses     uint64     `json:"lapses"`
-	State      fsrs.State `json:"state"`
-	LastReview time.Time  `json:"lastReview"`
+	ScheduleRevision string     `json:"scheduleRevision"`
+	Due              time.Time  `json:"due"`
+	Reps             uint64     `json:"reps"`
+	Lapses           uint64     `json:"lapses"`
+	State            fsrs.State `json:"state"`
+	LastReview       time.Time  `json:"lastReview"`
 }
 
 func (block *Block) IsContainerBlock() bool {
@@ -667,8 +670,13 @@ func GetHeadingInsertTransaction(id string) (transaction *Transaction, err error
 	transaction = &Transaction{}
 	luteEngine := util.NewLute()
 	for _, n := range nodes {
-		n.ID = ast.NewNodeID()
-		n.SetIALAttr("id", n.ID)
+		// A folded copy serializes containers together with their hidden descendants.
+		ast.Walk(n, func(child *ast.Node, entering bool) ast.WalkStatus {
+			if entering && child.IsBlock() && child.Type != ast.NodeKramdownBlockIAL {
+				treenode.ResetNodeID(child)
+			}
+			return ast.WalkContinue
+		})
 
 		op := &Operation{Context: map[string]any{"ignoreProcess": "true"}}
 		op.ID = n.ID

@@ -1308,6 +1308,8 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
                     protyle.hint.enableExtend = false;
                 } else if (!window.scribli.menus.menu.element.classList.contains("fn__none")) {
                     window.scribli.menus.menu.remove(true);
+                } else if (protyle.element.classList.contains("fullscreen") && !nodeElement.classList.contains("protyle-wysiwyg--select")) {
+                    return;
                 } else if (nodeElement.classList.contains("protyle-wysiwyg--select")) {
                     hideElements(["select"], protyle);
                     countBlockWord([], protyle.block.rootID);

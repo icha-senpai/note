@@ -101,6 +101,21 @@ export const genSBElement = (layout: string, id?: string, attrHTML?: string) => 
     return sbElement;
 };
 
+export const initColumnHandle = (handle: HTMLElement) => {
+    handle.tabIndex = handle.closest('[data-readonly="true"]') ? -1 : 0;
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-label", window.scribli.languages.resizeEditorColumns);
+    const children = Array.from(handle.parentElement.querySelectorAll(":scope > [data-node-id]"));
+    const index = children.indexOf(handle.previousElementSibling);
+    const widths = children.map(child => child.getBoundingClientRect().width);
+    const total = widths.reduce((sum, width) => sum + width, 0);
+    if (total && index >= 0) handle.setAttribute("aria-valuenow", String(Math.round(widths[index] * 100 / total)));
+    if (children.length > 2) {
+        handle.setAttribute("aria-label", `${window.scribli.languages.column} ${index + 1}. ${window.scribli.languages.resizeEditorColumns}`);
+    }
+};
+
 export const refreshSbResize = (sbElement: Element) => {
     if (!sbElement || !sbElement.classList.contains("sb")) {
         return;
@@ -116,6 +131,7 @@ export const refreshSbResize = (sbElement: Element) => {
         handle.setAttribute("contenteditable", "false");
         children[i].after(handle);
     }
+    sbElement.querySelectorAll<HTMLElement>(":scope > .sb__resize").forEach(initColumnHandle);
 };
 
 export const rebalanceSbWidth = (sbElement: Element): Array<{id: string, oldHTML: string}> => {
@@ -136,7 +152,7 @@ export const rebalanceSbWidth = (sbElement: Element): Array<{id: string, oldHTML
         gapPx = handle.offsetWidth + parseFloat(hs.marginLeft) + parseFloat(hs.marginRight);
     }
     const childCount = children.length;
-    const gapShare = ((childCount - 1) * gapPx) / childCount + 0.5;
+    const gaps = (childCount - 1) * gapPx;
     const avgRatio = 1 / childCount;
     const ratios: number[] = children.map(c => {
         const match = c.style.width.match(/calc\(([\d.]+)%/);
@@ -146,8 +162,8 @@ export const rebalanceSbWidth = (sbElement: Element): Array<{id: string, oldHTML
     const changes: Array<{id: string, oldHTML: string}> = [];
     children.forEach((child, i) => {
         const oldHTML = child.outerHTML;
-        const pct = Math.round((ratios[i] / totalRatio) * 100 * 10) / 10;
-        child.style.width = `calc(${pct}% - ${gapShare}px)`;
+        const pct = Math.round(ratios[i] / totalRatio * 100000) / 1000;
+        child.style.width = `calc(${pct}% - ${gaps * pct / 100}px)`;
         child.style.flex = "none";
         changes.push({id: child.getAttribute("data-node-id"), oldHTML});
     });
@@ -161,6 +177,7 @@ export const refreshSbAndPersistWidth = (sbElement: Element,
     }
     refreshSbResize(sbElement);
     const widthChanges = rebalanceSbWidth(sbElement);
+    if (widthChanges.length) sbElement.querySelectorAll<HTMLElement>(":scope > .sb__resize").forEach(initColumnHandle);
     widthChanges.forEach(change => {
         const targetEl = sbElement.querySelector(`[data-node-id="${change.id}"]`);
         if (targetEl) {

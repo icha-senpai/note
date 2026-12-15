@@ -92,16 +92,12 @@ export const openTopBarMenu = (app: App, target?: Element) => {
         }
     });
     if (!hasPlugin) {
-        if (target) {
-            window.scribli.menus.menu.element.querySelector(".b3-menu__separator")?.remove();
-        } else {
-            menu.addItem({
-                id: "emptyContent",
-                iconHTML: "",
-                type: "readonly",
-                label: window.scribli.languages.emptyContent,
-            });
-        }
+        menu.addItem({
+            id: "emptyContent",
+            iconHTML: "",
+            type: "readonly",
+            label: window.scribli.languages.noPluginActions,
+        });
     }
     if (target) {
         let rect = target.getBoundingClientRect();

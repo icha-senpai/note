@@ -18,6 +18,7 @@ import {clearBlockElement} from "./clear";
 import {removeZWJ} from "./normalizeText";
 import {base64ToURL} from "../../util/image";
 import {resolveLinkDest} from "../toolbar/util";
+import {showMessage} from "../../dialog/message";
 
 export const beforePaste = (protyle: IProtyle, blockElement: HTMLElement) => {
     const range = getSelection().getRangeAt(0);
@@ -126,9 +127,29 @@ export const getPlainText = (blockElement: HTMLElement, isNested = false) => {
     return text;
 };
 
+// A live Range follows edits. Capture the endpoints before waiting for clipboard I/O.
+export const pasteTarget = (protyle: IProtyle, editor: HTMLElement = protyle.wysiwyg.element) => {
+    const selection = getSelection();
+    if (!selection.rangeCount || protyle.disabled || !editor.contains(selection.anchorNode) ||
+        !editor.contains(selection.focusNode)) return;
+    const {startContainer, startOffset, endContainer, endOffset} = selection.getRangeAt(0);
+    const active = document.activeElement;
+    return () => {
+        const current = selection.rangeCount && selection.getRangeAt(0);
+        if (current && !protyle.disabled && startContainer.isConnected && document.activeElement === active &&
+            current.startContainer === startContainer && current.startOffset === startOffset &&
+            current.endContainer === endContainer && current.endOffset === endOffset) return true;
+        showMessage(window.scribli.languages.pasteSelectionChanged);
+        return false;
+    };
+};
+
 export const pasteEscaped = async (protyle: IProtyle, nodeElement: Element) => {
+    const stillCurrent = pasteTarget(protyle);
+    if (!stillCurrent) return;
     try {
         let clipText = await readText() || "";
+        if (!clipText || !stillCurrent()) return;
         clipText = clipText.replace(/<span data-type="text".*?>(.*?)<\/span>/g, "$1");
 
         // 
@@ -163,9 +184,17 @@ export const pasteEscaped = async (protyle: IProtyle, nodeElement: Element) => {
 };
 
 export const pasteAsPlainText = async (protyle: IProtyle) => {
+    const stillCurrent = pasteTarget(protyle);
+    if (!stillCurrent) return;
     let localFiles: ILocalFiles[] = [];
     /// #if !BROWSER
-    localFiles = await getLocalFiles();
+    try {
+        localFiles = await getLocalFiles();
+    } catch {
+        showMessage(window.scribli.languages.clipboardReadFailed, 6000, "error");
+        return;
+    }
+    if (!stillCurrent()) return;
     if (localFiles.length > 0) {
         uploadLocalFiles(localFiles, protyle, false);
         return;
@@ -174,6 +203,7 @@ export const pasteAsPlainText = async (protyle: IProtyle) => {
     if (localFiles.length === 0) {
         // Inline-level elements support pasted as plain text 
         let textPlain = await readText() || "";
+        if (!textPlain || !stillCurrent()) return;
         if (getSelection().rangeCount > 0) {
             const range = getSelection().getRangeAt(0);
             if (hasClosestByAttribute(range.startContainer, "data-type", "code") || hasClosestByClassName(range.startContainer, "hljs")) {
@@ -200,8 +230,12 @@ export const pasteAsPlainText = async (protyle: IProtyle) => {
         textPlain = textPlain.replace(/__@u@__/g, "<u>").replace(/__@\/u@__/g, "</u>");
 
         enableLuteMarkdownSyntax(protyle);
-        const content = protyle.lute.BlockDOM2EscapeMarkerContent(protyle.lute.Md2BlockDOM(textPlain));
-        restoreLuteMarkdownSyntax(protyle);
+        let content: string;
+        try {
+            content = protyle.lute.BlockDOM2EscapeMarkerContent(protyle.lute.Md2BlockDOM(textPlain));
+        } finally {
+            restoreLuteMarkdownSyntax(protyle);
+        }
 
         insertHTML(content, protyle, false, false, true);
     }
@@ -263,6 +297,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
     let textPlain: string;
     let scribliHTML: string;
     let files: FileList | DataTransferItemList | File[];
+    const stillCurrent = "clipboardData" in event ? pasteTarget(protyle) : undefined;
     if ("clipboardData" in event) {
         textHTML = event.clipboardData.getData("text/html");
         textPlain = event.clipboardData.getData("text/plain");
@@ -291,7 +326,14 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
 
     /// #if !BROWSER
     if (!scribliHTML && !textHTML && !textPlain && ("clipboardData" in event)) {
-        const localFiles: ILocalFiles[] = await getLocalFiles();
+        let localFiles: ILocalFiles[];
+        try {
+            localFiles = await getLocalFiles();
+        } catch {
+            showMessage(window.scribli.languages.clipboardReadFailed, 6000, "error");
+            return;
+        }
+        if (stillCurrent && !stillCurrent()) return;
         if (localFiles.length > 0) {
             readLocalFile(protyle, localFiles);
             return;
@@ -357,6 +399,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
     }
 
 
+    if (stillCurrent && !stillCurrent()) return;
     let nodeElement = hasClosestBlock(event.target);
     const range = getEditorRange(protyle.wysiwyg.element);
     if (!nodeElement) {
@@ -412,6 +455,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
         const tempElement = document.createElement("div");
         if (1024 * 512 < scribliHTML.length) {
             await streamInsert(tempElement, scribliHTML);
+            if (stillCurrent && !stillCurrent()) return;
         } else {
             tempElement.innerHTML = scribliHTML;
         }
@@ -464,7 +508,18 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
             pastedBlockElements.forEach((e) => {
                 oldIds.push(e.getAttribute("data-node-id"));
             });
-            const existResponse = await fetchSyncPost("/api/block/checkBlocksExist", {ids: oldIds});
+            let existResponse: IWebSocketData;
+            try {
+                existResponse = await fetchSyncPost("/api/block/checkBlocksExist", {ids: oldIds});
+                if (existResponse.code !== 0 || !existResponse.data) {
+                    if (!existResponse.msg) showMessage(window.scribli.languages.pasteBlockCheckFailed, 6000, "error");
+                    return;
+                }
+            } catch {
+                showMessage(window.scribli.languages.pasteBlockCheckFailed, 6000, "error");
+                return;
+            }
+            if (stillCurrent && !stillCurrent()) return;
             pastedBlockElements.forEach((e) => {
                 const originalId = e.getAttribute("data-node-id");
                 const isCutPaste = existResponse.data[originalId] === false;
@@ -596,6 +651,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
             fetchPost("/api/lute/html2BlockDOM", {
                 dom: tempElement.innerHTML
             }, (response) => {
+                if (stillCurrent && !stillCurrent()) return;
                 insertHTML(response.data, protyle, false, false, true);
                 protyle.wysiwyg.element.querySelectorAll('[data-type~="block-ref"]').forEach(item => {
                     if (item.textContent === "") {
@@ -663,6 +719,7 @@ export const paste = async (protyle: IProtyle, event: (ClipboardEvent | DragEven
                     }
                 });
                 const base64SrcList = await base64ToURL(imgSrcList);
+                if (stillCurrent && !stillCurrent()) return;
                 base64SrcList.forEach((item, index) => {
                     imageElements[index].setAttribute("src", item);
                     imageElements[index].setAttribute("data-src", item);

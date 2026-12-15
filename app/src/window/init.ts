@@ -1,5 +1,5 @@
 import {Constants} from "../constants";
-import {ipcRenderer, webFrame} from "electron";
+import {initZoom} from "../layout/topBar";
 import {fetchPost} from "../util/fetch";
 import {adjustLayout, getInstanceById, JSONToCenter} from "../layout/util";
 import {resizeTabs, setTabPosition} from "../layout/tabUtil";
@@ -18,16 +18,11 @@ import {initNativeDialogOverride} from "../protyle/util/compatibility";
 /// #endif
 import {initWindowEvent} from "../boot/globalEvent/event";
 import {getAllEditor} from "../layout/getAll";
+import {scheduleEditorPadding} from "../protyle/util/resize";
 
 
 export const init = (app: App) => {
-    webFrame.setZoomFactor(window.scribli.storage[Constants.LOCAL_ZOOM]);
-    const position = Constants.SIZE_ZOOM.find((item) => item.zoom === window.scribli.storage[Constants.LOCAL_ZOOM]).position;
-    ipcRenderer.send(Constants.SCRIBLI_CMD, {
-        cmd: "setTrafficLightPosition",
-        zoom: window.scribli.storage[Constants.LOCAL_ZOOM],
-        position
-    });
+    initZoom();
     initWindowEvent(app);
     fetchPost("/api/system/getEmojiConf", {}, response => {
         window.scribli.emojis = response.data as IEmoji[];
@@ -70,6 +65,7 @@ export const init = (app: App) => {
     renderSnippet();
     let resizeTimeout = 0;
     window.addEventListener("resize", () => {
+        scheduleEditorPadding();
         window.clearTimeout(resizeTimeout);
         resizeTimeout = window.setTimeout(() => {
             adjustLayout(window.scribli.layout.centerLayout);

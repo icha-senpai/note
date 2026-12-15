@@ -3,9 +3,8 @@ import {getTopAloneElement} from "../../../protyle/wysiwyg/getBlock";
 import {enterBack, zoomOut} from "../../../menus/protyle";
 import {openFileById} from "../../../editor/util";
 import {checkFold} from "../../../util/noRelyPCFunction";
-import {updateReadonly} from "../../../protyle/breadcrumb/action";
+import {updateDocumentWidth, updateReadonly} from "../../../protyle/breadcrumb/action";
 import {Constants} from "../../../constants";
-import {fetchPost} from "../../../util/fetch";
 
 export const onlyProtyleCommand = (options: {
     command: string,
@@ -24,10 +23,7 @@ export const onlyProtyleCommand = (options: {
         } else {
             fullWidth = adjustWidth === "true" ? "false" : "true";
         }
-        fetchPost("/api/attr/setBlockAttrs", {
-            id: options.protyle.block.rootID,
-            attrs: {[Constants.CUSTOM_SY_FULLWIDTH]: fullWidth}
-        });
+        void updateDocumentWidth(options.protyle, fullWidth);
         return true;
     }
     const nodeElement = hasClosestBlock(options.previousRange.startContainer);

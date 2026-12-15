@@ -15,9 +15,11 @@ import {App} from "../index";
 import {resizeSide} from "./resizeSide";
 import {isSupportCSSHL, searchMarkRender} from "../protyle/render/searchMarkRender";
 import {pathPosix} from "../util/pathName";
+import {openSetting} from "../config";
 
 let historyEditor: Protyle;
 const repoRequests = new WeakMap<Element, number>();
+const docRequests = new WeakMap<Element, symbol>();
 
 const clearRepoComparison = (element: Element) => {
     const button = element.querySelector(".b3-button[data-type='compare']");
@@ -29,12 +31,15 @@ const renderDoc = (element: HTMLElement, currentPage: number) => {
     const previousElement = element.querySelector('[data-type="docprevious"]');
     const nextElement = element.querySelector('[data-type="docnext"]');
     element.setAttribute("data-page", currentPage.toString());
-    if (currentPage > 1) {
-        previousElement.removeAttribute("disabled");
-    } else {
-        previousElement.setAttribute("disabled", "disabled");
-    }
-    const pageBtn = element.querySelector('button[data-type="jumpHistoryPage"]');
+    const request = Symbol();
+    docRequests.set(element, request);
+    const active = () => element.isConnected && docRequests.get(element) === request;
+    previousElement.setAttribute("disabled", "disabled");
+    nextElement.setAttribute("disabled", "disabled");
+    const pageBtn = element.querySelector<HTMLButtonElement>('button[data-type="jumpHistoryPage"]');
+    pageBtn.disabled = true;
+    const pageElement = element.querySelector("[data-type=docCount]");
+    pageElement.textContent = window.scribli.languages.loading;
     pageBtn.textContent = `${currentPage}`;
 
     const inputElement = element.querySelector(".b3-text-field") as HTMLInputElement;
@@ -83,22 +88,24 @@ const renderDoc = (element: HTMLElement, currentPage: number) => {
     window.scribli.storage[Constants.LOCAL_HISTORY].type = parseInt(typeElement.value);
     window.scribli.storage[Constants.LOCAL_HISTORY].operation = opElement.value;
     setStorageVal(Constants.LOCAL_HISTORY, window.scribli.storage[Constants.LOCAL_HISTORY]);
-    fetchPost("/api/history/searchHistory", {
+    listElement.replaceChildren();
+    void fetchPostStrict("/api/history/searchHistory", {
         notebook: notebookElement.value,
         query: inputElement.value,
         page: currentPage,
         op: opElement.value,
         type: parseInt(typeElement.value)
     }, (response) => {
+        if (!active()) return;
+        if (currentPage > 1) previousElement.removeAttribute("disabled");
+        pageBtn.disabled = response.data.pageCount < 2;
         if (currentPage < response.data.pageCount) {
             nextElement.removeAttribute("disabled");
         } else {
             nextElement.setAttribute("disabled", "disabled");
         }
         pageBtn.setAttribute("data-totalpage", (response.data.pageCount || 1).toString());
-        const pageElement = nextElement.nextElementSibling.nextElementSibling;
-        pageElement.textContent = `${window.scribli.languages.pageCountAndHistoryCount.replace("${x}", response.data.pageCount).replace("${y}", response.data.totalCount || 1)}`;
-        pageElement.classList.remove("fn__none");
+        pageElement.textContent = window.scribli.languages.pageCountAndHistoryCount.replace("${x}", response.data.pageCount).replace("${y}", response.data.totalCount ?? 0);
         if (response.data.histories.length === 0) {
             listElement.innerHTML = `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
             return;
@@ -111,6 +118,11 @@ const renderDoc = (element: HTMLElement, currentPage: number) => {
 </li>`;
         });
         listElement.innerHTML = logsHTML;
+    }).catch(() => {
+        if (!active()) return;
+        pageElement.textContent = "";
+        listElement.innerHTML = `<li class="b3-list--empty"><p role="alert">${window.scribli.languages.fileHistoryLoadFailed}</p><button class="b3-button">${window.scribli.languages.retry}</button></li>`;
+        listElement.querySelector("button").onclick = () => renderDoc(element, currentPage);
     });
 };
 
@@ -121,11 +133,11 @@ const renderRepoItem = (response: IWebSocketData, element: Element, type: string
     }
     let actionHTML = "";
     if (type === "getRepoTagSnapshots") {
-        actionHTML = `<span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}"><svg><use xlink:href="#iconUndo"></use></svg></span>
-<span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="removeRepoTagSnapshot" aria-label="${window.scribli.languages.remove}"><svg><use xlink:href="#iconTrashcan"></use></svg></span>`;
+        actionHTML = `<button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}"><svg><use xlink:href="#iconUndo"></use></svg></button>
+<button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="removeRepoTagSnapshot" aria-label="${window.scribli.languages.remove}"><svg><use xlink:href="#iconTrashcan"></use></svg></button>`;
     } else if (type === "getRepoSnapshots") {
-        actionHTML = `<span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="genTag" aria-label="${window.scribli.languages.tagSnapshot}"><svg><use xlink:href="#iconTag"></use></svg></span>
-<span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}"><svg><use xlink:href="#iconUndo"></use></svg></span>`;
+        actionHTML = `<button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="genTag" aria-label="${window.scribli.languages.tagSnapshot}"><svg><use xlink:href="#iconTag"></use></svg></button>
+<button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}"><svg><use xlink:href="#iconUndo"></use></svg></button>`;
     }
     let repoHTML = "";
     const isPhone = isMobile();
@@ -169,7 +181,7 @@ ${window.scribli.languages.fileCount} ${escapeHtml(String(item.count))}<span cla
 ${statHTML}`;
         const hasSelected = selectId.find(subItem => subItem.id === item.id);
         repoHTML += `<li class="b3-list-item b3-list-item--hide-action${hasSelected ? " b3-list-item--focus" : ""}" data-type="repoitem" data-id="${escapeAttr(escapeHtml(item.id))}" data-tag="${escapeAttr(escapeHtml(item.tag))}">
-<div class="fn__flex-1">${infoHTML}</div>
+<div class="fn__flex-1" role="checkbox" tabindex="0" aria-checked="${Boolean(hasSelected)}">${infoHTML}</div>
 ${actionHTML}
 </li>`;
     });
@@ -202,15 +214,15 @@ const renderRepoSearchResult = (response: IWebSocketData, element: Element) => {
             ${dayjs(item.updated).format("YYYY-MM-DD HH:mm:ss")}
         </div>
     </div>
-    <span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="view" aria-label="${window.scribli.languages.cardPreview}">
+    <button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="view" aria-label="${window.scribli.languages.cardPreview}">
         <svg><use xlink:href="#iconEye"></use></svg>
-    </span>
-    <span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="saveAs" aria-label="${window.scribli.languages.saveAs}">
+    </button>
+    <button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="saveAs" aria-label="${window.scribli.languages.saveAs}">
         <svg><use xlink:href="#iconDownload"></use></svg>
-    </span>
-    <span class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}">
+    </button>
+    <button class="b3-list-item__action b3-tooltips b3-tooltips__w" data-type="rollback" aria-label="${window.scribli.languages.rollback}">
         <svg><use xlink:href="#iconUndo"></use></svg>
-    </span>
+    </button>
 </li>`;
     });
     element.lastElementChild.innerHTML = html;
@@ -325,7 +337,67 @@ const refreshRepo = (element: Element) => {
     void renderRepo(element, Number(element.getAttribute("data-page")) || 1);
 };
 
+const editSnapshot = (repoElement: Element, trigger: HTMLElement, id?: string) => {
+    const lang = window.scribli.languages;
+    const title = id ? lang.tagSnapshot : lang.snapshotMemo;
+    const editor = new Dialog({
+        title, width: "min(520px, 92vw)",
+        content: `<div class="b3-dialog__content">
+    ${id ? `<input class="b3-text-field fn__block" value="${dayjs().format("YYYYMMDDHHmmss")}" placeholder="${lang.tagSnapshotTip}">` :
+        `<textarea class="b3-text-field fn__block" placeholder="${lang.snapshotMemoTip}"></textarea>`}
+    <div role="alert" class="ft__error ft__breakword"></div>
+</div>
+<div class="b3-dialog__action">
+    <button class="b3-button b3-button--cancel">${lang.cancel}</button><div class="fn__space"></div>
+    <button class="b3-button b3-button--text">${id ? lang.tagSnapshot : lang.confirm}</button>
+</div>`,
+        destroyCallback: () => {
+            if (trigger.isConnected) trigger.focus();
+            else repoElement.querySelector<HTMLElement>('[data-type="repoRefresh"]')?.focus();
+        },
+    });
+    editor.element.setAttribute("data-key", id ? Constants.DIALOG_SNAPSHOTTAG : Constants.DIALOG_SNAPSHOTMEMO);
+    const input = editor.element.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
+    input.setAttribute("aria-label", title);
+    const [cancel, save] = Array.from(editor.element.querySelectorAll("button"));
+    const alert = editor.element.querySelector('[role="alert"]');
+    editor.bindInput(input, () => save.click());
+    if (id) input.select();
+    cancel.onclick = () => editor.destroy();
+    save.onclick = async () => {
+        const name = input.value.trim();
+        if (id && !name) {
+            alert.textContent = lang.snapshotTagRequired;
+            input.focus();
+            return;
+        }
+        editor.setCloseDisabled(true);
+        input.disabled = cancel.disabled = save.disabled = true;
+        alert.textContent = "";
+        save.textContent = lang.loading;
+        try {
+            if (id) await fetchPostStrict("/api/repo/tagSnapshot", {id, name});
+            else await fetchPostStrict("/api/repo/createSnapshot", {memo: input.value});
+            editor.destroy();
+            refreshRepo(repoElement);
+        } catch (error) {
+            editor.setCloseDisabled(false);
+            input.disabled = cancel.disabled = save.disabled = false;
+            alert.textContent = error instanceof TypeError ? lang.snapshotSaveFailed : error.message;
+            save.textContent = lang.retry;
+            input.focus();
+        }
+    };
+};
+
 const bindRepoFilters = (repoElement: Element) => {
+    repoElement.addEventListener("keydown", (event: KeyboardEvent) => {
+        const target = event.target as HTMLElement;
+        if (!target.matches('[data-type="repoitem"] > [role="checkbox"]') || !["Enter", " "].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) target.click();
+    });
     const repoSelectElement = repoElement.querySelector(".b3-select") as HTMLSelectElement;
     const searchFileElement = repoElement.querySelector('[data-type="repoSearch"]') as HTMLInputElement;
     const startDateElement = repoElement.querySelector('[data-type="repoStartDate"]') as HTMLInputElement;
@@ -356,9 +428,23 @@ const bindRepoFilters = (repoElement: Element) => {
     repoElement.querySelector('[data-type="repoRefresh"]').addEventListener("click", () => refreshRepo(repoElement));
 };
 
-const reviewNotebookRecovery = (historyPath: string, name: string, time: string) => {
+const reviewNotebookRecovery = async (historyPath: string, name: string, time: string, trigger: HTMLButtonElement) => {
     const l = window.scribli.languages;
-    fetchPost("/api/history/previewNotebookRestore", {historyPath}, response => {
+    trigger.disabled = true;
+    const list = trigger.closest("ul[data-type=notebook]");
+    list.querySelector("[data-recovery-error]")?.remove();
+    const failed = (error: Error) => {
+        list.querySelector("[data-recovery-error]")?.remove();
+        const message = document.createElement("li");
+        message.className = "ft__error ft__breakword";
+        message.dataset.recoveryError = "";
+        message.setAttribute("role", "alert");
+        message.textContent = error instanceof TypeError ? l.notebookRestoreFailed : error.message;
+        trigger.closest("li").after(message);
+        if (trigger.isConnected) trigger.focus();
+    };
+    await fetchPostStrict("/api/history/previewNotebookRestore", {historyPath}, response => {
+        if (!trigger.isConnected || list.classList.contains("fn__none") || !trigger.closest(".b3-dialog--open")) return;
         const data = response.data;
         if (response.code || !data) return;
         const details = [
@@ -369,19 +455,27 @@ const reviewNotebookRecovery = (historyPath: string, name: string, time: string)
             data.encrypted ? l.notebookRestoreLocked : "",
         ].filter(Boolean).join("<br>");
         if (data.occupied) {
-            new Dialog({title: l.notebookRestorePreview, width: "min(520px, 92vw)",
-                content: `<div class="b3-dialog__content ft__breakword">${details}<p role="alert">${l.notebookRestoreOccupied}</p></div>`});
+            const occupied = new Dialog({title: l.notebookRestorePreview, width: "min(520px, 92vw)",
+                content: `<div class="b3-dialog__content ft__breakword">${details}<p role="alert">${l.notebookRestoreOccupied}</p></div>
+<div class="b3-dialog__action"><button class="b3-button">${l.close}</button></div>`,
+                destroyCallback: () => trigger.focus()});
+            const close = occupied.element.querySelector("button");
+            close.onclick = () => occupied.destroy();
+            close.focus();
             return;
         }
         confirmDialog(l.notebookRestorePreview, `${details}<p>${data.closed ? l.notebookRestoreClosed : l.notebookRestoreConfirm}</p>`, () => {
-            fetchPost("/api/history/rollbackNotebookHistory", {historyPath, plan: data.plan});
-        });
-    });
+            trigger.disabled = true;
+            void fetchPostStrict("/api/history/rollbackNotebookHistory", {historyPath, plan: data.plan})
+                .finally(() => trigger.disabled = false).catch(failed);
+        }, () => trigger.focus());
+    }).finally(() => trigger.disabled = false).catch(failed);
 };
 
 const renderRmNotebook = (element: HTMLElement) => {
     element.setAttribute("data-init", "true");
-    fetchPost("/api/history/getNotebookHistory", {}, (response) => {
+    element.textContent = window.scribli.languages.loading;
+    void fetchPostStrict("/api/history/getNotebookHistory", {}, (response) => {
         if (response.data.histories.length === 0) {
             element.innerHTML = `<li class="b3-list--empty">${window.scribli.languages.emptyContent}</li>`;
             return;
@@ -391,7 +485,7 @@ const renderRmNotebook = (element: HTMLElement) => {
             items: { path: string, title: string }[],
             hCreated: string
         }, index: number) => {
-            logsHTML += `<li class="b3-list-item" style="padding-left: 0" data-type="rmtoggle">
+            logsHTML += `<li class="b3-list-item" style="padding-left: 0" data-type="rmtoggle" tabindex="0" role="button" aria-expanded="${index === 0}">
     <span style="padding-left: 8px" class="b3-list-item__toggle"><svg class="b3-list-item__arrow${index === 0 ? " b3-list-item__arrow--open" : ""}${item.items.length > 0 ? "" : " fn__hidden"}"><use xlink:href="#iconRight"></use></svg></span>
     <span class="b3-list-item__text">${item.hCreated}</span>
 </li>`;
@@ -410,6 +504,19 @@ const renderRmNotebook = (element: HTMLElement) => {
             }
         });
         element.innerHTML = logsHTML;
+        element.querySelectorAll<HTMLElement>('[data-type="rmtoggle"]').forEach(toggle => {
+            toggle.onkeydown = event => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat) toggle.click();
+            };
+        });
+    }).catch(error => {
+        element.removeAttribute("data-init");
+        element.innerHTML = `<li><p role="alert" class="ft__error"></p><button class="b3-button">${window.scribli.languages.retry}</button></li>`;
+        element.querySelector("p").textContent = error instanceof TypeError ? window.scribli.languages.notebookRestoreFailed : error.message;
+        element.querySelector("button").onclick = () => renderRmNotebook(element);
     });
 };
 
@@ -437,7 +544,7 @@ export const openHistory = (app: App, tab: "doc" | "notebook" | "repo" = "doc", 
     });
 
     const contentHTML = `<div class="fn__flex-column" style="height: 100%;">
-    <div class="layout-tab-bar fn__flex" ${isMobile() ? "" : 'style="border-radius: var(--b3-border-radius-b) var(--b3-border-radius-b) 0 0"'}>
+    <div class="layout-tab-bar fn__flex" role="tablist" aria-label="${window.scribli.languages.dataHistory}" ${isMobile() ? "" : 'style="border-radius: var(--b3-border-radius-b) var(--b3-border-radius-b) 0 0"'}>
         <div data-type="doc" class="item item--full item--focus"><span class="fn__flex-1"></span><span class="item__text">${window.scribli.languages.fileHistory}</span><span class="fn__flex-1"></span></div>
         <div data-type="notebook" style="min-width: 160px" class="item item--full"><span class="fn__flex-1"></span><span class="item__text">${window.scribli.languages.removedNotebook}</span><span class="fn__flex-1"></span></div>
         <div data-type="repo" class="item item--full"><span class="fn__flex-1"></span><span class="item__text">${window.scribli.languages.dataSnapshot}</span><span class="fn__flex-1"></span></div>
@@ -446,26 +553,26 @@ export const openHistory = (app: App, tab: "doc" | "notebook" | "repo" = "doc", 
         <div data-type="doc" class="history__repo fn__block" data-init="true">
             <div class="history__action">
                 <div class="block__icons">
-                    <span data-type="docprevious" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled="disabled" aria-label="${window.scribli.languages.previousLabel}"><svg><use xlink:href='#iconLeft'></use></svg></span>
-                    <button class="b3-button b3-button--text ft__selectnone" data-type="jumpHistoryPage" data-totalpage="1">1</button>
-                    <span data-type="docnext" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled="disabled" aria-label="${window.scribli.languages.nextLabel}"><svg><use xlink:href='#iconRight'></use></svg></span>
+                    <button data-type="docprevious" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled aria-label="${window.scribli.languages.previousLabel}"><svg><use xlink:href='#iconLeft'></use></svg></button>
+                    <button class="b3-button b3-button--text ft__selectnone" data-type="jumpHistoryPage" aria-label="${window.scribli.languages.historyPage}" data-totalpage="1">1</button>
+                    <button data-type="docnext" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled aria-label="${window.scribli.languages.nextLabel}"><svg><use xlink:href='#iconRight'></use></svg></button>
                     <span class="fn__space"></span>
-                    <span class="ft__on-surface fn__flex-shrink ft__selectnone fn__none">${window.scribli.languages.pageCountAndHistoryCount}</span>
+                    <span data-type="docCount" role="status" class="ft__on-surface fn__flex-shrink ft__selectnone"></span>
                     <span class="fn__space"></span>
                     <div class="fn__flex-1"></div>
                     <div class="b3-form__icon">
                         <svg class="b3-form__icon-icon"><use xlink:href="#iconSearch"></use></svg>
-                        <input class="b3-text-field b3-form__icon-input ${isMobile() ? "fn__size96" : "fn__size200"}" placeholder="${window.scribli.languages.search}">
+                        <input aria-label="${window.scribli.languages.search}" class="b3-text-field b3-form__icon-input ${isMobile() ? "fn__size96" : "fn__size200"}" placeholder="${window.scribli.languages.search}">
                     </div>
                     <span class="fn__space"></span>
-                    <select data-type="typeselect" class="b3-select ${isMobile() ? "fn__size96" : "fn__size200"}">
+                    <select data-type="typeselect" aria-label="${window.scribli.languages.historySearchType}" class="b3-select ${isMobile() ? "fn__size96" : "fn__size200"}">
                         <option value="0" ${localHistory.type === 0 ? "selected" : ""}>${window.scribli.languages.docName}</option>
                         <option value="1" ${localHistory.type === 1 ? "selected" : ""}>${window.scribli.languages.docNameAndContent}</option>
                         <option value="2" ${localHistory.type === 2 ? "selected" : ""}>${window.scribli.languages.assets}</option>
                         <option value="4" ${localHistory.type === 4 ? "selected" : ""}>${window.scribli.languages.database}</option>
                     </select>
                     <span class="fn__space"></span>
-                    <select data-type="opselect" class="b3-select${isMobile() ? " fn__size96" : ""}">
+                    <select data-type="opselect" aria-label="${window.scribli.languages.historyOperation}" class="b3-select${isMobile() ? " fn__size96" : ""}">
                         <option value="all" ${localHistory.operation === "all" ? "selected" : ""}>${window.scribli.languages.allOp}</option>
                         <option value="clean" ${localHistory.operation === "clean" ? "selected" : ""}>${window.scribli.languages.historyClean}</option>
                         <option value="update" ${localHistory.operation === "update" ? "selected" : ""}>${window.scribli.languages.historyUpdate}</option>
@@ -476,7 +583,7 @@ export const openHistory = (app: App, tab: "doc" | "notebook" | "repo" = "doc", 
                         <option value="outline" ${localHistory.operation === "outline" ? "selected" : ""}>${window.scribli.languages.historyOutline}</option>
                     </select>
                     <span class="fn__space"></span>
-                    <select data-type="notebookselect" class="b3-select ${isMobile() ? "fn__size96" : "fn__size200"}">
+                    <select data-type="notebookselect" aria-label="${window.scribli.languages.historyNotebook}" class="b3-select ${isMobile() ? "fn__size96" : "fn__size200"}">
                         ${notebookSelectHTML}
                     </select>
                     <span class="fn__space"></span>
@@ -502,20 +609,20 @@ export const openHistory = (app: App, tab: "doc" | "notebook" | "repo" = "doc", 
         <div data-type="repo" class="fn__none history__repo">
             <div class="history__action">
                 <div class="block__icons">
-                    <span data-type="previous" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled="disabled" aria-label="${window.scribli.languages.previousLabel}"><svg><use xlink:href='#iconLeft'></use></svg></span>
-                    <button class="b3-button b3-button--text ft__selectnone" data-type="jumpRepoPage" data-totalpage="1">1</button>
-                    <span data-type="next" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled="disabled" aria-label="${window.scribli.languages.nextLabel}"><svg><use xlink:href='#iconRight'></use></svg></span>
+                    <button data-type="previous" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled aria-label="${window.scribli.languages.previousLabel}"><svg><use xlink:href='#iconLeft'></use></svg></button>
+                    <button class="b3-button b3-button--text ft__selectnone" data-type="jumpRepoPage" aria-label="${window.scribli.languages.historyPage}" data-totalpage="1">1</button>
+                    <button data-type="next" class="block__icon block__icon--show b3-tooltips b3-tooltips__e" disabled aria-label="${window.scribli.languages.nextLabel}"><svg><use xlink:href='#iconRight'></use></svg></button>
                     <span class="fn__space"></span>
                     <span data-type="repoCount" class="ft__on-surface fn__flex-shrink ft__selectnone fn__none"></span>
                     <span class="fn__space"></span>
                     <div class="fn__flex-1"></div>
                     <div class="b3-form__icon fn__none">
                        <svg class="b3-form__icon-icon"><use xlink:href="#iconSearch"></use></svg>
-                       <input data-type="repoSearch" class="b3-text-field b3-form__icon-input fn__size200" style="padding-right: 44px;" placeholder="${window.scribli.languages.searchFileName}">
+                       <input data-type="repoSearch" aria-label="${window.scribli.languages.searchFileName}" class="b3-text-field b3-form__icon-input fn__size200" style="padding-right: 70px;" placeholder="${window.scribli.languages.searchFileName}">
                        <button class="b3-button b3-button--text" style="position: absolute;right: 0;top: 0;">${window.scribli.languages.search}</button>
                     </div>
                     <span class="fn__space"></span>
-                    <select class="b3-select ${isMobile() ? "fn__size96" : "fn__size200"}">
+                    <select aria-label="${window.scribli.languages.historySnapshotType}" class="b3-select ${isMobile() ? "fn__size96" : "fn__size200"}">
                         <option value="getRepoSnapshots">${window.scribli.languages.localSnapshot}</option>
                         <option value="getRepoTagSnapshots">${window.scribli.languages.localTagSnapshot}</option>
                     </select>
@@ -565,6 +672,32 @@ export const openHistory = (app: App, tab: "doc" | "notebook" | "repo" = "doc", 
 };
 
 const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
+    const tabs = Array.from(element.querySelectorAll<HTMLElement>('[role="tablist"] > .item'));
+    const selectTab = (active: HTMLElement) => {
+        tabs.forEach(tab => {
+            tab.tabIndex = tab === active ? 0 : -1;
+            tab.setAttribute("aria-selected", String(tab === active));
+        });
+    };
+    tabs.forEach((tab, index) => {
+        tab.setAttribute("role", "tab");
+        const panel = element.querySelector<HTMLElement>(`#historyContainer > [data-type="${tab.dataset.type}"]`);
+        panel.id = `history-panel-${tab.dataset.type}`;
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-label", tab.textContent.trim());
+        tab.setAttribute("aria-controls", panel.id);
+        tab.onkeydown = event => {
+            if (event.isComposing) return;
+            const next = {ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+                Home: 0, End: tabs.length - 1, Enter: index, " ": index}[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            event.stopPropagation();
+            tabs[next].focus();
+            tabs[next].click();
+        };
+    });
+    selectTab(tabs[0]);
     const firstPanelElement = element.querySelector("#historyContainer [data-type=doc]") as HTMLElement;
     firstPanelElement.querySelectorAll(".b3-select").forEach((itemElement) => {
         itemElement.addEventListener("change", () => {
@@ -607,7 +740,8 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
         let target = event.target as HTMLElement;
         while (target && !target.isEqualNode(element)) {
             const type = target.getAttribute("data-type");
-            if (target.classList.contains("item")) {
+            if (tabs.includes(target)) {
+                selectTab(target);
                 target.parentElement.querySelector(".item--focus").classList.remove("item--focus");
                 Array.from(element.querySelector("#historyContainer").children).forEach((item: HTMLElement) => {
                     if (item.getAttribute("data-type") === type) {
@@ -618,7 +752,14 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                             if (type === "notebook") {
                                 renderRmNotebook(item);
                             } else if (type === "repo") {
-                                renderRepo(item, 1);
+                                const missingKey = !window.scribli.config.repo.key;
+                                item.querySelector(".history__action").classList.toggle("fn__none", missingKey);
+                                if (missingKey) {
+                                    item.lastElementChild.innerHTML = `<li class="b3-list--empty"><p>${window.scribli.languages._kernel[26]}</p><button class="b3-button">${window.scribli.languages.historyOpenSync}</button></li>`;
+                                    item.lastElementChild.querySelector("button").onclick = () => openSetting(app, "sync");
+                                } else {
+                                    renderRepo(item, 1);
+                                }
                             }
                         }
                     } else {
@@ -639,7 +780,7 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                     time = target.parentElement.parentElement.previousElementSibling.textContent.trim();
                     event.stopPropagation();
                     event.preventDefault();
-                    reviewNotebookRecovery(liElement.getAttribute("data-path"), name, time);
+                    void reviewNotebookRecovery(liElement.getAttribute("data-path"), name, time, target as HTMLButtonElement);
                     return;
                 } else if (dataType === "repoitem") {
                     name = window.scribli.languages.workspaceData;
@@ -814,7 +955,8 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                 event.preventDefault();
                 break;
             } else if (type === "rmtoggle") {
-                target.nextElementSibling.classList.toggle("fn__none");
+                if (target.nextElementSibling?.tagName !== "UL") break;
+                target.setAttribute("aria-expanded", String(!target.nextElementSibling.classList.toggle("fn__none")));
                 target.firstElementChild.firstElementChild.classList.toggle("b3-list-item__arrow--open");
                 event.stopPropagation();
                 event.preventDefault();
@@ -822,28 +964,20 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
             } else if (target.classList.contains("b3-list-item") && type === "repoitem" &&
                 ["getRepoSnapshots", "getRepoTagSnapshots"].includes(repoSelectElement.value)) {
                 const btnElement = element.querySelector(".b3-button[data-type='compare']");
-                const idJSON = JSON.parse(btnElement.getAttribute("data-ids") || "[]");
+                const idJSON: {id: string, time: string}[] = JSON.parse(btnElement.getAttribute("data-ids") || "[]");
                 const id = target.getAttribute("data-id");
-                if (target.classList.contains("b3-list-item--focus")) {
-                    target.classList.remove("b3-list-item--focus");
-                    idJSON.find((item: { id: string, time: string }, index: number) => {
-                        if (id === item.id) {
-                            idJSON.splice(index, 1);
-                            return true;
-                        }
-                    });
+                const selected = idJSON.findIndex(item => item.id === id);
+                if (selected >= 0) {
+                    idJSON.splice(selected, 1);
                 } else {
-                    target.classList.add("b3-list-item--focus");
-                    while (idJSON.length > 1) {
-                        if (idJSON[0].id !== id) {
-                            const oldID = idJSON.splice(0, 1)[0].id;
-                            Array.from(target.parentElement.querySelectorAll(".b3-list-item")).find(item => item.getAttribute("data-id") === oldID)?.classList.remove("b3-list-item--focus");
-                        } else {
-                            idJSON.splice(0, 1);
-                        }
-                    }
+                    if (idJSON.length === 2) idJSON.shift();
                     idJSON.push({id, time: target.querySelector('[data-type="hCreated"]').textContent});
                 }
+                target.parentElement.querySelectorAll<HTMLElement>('[data-type="repoitem"]').forEach(row => {
+                    const checked = idJSON.some(item => item.id === row.dataset.id);
+                    row.classList.toggle("b3-list-item--focus", checked);
+                    row.querySelector('[role="checkbox"]').setAttribute("aria-checked", String(checked));
+                });
 
                 if (idJSON.length === 2) {
                     btnElement.removeAttribute("disabled");
@@ -914,33 +1048,7 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                 event.preventDefault();
                 break;
             } else if (type === "genRepo") {
-                const genRepoDialog = new Dialog({
-                    title: window.scribli.languages.snapshotMemo,
-                    content: `<div class="b3-dialog__content">
-    <textarea class="b3-text-field fn__block" placeholder="${window.scribli.languages.snapshotMemoTip}"></textarea>
-</div>
-<div class="b3-dialog__action">
-    <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
-    <button class="b3-button b3-button--text">${window.scribli.languages.confirm}</button>
-</div>`,
-                    width: isMobile() ? "92vw" : "520px",
-                });
-                genRepoDialog.element.setAttribute("data-key", Constants.DIALOG_SNAPSHOTMEMO);
-                const textareaElement = genRepoDialog.element.querySelector("textarea");
-                textareaElement.focus();
-                const btnsElement = genRepoDialog.element.querySelectorAll(".b3-button");
-                genRepoDialog.bindInput(textareaElement, () => {
-                    (btnsElement[1] as HTMLButtonElement).click();
-                });
-                btnsElement[0].addEventListener("click", () => {
-                    genRepoDialog.destroy();
-                });
-                btnsElement[1].addEventListener("click", () => {
-                    fetchPost("/api/repo/createSnapshot", {memo: textareaElement.value}, () => {
-                        refreshRepo(repoElement);
-                    });
-                    genRepoDialog.destroy();
-                });
+                editSnapshot(repoElement, target);
                 event.stopPropagation();
                 event.preventDefault();
                 break;
@@ -955,33 +1063,7 @@ const bindEvent = (app: App, element: Element, dialog?: Dialog) => {
                 event.preventDefault();
                 break;
             } else if (type === "genTag") {
-                const genTagDialog = new Dialog({
-                    title: window.scribli.languages.tagSnapshot,
-                    content: `<div class="b3-dialog__content">
-    <input class="b3-text-field fn__block" value="${dayjs().format("YYYYMMDDHHmmss")}" placeholder="${window.scribli.languages.tagSnapshotTip}">
-</div>
-<div class="b3-dialog__action">
-    <button class="b3-button b3-button--cancel">${window.scribli.languages.cancel}</button><div class="fn__space"></div>
-    <button class="b3-button b3-button--text">${window.scribli.languages.tagSnapshot}</button>
-</div>`,
-                    width: isMobile() ? "92vw" : "520px",
-                });
-                genTagDialog.element.setAttribute("data-key", Constants.DIALOG_SNAPSHOTTAG);
-                const inputElement = genTagDialog.element.querySelector(".b3-text-field") as HTMLInputElement;
-                inputElement.select();
-                const btnsElement = genTagDialog.element.querySelectorAll(".b3-button");
-                btnsElement[0].addEventListener("click", () => {
-                    genTagDialog.destroy();
-                });
-                btnsElement[1].addEventListener("click", () => {
-                    fetchPost("/api/repo/tagSnapshot", {
-                        id: target.parentElement.getAttribute("data-id"),
-                        name: inputElement.value
-                    }, () => {
-                        refreshRepo(repoElement);
-                    });
-                    genTagDialog.destroy();
-                });
+                editSnapshot(repoElement, target, target.parentElement.getAttribute("data-id"));
                 event.stopPropagation();
                 event.preventDefault();
                 break;

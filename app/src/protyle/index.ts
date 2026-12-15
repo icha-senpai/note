@@ -30,8 +30,9 @@ import {updatePanelByEditor} from "../editor/util";
 import {setPanelFocus} from "../layout/util";
 import {Title} from "./header/Title";
 import {Background} from "./header/Background";
-import {disabledProtyle, enableProtyle, onGet, setReadonlyByConfig} from "./util/onGet";
+import {disabledProtyle, enableProtyle, loadDocument, onGet, setReadonlyByConfig} from "./util/onGet";
 import {reloadProtyle} from "./util/reload";
+import {hasPausedWrites, hasPendingStructure, noteStoredChange} from "./util/transactionQueue";
 import {renderBacklink} from "./wysiwyg/renderBacklink";
 import {resize} from "./util/resize";
 import {getDocByScroll} from "./scroll/saveScroll";
@@ -140,6 +141,7 @@ export class Protyle {
                             break;
                         case "reload":
                             if (data.data === this.protyle.block.rootID) {
+                                noteStoredChange(this.protyle);
                                 reloadProtyle(this.protyle, false);
                                 getAllModels().outline.forEach(item => {
                                     if (item.blockId === data.data) {
@@ -161,6 +163,10 @@ export class Protyle {
                             document.querySelectorAll("[data-dashboard-live]").forEach(el =>
                                 el.dispatchEvent(new CustomEvent("scribli:dashboardChange", {detail: data.data.id})));
                             Array.from(this.protyle.wysiwyg.element.querySelectorAll(`.av[data-av-id="${data.data.id}"]`)).forEach((item: HTMLElement) => {
+                                if (item.querySelector('[data-type="av-load-more"][aria-busy="true"]')) {
+                                    item.dataset.refreshAfterPaging = "true";
+                                    return;
+                                }
                                 item.removeAttribute("data-render");
                                 avRender(item, this.protyle);
                             });
@@ -326,6 +332,17 @@ export class Protyle {
     }
 
     private onTransaction(data: IWebSocketData) {
+        if (hasPausedWrites(this.protyle) || hasPendingStructure(this.protyle)) {
+            const root = this.protyle.block.rootID;
+            // Block API broadcasts can omit the root list supplied by editor transactions.
+            const affectsEditor = (id: string) => id && (id === root ||
+                this.protyle.wysiwyg.element.querySelector(`[data-node-id="${CSS.escape(id)}"]`));
+            if (data.context?.rootIDs?.includes(root) || (!data.context?.rootIDs?.length &&
+                data.data.some((tx: {doOperations: IOperation[]}) => tx.doOperations.some(op =>
+                    affectsEditor(op.id) || affectsEditor(op.parentID) || affectsEditor(op.previousID) || affectsEditor(op.nextID))))) {
+                noteStoredChange(this.protyle);
+            }
+        }
         if (data.context?.undoState) {
             syncMirrorFromBroadcast(data.context.undoState);
         }
@@ -406,7 +423,7 @@ export class Protyle {
         if (isEncryptedBox(this.protyle.notebookId)) {
             getDocParam.notebook = this.protyle.notebookId;
         }
-        fetchPost("/api/filetree/getDoc", getDocParam, getResponse => {
+        loadDocument(this.protyle, "/api/filetree/getDoc", getDocParam, getResponse => {
             onGet({
                 data: getResponse,
                 protyle: this.protyle,

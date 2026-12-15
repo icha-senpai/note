@@ -31,8 +31,11 @@ export const switchSettingTab = (
         dialogElement.querySelectorAll(".config__tab-container").forEach((container) => {
             container.classList.toggle("fn__none", container !== containerElement);
         });
-        dialogElement.querySelectorAll(".config__side .b3-list-item").forEach((item) => {
-            item.classList.toggle("b3-list-item--focus", item.getAttribute("data-name") === tabId);
+        dialogElement.querySelectorAll<HTMLElement>(".config__side .b3-list-item").forEach((item) => {
+            const active = item.dataset.name === tabId;
+            item.classList.toggle("b3-list-item--focus", active);
+            item.setAttribute("aria-selected", String(active));
+            item.tabIndex = active ? 0 : -1;
         });
     }
 
@@ -65,7 +68,7 @@ const syncSettingSearch = (dialogElement: HTMLElement, app: App) => {
     let currentMatch: ({tabId: TSettingTab} & Pick<SettingTabMountContext, "visibleItemIds" | "visibleGroupIds">) | undefined;
     for (const item of dialogElement.querySelectorAll<HTMLElement>(".config__side .b3-list-item")) {
         const tabId = item.getAttribute("data-name") as TSettingTab | null;
-        if (!tabId) {
+        if (!tabId || item.classList.contains("fn__none")) {
             item.style.display = "none";
             continue;
         }

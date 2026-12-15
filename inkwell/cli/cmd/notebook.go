@@ -230,7 +230,9 @@ var notebookSetIconCmd = &cobra.Command{
 			return nil
 		}
 
-		model.SetBoxIcon(id, icon)
+		if err := model.SetBoxIcon(id, icon); err != nil {
+			return err
+		}
 		util.PushReloadFiletree()
 
 		switch outputFormat {
@@ -292,7 +294,10 @@ var notebookRandomIconCmd = &cobra.Command{
 		}
 
 		for _, c := range changes {
-			model.SetBoxIcon(c.ID, c.NewIcon)
+			if err := model.SetBoxIcon(c.ID, c.NewIcon); err != nil {
+				util.PushReloadFiletree()
+				return err
+			}
 		}
 		util.PushReloadFiletree()
 

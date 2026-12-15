@@ -4,7 +4,7 @@ const repoRoot = path.resolve(__dirname, "../../..");
 
 module.exports = {
     testDir: __dirname,
-    testMatch: "app-audit.spec.js",
+    testMatch: ["app-audit.spec.js", "desktop-controls.spec.js"],
     workers: 1,
     globalTimeout: 900000,
     timeout: 90000,

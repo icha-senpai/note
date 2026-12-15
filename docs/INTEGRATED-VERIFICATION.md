@@ -4,6 +4,15 @@ Use the [release acceptance checklist](RELEASE-ACCEPTANCE.md) for outstanding wo
 
 This is a coverage map, not a claim that every workflow is complete. The Electron cases in `app/tests/electron/app-audit.spec.js` create temporary workspaces. The HTTP and MCP contracts and their client-specific names are in [API and MCP](API-MCP-SURFACE.md). The [database roadmap](DATABASE-ROADMAP.md) includes calculation benchmarks and their limits.
 
+## ui-audit-04 - Windows x64 5.1.0
+
+2026-12-15, local unsigned candidate from the uncommitted working tree. See the [desktop audit](DESKTOP-UI-AUDIT.md#run-record) for workflow coverage. Evidence is under `output/playwright/`.
+
+- All 149 Node tests passed. TypeScript and ESLint passed with 10 warnings. All four production bundles compiled, with webpack size warnings. The language check covered one English file. Tagged Inkwell tests passed in 17 packages, as did the separate Dejavu and cloud tests. Filelock and Riff reported no test files.
+- Complete Electron runs `qa-dev-03.log` and `qa-pack-03.log` used one worker per build and the local connector client. All 219 scenarios per mode have passing evidence including focused retests. The final `qa-pack-04-focused.log` records seven passes after the tree recovery fix. The optional foreground accessibility, live provider and separate Codex checks were not part of these runs.
+- Built `app/build/ui-audit-04/scribli-5.1.0-win.exe` with publishing disabled. SHA-256 `246b946ebc84f7ea0836f5cc4bf3ba2dcb4af0e13edd842657f11b55dbdb3176`. The NSIS bootstrapper is x86; Scribli and Inkwell are x64. Packaged build assets and Inkwell matched local outputs byte-for-byte. The installer compiled but was not executed. Installer changes replace forced termination with a close-and-retry check and preserve user settings and workspaces. Live installation, uninstall, shell registration and ARM64 are unverified.
+- Run `scripts/verify-installed-scribli.ps1 -InstallDir <absolute-path-to-win-unpacked>` in a separate PowerShell process. Fixture `launcher-cdeabd35e6` ran the actual launcher twice from outside the app directory on port 19309. Verified renderer readiness, executable and port ownership, duplicate launch refusal, matching notebook identity after restart, and graceful API exit of both processes with no remaining listener. The initial candidate left Electron running after an external engine exit; the final candidate closes the associated workspace on a clean exit from its own engine.
+
 ## qa-acceptance - Windows x64 4.0.11
 
 2026-12-14, uncommitted working tree. This is a local candidate, not an installed or published release.

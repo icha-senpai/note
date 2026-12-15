@@ -4,6 +4,20 @@ import {focusByOffset} from "../util/selection";
 import {setCodeTheme} from "./util";
 import {escapeHtml} from "../../util/escape";
 
+export const syncCodeActions = (element: Element, locked: boolean) => {
+    element.querySelectorAll<HTMLElement>(".code-block > .protyle-action > span").forEach(control => {
+        const language = control.classList.contains("protyle-action__language");
+        const copy = control.classList.contains("protyle-action__copy");
+        if (!language && !copy && !control.classList.contains("protyle-action__menu")) return;
+        control.setAttribute("role", "button");
+        control.tabIndex = language && locked ? -1 : 0;
+        if (language) {
+            control.setAttribute("aria-disabled", String(locked));
+            control.setAttribute("aria-label", [window.scribli.languages.language, control.textContent].filter(Boolean).join(": "));
+        } else control.setAttribute("aria-label", window.scribli.languages[copy ? "copy" : "more"]);
+    });
+};
+
 export const highlightRender = (element: Element, cdn = Constants.PROTYLE_CDN, zoom = 1) => {
     let codeElements: NodeListOf<Element>;
     let isPreview = false;
@@ -28,6 +42,8 @@ export const highlightRender = (element: Element, cdn = Constants.PROTYLE_CDN, z
         return;
     }
 
+    const editor = element.closest(".protyle-wysiwyg");
+    if (editor) syncCodeActions(element, editor.getAttribute("data-readonly") === "true");
     setCodeTheme(cdn);
 
     addScript(`${cdn}/js/highlight.js/highlight.min.js?v=11.11.2`, "protyleHljsScript").then(() => {

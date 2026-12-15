@@ -1,7 +1,6 @@
 import {bindPasswordIconaToggle} from "../render/fragments";
 import {Dialog} from "../../dialog";
 import {confirmDialog} from "../../dialog/confirmDialog";
-import {showMessage} from "../../dialog/message";
 import {Constants} from "../../constants";
 import {isMobile} from "../../util/functions";
 import {secretsConfigApi, variablesConfigApi} from "./secretsVariablesRuntime";
@@ -10,6 +9,10 @@ interface NamedItem {
     name: string;
     value: string;
 }
+
+// The API replaces the whole list. Include unacknowledged changes in subsequent edits.
+const drafts: Partial<Record<"secrets" | "variables", NamedItem[]>> = {};
+const currentItems = (key: keyof typeof drafts) => drafts[key] ?? window.scribli.config[key].items;
 
 
 export const getSecretsBlockKeywords = (): string[] => [
@@ -73,7 +76,7 @@ export const mountSecretsBlock = (root: HTMLElement) => {
                 return;
             }
             showDeleteConfirm(name, () => {
-                saveSecrets(root, window.scribli.config.secrets.items.filter((item) => item.name !== name));
+                saveSecrets(root, currentItems("secrets").filter((item) => item.name !== name));
             });
         }
     });
@@ -86,7 +89,7 @@ const renderSecretList = (root: HTMLElement) => {
     }
     renderNamedItemList({
         listEl,
-        items: window.scribli.config.secrets.items,
+        items: currentItems("secrets"),
         addType: "addSecret",
         editType: "editSecret",
         deleteType: "deleteSecret",
@@ -96,7 +99,11 @@ const renderSecretList = (root: HTMLElement) => {
 };
 
 const saveSecrets = (root: HTMLElement, items: Config.ISecret[]) => {
-    secretsConfigApi.patch("items", items, () => renderSecretList(root));
+    drafts.secrets = items;
+    renderSecretList(root);
+    secretsConfigApi.patch("items", items, () => {
+        if (drafts.secrets === items) delete drafts.secrets;
+    });
 };
 
 const getSecretName = (el: HTMLElement): string | undefined =>
@@ -166,7 +173,7 @@ export const mountVariablesBlock = (root: HTMLElement) => {
                 return;
             }
             showDeleteConfirm(name, () => {
-                saveVariables(root, window.scribli.config.variables.items.filter((item) => item.name !== name));
+                saveVariables(root, currentItems("variables").filter((item) => item.name !== name));
             });
         }
     });
@@ -179,7 +186,7 @@ const renderVariableList = (root: HTMLElement) => {
     }
     renderNamedItemList({
         listEl,
-        items: window.scribli.config.variables.items,
+        items: currentItems("variables"),
         addType: "addVariable",
         editType: "editVariable",
         deleteType: "deleteVariable",
@@ -189,7 +196,11 @@ const renderVariableList = (root: HTMLElement) => {
 };
 
 const saveVariables = (root: HTMLElement, items: Config.IVariable[]) => {
-    variablesConfigApi.patch("items", items, () => renderVariableList(root));
+    drafts.variables = items;
+    renderVariableList(root);
+    variablesConfigApi.patch("items", items, () => {
+        if (drafts.variables === items) delete drafts.variables;
+    });
 };
 
 const getVariableName = (el: HTMLElement): string | undefined =>
@@ -210,20 +221,20 @@ interface RenderNamedItemListOptions {
 
 const renderNamedItemList = (options: RenderNamedItemListOptions) => {
     const {listEl, items, editType, deleteType, dataAttr, emptyTextKey} = options;
-    const hideActionClass = isMobile() ? "" : " b3-list-item--hide-action";
     if (items.length === 0) {
         listEl.innerHTML = `<div class="b3-label__text">${emptyTextKey}</div>`;
         return;
     }
     const html = items.map((item) => {
-        return `<div class="b3-list-item b3-list-item--narrow${hideActionClass}" ${dataAttr}="${Lute.EscapeHTMLStr(item.name)}">
-    <span class="b3-list-item__text">${Lute.EscapeHTMLStr(item.name)}</span>
-    <span data-type="${deleteType}" class="b3-list-item__action b3-list-item__action--warning b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.delete}">
-        <svg><use xlink:href="#iconTrashcan"></use></svg>
-    </span>
-    <span data-type="${editType}" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.edit}">
+        const name = Lute.EscapeHTMLStr(item.name);
+        return `<div class="b3-list-item b3-list-item--narrow" ${dataAttr}="${name}">
+    <span class="b3-list-item__text">${name}</span>
+    <button type="button" data-type="${editType}" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.edit}: ${name}">
         <svg><use xlink:href="#iconSettings"></use></svg>
-    </span>
+    </button>
+    <button type="button" data-type="${deleteType}" class="b3-list-item__action b3-list-item__action--warning b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.delete}: ${name}">
+        <svg><use xlink:href="#iconTrashcan"></use></svg>
+    </button>
 </div>`;
     }).join("");
     listEl.innerHTML = `<div class="b3-list b3-list--border b3-list--background">${html}</div>`;
@@ -239,9 +250,7 @@ const openItemDialog = (options: OpenItemDialogOptions) => {
     const {root, existingName, kind} = options;
     const isNew = !existingName;
     const isSecret = kind === "secret";
-    const configItems: NamedItem[] = isSecret
-        ? window.scribli.config.secrets.items
-        : window.scribli.config.variables.items;
+    const configItems = currentItems(isSecret ? "secrets" : "variables");
     const existing = existingName ? configItems.find((item) => item.name === existingName) : undefined;
     if (!isNew && !existing) {
         return;
@@ -273,13 +282,14 @@ const openItemDialog = (options: OpenItemDialogOptions) => {
         width: isMobile() ? "92vw" : "520px",
         content: `<div class="b3-dialog__content">
     <div class="b3-label b3-label--inner">
-        <div class="config-name">${isSecret ? window.scribli.languages.secretName : window.scribli.languages.variableName}</div>
+        <label class="config-name" for="itemName">${isSecret ? window.scribli.languages.secretName : window.scribli.languages.variableName}</label>
         <div class="b3-label__text">${isSecret ? window.scribli.languages.secretNameTip : window.scribli.languages.variableNameTip}</div>
         <div class="fn__hr"></div>
         <input class="b3-text-field fn__block" id="itemName" type="text" spellcheck="false" value="${Lute.EscapeHTMLStr(initial.name)}"/>
+        <div id="itemNameError" role="alert" class="ft__error"></div>
     </div>
     <div class="b3-label b3-label--inner">
-        <div class="config-name">${valueKey}</div>
+        <label class="config-name" for="itemValue">${valueKey}</label>
         <div class="fn__hr"></div>
         ${valueInputHtml}
     </div>
@@ -294,22 +304,36 @@ const openItemDialog = (options: OpenItemDialogOptions) => {
     if (isSecret) {
         bindPasswordIconaToggle(dialog.element, "itemValue");
     }
-    dialog.element.querySelector<HTMLInputElement>("#itemName").select();
+    const nameInput = dialog.element.querySelector<HTMLInputElement>("#itemName");
+    const valueInput = dialog.element.querySelector<HTMLInputElement>("#itemValue");
+    const error = dialog.element.querySelector("#itemNameError");
+    nameInput.setAttribute("aria-describedby", error.id);
+    nameInput.addEventListener("input", () => {
+        nameInput.removeAttribute("aria-invalid");
+        error.textContent = "";
+    });
+    nameInput.select();
 
     const btns = dialog.element.querySelectorAll(".b3-dialog__action .b3-button");
     btns[0].addEventListener("click", () => dialog.destroy());
+    [nameInput, valueInput].forEach(input => input.addEventListener("keydown", event => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat) return;
+        if (input === nameInput) valueInput.focus();
+        else (btns[1] as HTMLButtonElement).click();
+    }));
     btns[1].addEventListener("click", () => {
         const next: NamedItem = {
             ...initial,
-            name: dialog.element.querySelector<HTMLInputElement>("#itemName").value.trim(),
-            value: dialog.element.querySelector<HTMLInputElement>("#itemValue").value,
+            name: nameInput.value.trim(),
+            value: valueInput.value,
         };
-        if (!next.name) {
-            showMessage(nameRequiredKey);
-            return;
-        }
-        if (configItems.some((item) => item.name === next.name && item.name !== existingName)) {
-            showMessage(nameDuplicateKey);
+        if (!next.name || configItems.some((item) => item.name === next.name && item.name !== existingName)) {
+            error.textContent = next.name ? nameDuplicateKey : nameRequiredKey;
+            nameInput.setAttribute("aria-invalid", "true");
+            nameInput.focus();
             return;
         }
         const nextItems = isNew

@@ -28,7 +28,7 @@ export const setEditMode = (protyle: IProtyle, type: TEditorMode) => {
         }
         if (protyle.options.render.breadcrumb) {
             protyle.breadcrumb?.element.classList.remove("fn__none");
-            protyle.breadcrumb.toggleExit(!protyle.block.showAll);
+            protyle.breadcrumb.toggleExit(!protyle.block.showAll || protyle.block.id === protyle.block.rootID);
         }
         updateOutline(getAllModels(), protyle, true);
         resize(protyle);

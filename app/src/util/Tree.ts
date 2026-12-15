@@ -318,7 +318,7 @@ data-def-path="${item.defPath}">
     }
 
     public setExpandIds(ids: string[]) {
-        if (!ids || ids.length === 0) {
+        if (!ids) {
             return;
         }
         this.element.querySelectorAll(".b3-list-item__arrow").forEach(item => {

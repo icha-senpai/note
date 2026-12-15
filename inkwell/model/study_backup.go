@@ -298,7 +298,8 @@ func mergeStudyFiles(live, backup map[string][]byte, schedules string) (map[stri
 // schedules opaque, even if their deck also contains imported cards.
 func restoreImportFiles(box string, b *StudyBackup, live, saved map[string][]byte, selected map[string]bool) (map[string][]byte, error) {
 	r, err := notebookReceipt(box)
-	if err != nil || r.Incomplete || r.Format != "apkg" || r.Cards < 1 || r.StudyBackup != b.ID || b.Name != "Anki / "+box {
+	if err != nil || r.Incomplete || (r.Format != "apkg" && r.Format != "colpkg") ||
+		r.Cards < 1 || r.StudyBackup != b.ID || b.Name != "Anki / "+box {
 		return nil, errors.New("no matching Anki import checkpoint")
 	}
 	out := maps.Clone(live)

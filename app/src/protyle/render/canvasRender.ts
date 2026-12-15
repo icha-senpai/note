@@ -78,7 +78,24 @@ interface ICanvasViewState {
 }
 
 type InlineTextEditorElement = HTMLTextAreaElement & {
-    scribliFinishTextEdit?: (save: boolean) => Promise<void>;
+    scribliFinishTextEdit?: (save: boolean, explicit?: boolean) => Promise<boolean>;
+};
+
+const pendingText = (root: Element) => Array.from(root.querySelectorAll<InlineTextEditorElement>(".scribli-canvas__text-inline"))
+    .find(editor => editor.value !== editor.defaultValue || editor.hasAttribute("aria-busy"));
+
+export const hasPendingCanvasText = (root: HTMLElement) => Boolean(root && pendingText(root));
+
+export const flushCanvasText = async (root: HTMLElement) => {
+    const surfaces = root.matches(".scribli-canvas") ? [root] : Array.from(root.querySelectorAll(".scribli-canvas"));
+    for (const surface of surfaces) {
+        const editor = pendingText(surface);
+        if (editor && !await editor.scribliFinishTextEdit?.(true)) {
+            editor.focus();
+            return false;
+        }
+    }
+    return true;
 };
 
 const canvasStates = new WeakMap<HTMLElement, ICanvasViewState>();
@@ -86,7 +103,7 @@ const canvasRevisions = new WeakMap<ICanvasPayload, string>();
 const drafts = new WeakMap<HTMLElement, {canvas: ICanvasPayload; changed: (canvas: ICanvasPayload) => void}>();
 const canvasRuntime = new WeakMap<HTMLElement, { canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement, placeholder?: boolean }>();
 let canvasToolbarDelegationWired = false;
-let lastCanvasPointerCommand = 0;
+const canvasPointerButtons = new WeakSet<HTMLElement>();
 let lastCanvasNodePointerCommand = {time: 0, nodeID: ""};
 
 const DEFAULT_NODE_WIDTH = 300;
@@ -107,6 +124,7 @@ export const canvasRender = (element: Element) => {
 
     const wysiwygElement = hasClosestByClassName(element, "protyle-wysiwyg", true);
     canvasElements.forEach((item: HTMLDivElement) => {
+        if (pendingText(item)) return;
         const isCodeBlock = item.getAttribute("data-type") === "NodeCodeBlock";
         item.setAttribute("data-render", "true");
         item.setAttribute("data-subtype", "scribli-canvas");
@@ -241,11 +259,11 @@ const renderCanvasSurface = (surfaceElement: HTMLElement, canvas: ICanvasPayload
     if (drafts.has(blockElement)) {
         surfaceElement.querySelectorAll('[data-type="canvas-library"], [data-type="canvas-import"], [data-type="canvas-import-file"]').forEach(item => item.remove());
     }
-    wireCanvasActions(surfaceElement);
     wireCanvasDragging(surfaceElement, canvas, id, blockElement);
     wireCanvasResizing(surfaceElement, canvas, id, blockElement);
     wireCanvasPanning(surfaceElement, canvas, id, blockElement);
     wireCanvasTextEditing(surfaceElement, canvas, id, blockElement);
+    syncCanvasLock(surfaceElement);
     if (editable) {
         surfaceElement.querySelectorAll<SVGElement>("[data-canvas-edge]").forEach(line => {
             const edit = (event: Event) => {
@@ -295,14 +313,14 @@ const canvasToolbarHTML = (state: ICanvasViewState, records: boolean) => `<div c
     ${iconButton("canvas-add-database", "iconDatabase", lang("database", "Database"))}
     ${records ? iconButton("canvas-add-record", "iconTable", window.scribli.languages.canvasAddRecord) : ""}
     <span class="fn__space"></span>
-    ${iconButton("canvas-connect", "iconLink", lang("canvasConnect", "Connect"), state.connectFromID ? " scribli-canvas__toolbar-button--active" : "")}
+    ${iconButton("canvas-connect", "iconLink", lang("canvasConnect", "Connect"), state.connectFromID !== undefined)}
     ${iconButton("canvas-style", "iconSettings", lang("canvasStyle", "Shapes and connectors"))}
     ${iconButton("canvas-duplicate", "iconCopy", lang("duplicate", "Duplicate"))}
     ${iconButton("canvas-delete", "iconTrashcan", lang("delete", "Delete"))}
     ${iconButton("canvas-undo", "iconRefresh", lang("undo", "Undo"))}
     <span class="fn__space"></span>
-    ${iconButton("canvas-library", "iconFiles", lang("canvasLibrary", "Canvas Library"), state.panel === "library" ? " scribli-canvas__toolbar-button--active" : "")}
-    ${iconButton("canvas-templates", "iconBoth", lang("canvasTemplates", "Templates"), state.panel === "templates" ? " scribli-canvas__toolbar-button--active" : "")}
+    ${iconButton("canvas-library", "iconFiles", lang("canvasLibrary", "Canvas Library"), state.panel === "library")}
+    ${iconButton("canvas-templates", "iconBoth", lang("canvasTemplates", "Templates"), state.panel === "templates")}
     ${iconButton("canvas-import", "iconUpload", lang("import", "Import"))}
     ${iconButton("canvas-export", "iconDownload", lang("export", "Export"))}
     <input class="fn__none" data-type="canvas-import-file" type="file" accept=".canvas,.json,application/json">
@@ -337,13 +355,40 @@ const canvasTemplateButtonsHTML = (type: string) => CANVAS_TEMPLATES.map((templa
     `<button class="b3-button b3-button--outline" data-type="${type}" data-template="${escapeAttr(template.id)}">${escapeHtml(template.title)}</button>`
 ).join("");
 
-const iconButton = (type: string, icon: string, label: string, extraClass = "") =>
-    `<button class="block__icon ariaLabel scribli-canvas__toolbar-button${extraClass}" data-type="${type}" data-position="4north" aria-label="${escapeAttr(label)}"><svg><use xlink:href="#${icon}"></use></svg></button>`;
+const iconButton = (type: string, icon: string, label: string, pressed?: boolean) =>
+    `<button class="block__icon ariaLabel scribli-canvas__toolbar-button${pressed ? " scribli-canvas__toolbar-button--active" : ""}" ${pressed === undefined ? "" : `aria-pressed="${pressed}"`} data-type="${type}" data-position="4north" aria-label="${escapeAttr(label)}"><svg><use xlink:href="#${icon}"></use></svg></button>`;
 
 const nodeButton = (type: string, icon: string, label: string) =>
     `<button class="ariaLabel scribli-canvas__node-button" data-type="${type}" data-position="4north" aria-label="${escapeAttr(label)}"><svg><use xlink:href="#${icon}"></use></svg></button>`;
 
+const readingCommands = new Set(["canvas-zoom-in", "canvas-zoom-out", "canvas-reset-view", "canvas-export", "canvas-open-node", "canvas-close-panel"]);
+
+const syncCanvasLock = (surface: HTMLElement) => {
+    const locked = Boolean(window.scribli.config.readonly || surface.closest('[data-readonly="true"]'));
+    if (locked) cancelConnection(surface);
+    surface.querySelectorAll<HTMLButtonElement>('button[data-type^="canvas-"]').forEach(button => {
+        if (readingCommands.has(button.dataset.type)) return;
+        if (locked && !button.disabled) {
+            button.dataset.canvasLocked = "true";
+            button.disabled = true;
+        } else if (!locked && button.dataset.canvasLocked) {
+            delete button.dataset.canvasLocked;
+            button.disabled = false;
+        }
+    });
+    const pending = pendingText(surface);
+    surface.querySelectorAll<HTMLTextAreaElement>(".scribli-canvas__text-inline").forEach(editor => {
+        editor.readOnly = locked || Boolean(pending?.hasAttribute("aria-busy"));
+    });
+    surface.querySelectorAll<HTMLElement>(".scribli-canvas__drag-handle, .scribli-canvas__resize, [data-canvas-edge]").forEach(handle => {
+        handle.tabIndex = locked ? -1 : 0;
+        handle.setAttribute("aria-disabled", String(locked));
+        if (locked) handle.dispatchEvent(new Event("canvas-discard"));
+    });
+};
+
 const wireCanvasToolbar = (surfaceElement: HTMLElement, canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement, placeholder = false) => {
+    if (!canvasRuntime.has(surfaceElement)) surfaceElement.addEventListener("canvas-lock", () => syncCanvasLock(surfaceElement));
     canvasRuntime.set(surfaceElement, {canvas, id, blockElement, placeholder});
     ensureCanvasToolbarDelegation();
     surfaceElement.querySelector('[data-type="canvas-import-file"]')?.addEventListener("change", async (event) => {
@@ -368,11 +413,7 @@ const ensureCanvasToolbarDelegation = () => {
             return;
         }
         event.stopImmediatePropagation();
-        [0, 50, 150, 350].forEach((delay) => {
-            window.setTimeout(() => {
-                editorElement.focus();
-            }, delay);
-        });
+        if (event.type === "pointerdown") editorElement.focus();
     };
     const handleToolbarEvent = async (event: Event) => {
         const target = (event.target as HTMLElement).closest("button[data-type^=\"canvas-\"], input[data-type^=\"canvas-\"]") as HTMLElement;
@@ -381,26 +422,32 @@ const ensureCanvasToolbarDelegation = () => {
             return;
         }
         const type = target.dataset.type || "";
+        if (target.matches(":disabled") || (!readingCommands.has(type) &&
+            (window.scribli.config.readonly || surfaceElement.closest('[data-readonly="true"]')))) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
         if (type === "canvas-import-file") {
+            return;
+        }
+        if (event.type === "pointerdown") {
+            if ((event as PointerEvent).button !== 0) return;
+            canvasPointerButtons.add(target);
+        } else if (canvasPointerButtons.delete(target) && (event as MouseEvent).detail > 0) {
+            event.preventDefault();
+            event.stopPropagation();
             return;
         }
         if (target.closest(".scribli-canvas__node") && type === "canvas-open-node") {
             event.preventDefault();
             event.stopPropagation();
-            if (event.type === "pointerdown") {
-                await openCanvasNode(target);
-            }
+            await openCanvasNode(target);
             return;
-        }
-        if (event.type === "click" && Date.now() - lastCanvasPointerCommand < 750) {
-            return;
-        }
-        if (event.type === "pointerdown") {
-            lastCanvasPointerCommand = Date.now();
         }
         event.preventDefault();
         event.stopPropagation();
-        await finishActiveTextNodeEdit(surfaceElement);
+        if (!await flushCanvasText(surfaceElement)) return;
         const runtime = await resolveCanvasRuntime(surfaceElement);
         if (type === "canvas-node-duplicate" || type === "canvas-node-delete" || type === "canvas-node-edit-info" || type === "canvas-node-color") {
             const nodeID = target.closest(".scribli-canvas__node")?.getAttribute("data-node-id") || "";
@@ -418,13 +465,18 @@ const ensureCanvasToolbarDelegation = () => {
             }
             return;
         }
+        const returnFocus = event.type === "click" && target === document.activeElement &&
+            target.closest(".scribli-canvas__toolbar");
         await handleCanvasCommand(surfaceElement, runtime.canvas, runtime.id, runtime.blockElement, target, runtime.placeholder);
+        if (returnFocus && !target.isConnected && document.activeElement === document.body) {
+            surfaceElement.querySelector<HTMLButtonElement>(`.scribli-canvas__toolbar [data-type="${type}"]`)?.focus();
+        }
     };
     const handleNodeClick = async (event: Event) => {
         const target = event.target as HTMLElement;
         const nodeElement = target.closest(".scribli-canvas__node") as HTMLElement;
         const surfaceElement = nodeElement?.closest(".scribli-canvas") as HTMLElement;
-        if (!nodeElement || !surfaceElement || isCanvasNodeControlTarget(target, nodeElement)) {
+        if (!nodeElement || !surfaceElement || pendingText(surfaceElement) || isCanvasNodeControlTarget(target, nodeElement)) {
             return;
         }
         const runtime = await resolveCanvasRuntime(surfaceElement);
@@ -433,7 +485,8 @@ const ensureCanvasToolbarDelegation = () => {
         if (event.type === "click" && lastCanvasNodePointerCommand.nodeID === nodeID && Date.now() - lastCanvasNodePointerCommand.time < 750) {
             return;
         }
-        if (event.type === "pointerdown" && state.connectFromID === undefined) {
+        if (event.type === "pointerdown" && state.connectFromID !== undefined) return;
+        if (event.type === "pointerdown") {
             lastCanvasNodePointerCommand = {time: Date.now(), nodeID};
             state.selectedNodeID = state.selectedNodeID === nodeID ? undefined : nodeID;
             updateCanvasNodeSelection(surfaceElement, state.selectedNodeID);
@@ -453,6 +506,40 @@ const ensureCanvasToolbarDelegation = () => {
     document.addEventListener("mousedown", handleTextEditorEvent, true);
     document.addEventListener("mouseup", handleTextEditorEvent, true);
     document.addEventListener("click", handleTextEditorEvent, true);
+    // Embedded buttons must not send Space or Enter to the document editor.
+    document.addEventListener("keydown", event => {
+        const target = event.target as HTMLElement;
+        if (target.matches?.(".scribli-canvas__drag-handle, .scribli-canvas__resize")) {
+            event.stopPropagation();
+            if (event.key !== "Tab") {
+                event.preventDefault();
+                target.dispatchEvent(new CustomEvent("canvas-key", {detail: event}));
+            }
+            return;
+        }
+        if (event.key === "Escape" && target.closest?.(".scribli-canvas")) {
+            const surface = target.closest<HTMLElement>(".scribli-canvas");
+            if (canvasState(surface).connectFromID !== undefined) {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelConnection(surface);
+                return;
+            }
+        }
+        if (!target.matches?.(".scribli-canvas button[data-type^='canvas-']") || event.isComposing) return;
+        if (event.key === "Tab") {
+            event.stopPropagation();
+        } else if (event.key === " " || event.key === "Enter") {
+            event.stopPropagation();
+            event.preventDefault();
+            if (!event.repeat) target.click();
+        }
+    }, true);
+    document.addEventListener("keyup", event => {
+        if ((event.target as HTMLElement).matches?.(".scribli-canvas button[data-type^='canvas-'], .scribli-canvas__drag-handle, .scribli-canvas__resize")) {
+            event.stopPropagation();
+        }
+    }, true);
     document.addEventListener("pointerdown", handleToolbarEvent, true);
     document.addEventListener("click", handleToolbarEvent, true);
     document.addEventListener("pointerdown", handleNodeClick, true);
@@ -585,8 +672,14 @@ const handleCanvasCommand = async (surfaceElement: HTMLElement, canvas: ICanvasP
             await linkCanvasRecord(surfaceElement, canvas, id, blockElement);
             return;
         case "canvas-connect":
-            state.connectFromID = state.connectFromID ? undefined : "";
-            renderCanvasSurface(surfaceElement, canvas, id, blockElement);
+            if (!canEditCanvasColors(blockElement)) return;
+            state.connectFromID = state.connectFromID === undefined ? "" : undefined;
+            target.classList.toggle("scribli-canvas__toolbar-button--active", state.connectFromID !== undefined);
+            target.setAttribute("aria-pressed", String(state.connectFromID !== undefined));
+            surfaceElement.querySelector(".scribli-canvas__node--connecting")?.classList.remove("scribli-canvas__node--connecting");
+            if (target === document.activeElement && state.connectFromID !== undefined) {
+                surfaceElement.querySelector<HTMLElement>(".scribli-canvas__drag-handle")?.focus();
+            }
             return;
         case "canvas-duplicate":
             await duplicateSelectedNode(surfaceElement, canvas, id, blockElement);
@@ -608,19 +701,19 @@ const handleCanvasCommand = async (surfaceElement: HTMLElement, canvas: ICanvasP
             exportCanvas(id, canvas);
             return;
         case "canvas-zoom-in":
-            state.scale = clampScale(state.scale + 0.1);
-            renderCanvasSurface(surfaceElement, canvas, id, blockElement);
-            return;
         case "canvas-zoom-out":
-            state.scale = clampScale(state.scale - 0.1);
-            renderCanvasSurface(surfaceElement, canvas, id, blockElement);
+        case "canvas-reset-view": {
+            if (type === "canvas-reset-view") {
+                state.scale = 1;
+                state.panX = state.panY = 0;
+            } else {
+                state.scale = clampScale(state.scale + (type === "canvas-zoom-in" ? 0.1 : -0.1));
+            }
+            const stage = surfaceElement.querySelector<HTMLElement>(".scribli-canvas__stage");
+            stage.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
+            surfaceElement.querySelector(".scribli-canvas__zoom").textContent = `${Math.round(state.scale * 100)}%`;
             return;
-        case "canvas-reset-view":
-            state.scale = 1;
-            state.panX = 0;
-            state.panY = 0;
-            renderCanvasSurface(surfaceElement, canvas, id, blockElement);
-            return;
+        }
     }
 };
 
@@ -991,70 +1084,114 @@ const duplicateSelectedNode = async (surfaceElement: HTMLElement, canvas: ICanva
     await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
 };
 
-const finishActiveTextNodeEdit = async (surfaceElement: HTMLElement) => {
-    const activeElement = document.activeElement as HTMLElement | null;
-    const editorElement = activeElement?.closest('[data-type="canvas-inline-text-editor"]') as InlineTextEditorElement | null;
-    if (!editorElement || !surfaceElement.contains(editorElement)) {
-        return;
-    }
-    if (!editorElement?.scribliFinishTextEdit) {
-        return;
-    }
-    await editorElement.scribliFinishTextEdit(true);
-};
-
 const wireCanvasTextEditing = (surfaceElement: HTMLElement, canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement) => {
-    surfaceElement.querySelectorAll('[data-type="canvas-inline-text-editor"]').forEach((editorElement: InlineTextEditorElement) => {
+    const editors = surfaceElement.querySelectorAll<InlineTextEditorElement>('[data-type="canvas-inline-text-editor"]');
+    let saving: InlineTextEditorElement;
+    let destination: InlineTextEditorElement;
+    editors.forEach(editorElement => {
         const nodeID = editorElement.dataset.nodeId || "";
-        let finishPromise: Promise<void> | undefined;
-        const finish = async (save: boolean) => {
-            if (finishPromise) {
-                return finishPromise;
-            }
+        const original = canvas.nodes.find(node => node.id === nodeID);
+        let finishPromise: Promise<boolean>;
+        let rejected = false;
+        const finish = async (save: boolean, explicit = false) => {
+            if (finishPromise) return finishPromise;
+            if (!id || !editorElement.isConnected) return false;
+            if (save && editorElement.value === editorElement.defaultValue) return true;
+            if (save && (rejected && !explicit || !canEditCanvasColors(blockElement))) return false;
+            const text = editorElement.value;
+            saving = editorElement;
+            destination = document.activeElement === editorElement ? editorElement : undefined;
+            editorElement.setAttribute("aria-busy", "true");
+            editors.forEach(item => item.readOnly = true);
             finishPromise = (async () => {
-                if (!id) {
-                    return;
+                const latest = await loadStoredCanvas(id, canvas, blockElement);
+                if (!editorElement.isConnected) return false;
+                const node = latest.nodes.find(item => item.id === nodeID);
+                if (!save || node && (node.text || "") === text) {
+                    renderCanvasSurface(surfaceElement, latest, id, blockElement);
+                    return true;
                 }
-                const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
-                if (!save) {
-                    renderCanvasSurface(surfaceElement, latestCanvas, id, blockElement);
-                    return;
+                if (!canEditCanvasColors(blockElement)) throw new Error(window.scribli.languages.canvasTextPending);
+                if (!node || !original || (node.text || "") !== (original.text || "") ||
+                    node.type !== original.type || node.scribli?.kind !== original.scribli?.kind ||
+                    node.scribli?.label !== original.scribli?.label) {
+                    throw new Error(window.scribli.languages.canvasTextConflict);
                 }
-                const latestNode = (latestCanvas.nodes || []).find((item) => item.id === nodeID);
-                if (!latestNode || editorElement.value === (latestNode.text || "")) {
-                    return;
+                const previous = cloneCanvas(latest);
+                node.text = text;
+                if (node.scribli?.kind === "text") node.scribli.label = firstLine(text);
+                const saved = await persistCanvas(surfaceElement, latest, id, blockElement, previous);
+                if (!saved && !surfaceElement.querySelector('[role="alert"]')) throw new Error(window.scribli.languages.canvasTextPending);
+                return saved;
+            })().catch(error => {
+                if (editorElement.isConnected) showCanvasError(surfaceElement, error.message || window.scribli.languages.canvasLoadFailed);
+                return false;
+            }).then(saved => {
+                rejected = !saved;
+                if (!saved && editorElement.isConnected) {
+                    editorElement.setAttribute("aria-invalid", "true");
+                    const alert = surfaceElement.querySelector('[role="alert"]');
+                    if (alert) {
+                        const retry = document.createElement("button");
+                        retry.className = "b3-button b3-button--outline";
+                        retry.textContent = window.scribli.languages.retry;
+                        retry.onclick = () => { void finish(true, true); };
+                        alert.append(" ", retry);
+                    }
                 }
-                const previous = cloneCanvas(latestCanvas);
-                latestNode.text = editorElement.value;
-                if (latestNode.scribli?.kind === "text") {
-                    latestNode.scribli.label = firstLine(editorElement.value);
+                if (destination && document.activeElement === document.body) {
+                    const target = surfaceElement.querySelector<HTMLTextAreaElement>(`.scribli-canvas__text-inline[data-node-id="${CSS.escape(destination.dataset.nodeId)}"]`);
+                    target?.focus();
+                    if (target?.value === destination.value) target.setSelectionRange(destination.selectionStart, destination.selectionEnd);
+                } else if (!saved && destination && destination === document.activeElement) {
+                    editorElement.focus();
                 }
-                await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
-            })();
+                return saved;
+            }).finally(() => {
+                finishPromise = undefined;
+                saving = undefined;
+                destination = undefined;
+                editorElement.removeAttribute("aria-busy");
+                if (editorElement.isConnected) syncCanvasLock(surfaceElement);
+            });
             return finishPromise;
         };
         editorElement.scribliFinishTextEdit = finish;
+        editorElement.addEventListener("input", () => {
+            rejected = false;
+            editorElement.removeAttribute("aria-invalid");
+            surfaceElement.querySelector('[role="alert"]')?.remove();
+        });
+        editorElement.addEventListener("focus", () => {
+            if (saving) {
+                destination = editorElement;
+                return;
+            }
+            const pending = pendingText(surfaceElement);
+            if (pending && pending !== editorElement) pending.focus();
+        });
         ["keydown", "keyup", "beforeinput", "input", "compositionstart", "compositionend", "paste", "pointerdown", "mousedown", "click"].forEach((eventName) => {
             editorElement.addEventListener(eventName, (event) => {
                 event.stopPropagation();
-                if (eventName === "pointerdown" || eventName === "mousedown" || eventName === "click") {
-                    window.setTimeout(() => {
-                        editorElement.focus();
-                    });
-                }
             });
         });
         editorElement.addEventListener("keydown", (event) => {
+            if (event.isComposing) return;
             if (event.key === "Escape") {
                 event.preventDefault();
-                finish(false);
+                if (!event.repeat) void finish(false);
             } else if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
                 event.preventDefault();
-                editorElement.blur();
+                if (!event.repeat) void finish(true, true);
             }
         });
-        editorElement.addEventListener("blur", () => {
-            finish(true);
+        editorElement.addEventListener("blur", event => {
+            if (saving) {
+                // Chromium fires blur before detaching a focused card on redraw.
+                if (destination === editorElement && event.relatedTarget) destination = undefined;
+                return;
+            }
+            void finish(true);
         });
     });
 };
@@ -1178,9 +1315,16 @@ const undoCanvas = async (surfaceElement: HTMLElement, id: string, blockElement?
 };
 
 const persistCanvas = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, id: string, blockElement: HTMLElement | undefined, previous?: ICanvasPayload, pushHistory = true) => {
+    if (!canEditCanvasColors(blockElement)) return false;
     canvas = normalizeCanvasPayload(canvas);
     const revision = canvasRevisions.get(previous || canvasRuntime.get(surfaceElement)?.canvas);
-    const response = await canvasCall(blockElement, {action: "update", id, canvas, revision});
+    let response: Awaited<ReturnType<typeof canvasCall>>;
+    try {
+        response = await canvasCall(blockElement, {action: "update", id, canvas, revision});
+    } catch (error) {
+        showCanvasError(surfaceElement, error.message || lang("canvasConflict", "Canvas changed; reload before saving"));
+        return false;
+    }
     if (response.code === 0 && !response.data?.isError) {
         if (pushHistory && previous) {
             pushCanvasHistory(surfaceElement, previous);
@@ -1209,41 +1353,49 @@ const pushCanvasHistory = (surfaceElement: HTMLElement, canvas: ICanvasPayload) 
     }
 };
 
-const wireCanvasActions = (surfaceElement: HTMLElement) => {
-    surfaceElement.querySelectorAll('[data-type="canvas-open-node"]').forEach((buttonElement: HTMLElement) => {
-        buttonElement.addEventListener("pointerdown", (event) => {
-            event.stopPropagation();
-        });
-        buttonElement.addEventListener("click", async (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            await openCanvasNode(buttonElement);
-        });
-    });
+const cancelConnection = (surface: HTMLElement) => {
+    canvasState(surface).connectFromID = undefined;
+    const button = surface.querySelector('[data-type="canvas-connect"]');
+    button?.classList.remove("scribli-canvas__toolbar-button--active");
+    button?.setAttribute("aria-pressed", "false");
+    surface.querySelector(".scribli-canvas__node--connecting")?.classList.remove("scribli-canvas__node--connecting");
 };
 
 const connectNode = async (surfaceElement: HTMLElement, canvas: ICanvasPayload, id: string, blockElement: HTMLElement | undefined, nodeID: string) => {
+    if (!canEditCanvasColors(blockElement) || surfaceElement.hasAttribute("aria-busy")) return;
     const state = canvasState(surfaceElement);
     if (!state.connectFromID) {
         state.connectFromID = nodeID;
         state.selectedNodeID = nodeID;
-        renderCanvasSurface(surfaceElement, canvas, id, blockElement);
+        updateCanvasNodeSelection(surfaceElement, nodeID);
+        surfaceElement.querySelector(`.scribli-canvas__node[data-node-id="${CSS.escape(nodeID)}"]`)?.classList.add("scribli-canvas__node--connecting");
         return;
     }
     if (state.connectFromID === nodeID) {
-        state.connectFromID = undefined;
-        renderCanvasSurface(surfaceElement, canvas, id, blockElement);
+        cancelConnection(surfaceElement);
         return;
     }
-    const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
-    const previous = cloneCanvas(latestCanvas);
+    const from = state.connectFromID;
+    const latestCanvas = cloneCanvas(canvas);
     latestCanvas.edges = (latestCanvas.edges || []).concat({
         id: Lute.NewNodeID(),
         fromNode: state.connectFromID,
         toNode: nodeID,
     });
-    state.connectFromID = undefined;
-    await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
+    cancelConnection(surfaceElement);
+    surfaceElement.setAttribute("aria-busy", "true");
+    try {
+        const saved = await persistCanvas(surfaceElement, latestCanvas, id, blockElement, canvas);
+        if (!saved && canEditCanvasColors(blockElement) && canvasRuntime.get(surfaceElement)?.canvas === canvas) {
+            state.connectFromID = from;
+            const button = surfaceElement.querySelector('[data-type="canvas-connect"]');
+            button?.setAttribute("aria-pressed", "true");
+            button?.classList.add("scribli-canvas__toolbar-button--active");
+            surfaceElement.querySelector(`.scribli-canvas__node[data-node-id="${CSS.escape(from)}"]`)?.classList.add("scribli-canvas__node--connecting");
+        }
+    } finally {
+        surfaceElement.removeAttribute("aria-busy");
+    }
 };
 
 const openCanvasNode = async (buttonElement: HTMLElement) => {
@@ -1307,6 +1459,12 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
             m.element.style.top = `${m.y + active.dy}px`;
         }
     };
+    const cancelDrag = (event: KeyboardEvent) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        void handleDragUp(event);
+    };
     const handleDragUp = async (event: Event) => {
         if (!active) {
             return;
@@ -1318,9 +1476,10 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
         document.removeEventListener("mousemove", handleDragMove, true);
         document.removeEventListener("mouseup", handleDragUp, true);
         document.removeEventListener("pointercancel", handleDragUp, true);
+        document.removeEventListener("keydown", cancelDrag, true);
         if (!dx && !dy) return;
         try {
-            if (id && event.type !== "pointercancel" && canvasRuntime.get(surfaceElement)?.canvas === canvas &&
+            if (id && (event.type === "pointerup" || event.type === "mouseup") && canvasRuntime.get(surfaceElement)?.canvas === canvas &&
                 canEditCanvasColors(blockElement) && (drafts.has(blockElement) || canvasRevisions.has(canvas))) {
                 const next = cloneCanvas(canvas);
                 for (const m of members) {
@@ -1337,39 +1496,105 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
             }
         }
     };
+    const handles = Array.from(surfaceElement.querySelectorAll<HTMLElement>(".scribli-canvas__drag-handle"));
     surfaceElement.querySelectorAll(".scribli-canvas__node").forEach((nodeElement: HTMLElement) => {
         const dragHandle = nodeElement.querySelector(".scribli-canvas__drag-handle") as HTMLElement;
         if (!dragHandle) {
             return;
         }
-        const startDrag = (event: PointerEvent | MouseEvent) => {
-            if (active || event.button !== 0 || !canEditCanvasColors(blockElement)) {
-                return;
-            }
-            const node = (canvas.nodes || []).find((item) => item.id === nodeElement.dataset.nodeId);
-            if (!node) {
-                return;
-            }
-            event.preventDefault();
-            event.stopPropagation();
-            if ("pointerId" in event) {
-                nodeElement.setPointerCapture(event.pointerId);
-            }
+        const node = canvas.nodes.find(item => item.id === nodeElement.dataset.nodeId);
+        if (!node) return;
+        const movable = (alone: boolean) => {
             // JSON Canvas groups have no membership list. Freeze containment at drag start.
             const group = bounds(node);
             const members: Member[] = [];
             canvas.nodes.forEach((candidate, index) => {
                 const {x, y, w, h} = bounds(candidate);
-                if (candidate !== node && (node.type !== "group" || event.altKey || x < group.x || y < group.y ||
+                if (candidate !== node && (node.type !== "group" || alone || x < group.x || y < group.y ||
                     x + w > group.x + group.w || y + h > group.y + group.h)) return;
                 const element = cards.get(candidate.id);
                 if (element) members.push({element, index, x, y});
             });
-            active = {members, startX: event.clientX, startY: event.clientY, dx: 0, dy: 0};
+            return members;
+        };
+        let draft: {members: Member[], dx: number, dy: number};
+        const discard = () => {
+            draft?.members.forEach(m => {
+                m.element.style.left = `${m.x}px`;
+                m.element.style.top = `${m.y}px`;
+            });
+            draft = undefined;
+            dragHandle.removeAttribute("aria-pressed");
+        };
+        dragHandle.addEventListener("blur", discard);
+        dragHandle.addEventListener("canvas-discard", discard);
+        dragHandle.addEventListener("canvas-key", async (command: CustomEvent<KeyboardEvent>) => {
+            const event = command.detail;
+            if (!id || active || pendingText(surfaceElement) || surfaceElement.hasAttribute("aria-busy")) return;
+            const state = canvasState(surfaceElement);
+            if (event.key === "Escape") {
+                discard();
+                cancelConnection(surfaceElement);
+                return;
+            }
+            if (!canEditCanvasColors(blockElement)) {
+                discard();
+                return;
+            }
+            const dx = Number(event.key === "ArrowRight") - Number(event.key === "ArrowLeft");
+            const dy = Number(event.key === "ArrowDown") - Number(event.key === "ArrowUp");
+            if (dx || dy) {
+                if (state.connectFromID !== undefined || event.ctrlKey) {
+                    handles[(handles.indexOf(dragHandle) + dx + dy + handles.length) % handles.length].focus();
+                    return;
+                }
+                draft ||= {members: movable(event.altKey), dx: 0, dy: 0};
+                draft.dx += dx * (event.shiftKey ? 10 : 1);
+                draft.dy += dy * (event.shiftKey ? 10 : 1);
+                dragHandle.setAttribute("aria-pressed", "true");
+                draft.members.forEach(m => {
+                    m.element.style.left = `${m.x + draft.dx}px`;
+                    m.element.style.top = `${m.y + draft.dy}px`;
+                });
+                return;
+            }
+            if (event.repeat || !["Enter", " "].includes(event.key)) return;
+            if (state.connectFromID !== undefined) {
+                await connectNode(surfaceElement, canvas, id, blockElement, node.id);
+            } else {
+                state.selectedNodeID = node.id;
+                updateCanvasNodeSelection(surfaceElement, node.id);
+                if (!draft || (!draft.dx && !draft.dy)) return discard();
+                const next = cloneCanvas(canvas);
+                for (const m of draft.members) {
+                    next.nodes[m.index].x = m.x + draft.dx;
+                    next.nodes[m.index].y = m.y + draft.dy;
+                }
+                discard();
+                surfaceElement.setAttribute("aria-busy", "true");
+                try {
+                    await persistCanvas(surfaceElement, next, id, blockElement, canvas);
+                } finally {
+                    surfaceElement.removeAttribute("aria-busy");
+                }
+            }
+            if (!dragHandle.isConnected && document.activeElement === document.body) {
+                surfaceElement.querySelector<HTMLElement>(`.scribli-canvas__node[data-node-id="${CSS.escape(node.id)}"] .scribli-canvas__drag-handle`)?.focus();
+            }
+        });
+        const startDrag = (event: PointerEvent | MouseEvent) => {
+            if (active || event.button !== 0 || pendingText(surfaceElement) || !canEditCanvasColors(blockElement) || surfaceElement.hasAttribute("aria-busy") ||
+                canvasState(surfaceElement).connectFromID !== undefined) return;
+            discard();
+            event.preventDefault();
+            event.stopPropagation();
+            if ("pointerId" in event) nodeElement.setPointerCapture(event.pointerId);
+            active = {members: movable(event.altKey), startX: event.clientX, startY: event.clientY, dx: 0, dy: 0};
             canvasState(surfaceElement).selectedNodeID = node.id;
             document.addEventListener("pointermove", handleDragMove, true);
             document.addEventListener("pointerup", handleDragUp, true);
             document.addEventListener("pointercancel", handleDragUp, true);
+            document.addEventListener("keydown", cancelDrag, true);
             document.addEventListener("mousemove", handleDragMove, true);
             document.addEventListener("mouseup", handleDragUp, true);
         };
@@ -1379,7 +1604,7 @@ const wireCanvasDragging = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
 };
 
 const wireCanvasResizing = (surfaceElement: HTMLElement, canvas: ICanvasPayload, id?: string, blockElement?: HTMLElement) => {
-    let active: { element: HTMLElement, node: ICanvasNode, startX: number, startY: number, width: number, height: number, previous: ICanvasPayload } | undefined;
+    let active: { element: HTMLElement, node: ICanvasNode, startX: number, startY: number, width: number, height: number, next: ICanvasPayload } | undefined;
     const handleResizeMove = (event: PointerEvent) => {
         if (!active) {
             return;
@@ -1393,33 +1618,87 @@ const wireCanvasResizing = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
         nodeElement.style.width = `${width}px`;
         nodeElement.style.height = `${height}px`;
     };
-    const handleResizeUp = async () => {
+    const cancelResize = (event: KeyboardEvent) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        void handleResizeUp(event);
+    };
+    const handleResizeUp = async (event: Event) => {
         if (!active) {
             return;
         }
-        const resizedNodeID = active.node.id;
-        const nextWidth = active.node.width;
-        const nextHeight = active.node.height;
-        const previous = active.previous;
+        const {element, node, width, height, next} = active;
         active = undefined;
         document.removeEventListener("pointermove", handleResizeMove, true);
         document.removeEventListener("pointerup", handleResizeUp, true);
-        if (id) {
-            const latestCanvas = await loadStoredCanvas(id, canvas, blockElement);
-            const latestNode = (latestCanvas.nodes || []).find((node) => node.id === resizedNodeID);
-            if (latestNode) {
-                latestNode.width = nextWidth;
-                latestNode.height = nextHeight;
-                await persistCanvas(surfaceElement, latestCanvas, id, blockElement, previous);
-            }
+        document.removeEventListener("pointercancel", handleResizeUp, true);
+        document.removeEventListener("keydown", cancelResize, true);
+        const card = element.closest<HTMLElement>(".scribli-canvas__node");
+        card.style.width = `${width}px`;
+        card.style.height = `${height}px`;
+        if (id && event.type === "pointerup" && element.isConnected && canEditCanvasColors(blockElement) &&
+            (numberValue(node.width, width) !== width || numberValue(node.height, height) !== height)) {
+            await persistCanvas(surfaceElement, next, id, blockElement, canvas);
         }
     };
     surfaceElement.querySelectorAll(".scribli-canvas__resize").forEach((resizeElement: HTMLElement) => {
+        const card = resizeElement.closest<HTMLElement>(".scribli-canvas__node");
+        const index = canvas.nodes.findIndex(node => node.id === card.dataset.nodeId);
+        if (index < 0) return;
+        const width = numberValue(canvas.nodes[index].width, DEFAULT_NODE_WIDTH);
+        const height = numberValue(canvas.nodes[index].height, DEFAULT_NODE_HEIGHT);
+        let w = width;
+        let h = height;
+        const discard = () => {
+            w = width;
+            h = height;
+            card.style.width = `${width}px`;
+            card.style.height = `${height}px`;
+            resizeElement.removeAttribute("aria-pressed");
+        };
+        resizeElement.addEventListener("blur", discard);
+        resizeElement.addEventListener("canvas-discard", discard);
+        resizeElement.addEventListener("canvas-key", async (command: CustomEvent<KeyboardEvent>) => {
+            const event = command.detail;
+            if (event.key === "Escape") {
+                cancelConnection(surfaceElement);
+                discard();
+                return;
+            }
+            if (!id || active || pendingText(surfaceElement) || !canEditCanvasColors(blockElement) || surfaceElement.hasAttribute("aria-busy")) return;
+            const step = event.shiftKey ? 10 : 1;
+            if (event.key.startsWith("Arrow")) {
+                if (event.key === "ArrowRight" || event.key === "ArrowLeft") w = Math.max(MIN_NODE_WIDTH, w + (event.key === "ArrowRight" ? step : -step));
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") h = Math.max(MIN_NODE_HEIGHT, h + (event.key === "ArrowDown" ? step : -step));
+                card.style.width = `${w}px`;
+                card.style.height = `${h}px`;
+                resizeElement.setAttribute("aria-pressed", "true");
+                return;
+            }
+            if (event.repeat || !["Enter", " "].includes(event.key)) return;
+            if (w === width && h === height) return discard();
+            const next = cloneCanvas(canvas);
+            next.nodes[index].width = w;
+            next.nodes[index].height = h;
+            discard();
+            surfaceElement.setAttribute("aria-busy", "true");
+            try {
+                await persistCanvas(surfaceElement, next, id, blockElement, canvas);
+            } finally {
+                surfaceElement.removeAttribute("aria-busy");
+            }
+            if (!resizeElement.isConnected && document.activeElement === document.body) {
+                surfaceElement.querySelector<HTMLElement>(`.scribli-canvas__node[data-node-id="${CSS.escape(card.dataset.nodeId)}"] .scribli-canvas__resize`)?.focus();
+            }
+        });
         resizeElement.addEventListener("pointerdown", (event: PointerEvent) => {
             event.preventDefault();
             event.stopPropagation();
+            if (active || event.button !== 0 || pendingText(surfaceElement) || !canEditCanvasColors(blockElement) || surfaceElement.hasAttribute("aria-busy")) return;
             const nodeElement = resizeElement.closest(".scribli-canvas__node") as HTMLElement;
-            const node = (canvas.nodes || []).find((item) => item.id === nodeElement?.dataset.nodeId);
+            const next = cloneCanvas(canvas);
+            const node = next.nodes.find((item) => item.id === nodeElement?.dataset.nodeId);
             if (!node) {
                 return;
             }
@@ -1431,25 +1710,13 @@ const wireCanvasResizing = (surfaceElement: HTMLElement, canvas: ICanvasPayload,
                 startY: event.clientY,
                 width: numberValue(node.width, DEFAULT_NODE_WIDTH),
                 height: numberValue(node.height, DEFAULT_NODE_HEIGHT),
-                previous: cloneCanvas(canvas),
+                next,
             };
             document.addEventListener("pointermove", handleResizeMove, true);
             document.addEventListener("pointerup", handleResizeUp, true);
+            document.addEventListener("pointercancel", handleResizeUp, true);
+            document.addEventListener("keydown", cancelResize, true);
         });
-        resizeElement.addEventListener("pointermove", (event: PointerEvent) => {
-            if (!active || active.element !== resizeElement) {
-                return;
-            }
-            const scale = canvasState(surfaceElement).scale;
-            const width = Math.max(MIN_NODE_WIDTH, active.width + (event.clientX - active.startX) / scale);
-            const height = Math.max(MIN_NODE_HEIGHT, active.height + (event.clientY - active.startY) / scale);
-            active.node.width = width;
-            active.node.height = height;
-            const nodeElement = resizeElement.closest(".scribli-canvas__node") as HTMLElement;
-            nodeElement.style.width = `${width}px`;
-            nodeElement.style.height = `${height}px`;
-        });
-        resizeElement.addEventListener("pointerup", handleResizeUp);
     });
 };
 
@@ -1459,8 +1726,41 @@ const wireCanvasPanning = (surfaceElement: HTMLElement, canvas: ICanvasPayload, 
         return;
     }
     let active: { startX: number, startY: number, panX: number, panY: number } | undefined;
+    // Keep keyboard navigation in the same coordinate system as pointer panning.
+    const reveal = (target: HTMLElement) => {
+        const card = target.closest<HTMLElement>(".scribli-canvas__node");
+        if (!card || !target.matches(":focus-visible, .scribli-canvas__drag-handle, .scribli-canvas__resize")) return;
+        const frame = viewport.getBoundingClientRect();
+        if (!frame.width) return;
+        const rect = card.getBoundingClientRect();
+        const handle = target.getBoundingClientRect();
+        const align = (start: number, end: number, low: number, high: number, far: boolean) => {
+            if (end - start > high - low - 8) return far ? high - 4 - end : low + 4 - start;
+            return Math.max(low + 4 - start, Math.min(0, high - 4 - end));
+        };
+        const state = canvasState(surfaceElement);
+        state.panX += align(rect.left, rect.right, frame.left, frame.right, handle.left > rect.left + rect.width / 2);
+        const toast = document.querySelector("#message .b3-snackbar")?.getBoundingClientRect();
+        const bottom = toast?.width && toast.left < frame.right && toast.right > frame.left &&
+            toast.top - frame.top >= rect.height + 8 ? Math.min(frame.bottom, toast.top - 4) : frame.bottom;
+        state.panY += align(rect.top, rect.bottom, frame.top, bottom, handle.top > rect.top + rect.height / 2);
+        viewport.querySelector<HTMLElement>(".scribli-canvas__stage").style.transform =
+            `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
+    };
+    viewport.addEventListener("focusin", event => {
+        const target = event.target as HTMLElement;
+        reveal(target);
+        // Chromium can scroll the focused control after focusin, and a dock
+        // transition can change the available width while it stays focused.
+        const observer = new ResizeObserver(() => {
+            if (!target.isConnected || target !== document.activeElement) observer.disconnect();
+            else reveal(target);
+        });
+        observer.observe(viewport);
+        target.addEventListener("blur", () => observer.disconnect(), {once: true});
+    });
     viewport.addEventListener("pointerdown", (event: PointerEvent) => {
-        if ((event.target as HTMLElement).closest(".scribli-canvas__node, .scribli-canvas__toolbar, .scribli-canvas__panel, .scribli-canvas__empty")) {
+        if (pendingText(surfaceElement) || (event.target as HTMLElement).closest(".scribli-canvas__node, .scribli-canvas__toolbar, .scribli-canvas__panel, .scribli-canvas__empty")) {
             return;
         }
         active = {
@@ -1633,9 +1933,9 @@ const nodeHTML = (node: ICanvasNode, state: ICanvasViewState, editable: boolean,
     const connectClass = state.connectFromID === node.id ? " scribli-canvas__node--connecting" : "";
     const color = canvasColor(node.color);
     return `<div class="scribli-canvas__node${selectedClass}${connectClass}${color ? " scribli-canvas__node--colored" : ""}" data-node-id="${escapeAttr(node.id)}" data-kind="${escapeAttr(kind)}" data-ref-id="${escapeAttr(node.scribli?.refID || "")}" data-query="${escapeAttr(node.scribli?.query || "")}" data-asset-path="${escapeAttr(node.file || node.scribli?.assetPath || "")}" data-database-id="${escapeAttr(node.scribli?.databaseID || "")}" style="left:${numberValue(node.x, 0)}px;top:${numberValue(node.y, 0)}px;width:${numberValue(node.width, DEFAULT_NODE_WIDTH)}px;height:${numberValue(node.height, DEFAULT_NODE_HEIGHT)}px;${color ? `--scribli-canvas-color:${color}` : ""}">
-    <div class="scribli-canvas__node-title" contenteditable="false"><div class="scribli-canvas__drag-handle" aria-label="${escapeAttr(lang("drag", "Drag"))}"><svg><use xlink:href="#iconDrag"></use></svg></div><span>${escapeHtml(title)}</span>${nodeActionHTML(node, kind, records)}${editable ? nodeButton("canvas-node-color", "iconPaintBucket", lang("canvasNodeColor", "Card color")) : ""}${nodeButton("canvas-node-duplicate", "iconCopy", lang("duplicate", "Duplicate"))}${nodeButton("canvas-node-delete", "iconTrashcan", lang("delete", "Delete"))}</div>
+    <div class="scribli-canvas__node-title" contenteditable="false"><div class="scribli-canvas__drag-handle" role="button" tabindex="0" aria-label="${escapeAttr(window.scribli.languages.move + ": " + title)}" title="${escapeAttr(window.scribli.languages.canvasMoveKeys)}"><svg><use xlink:href="#iconDrag"></use></svg></div><span>${escapeHtml(title)}</span>${nodeActionHTML(node, kind, records)}${editable ? nodeButton("canvas-node-color", "iconPaintBucket", lang("canvasNodeColor", "Card color")) : ""}${nodeButton("canvas-node-duplicate", "iconCopy", lang("duplicate", "Duplicate"))}${nodeButton("canvas-node-delete", "iconTrashcan", lang("delete", "Delete"))}</div>
     <div class="scribli-canvas__node-body" contenteditable="false">${body}</div>
-    <div class="scribli-canvas__resize" contenteditable="false"></div>
+    <div class="scribli-canvas__resize" contenteditable="false" role="button" tabindex="0" aria-label="${escapeAttr(window.scribli.languages.canvasResize + ": " + title)}" title="${escapeAttr(window.scribli.languages.canvasResizeKeys)}"></div>
 </div>`;
 };
 

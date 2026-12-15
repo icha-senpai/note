@@ -13,7 +13,8 @@ interface Receipt {group?: boolean; name: string; document: string; database: st
     profile?: string; headers?: string[]; columns?: Column[]; generateTitles?: boolean}
 interface Result {revision: string; objects?: Array<{id: string; title: string; unavailable?: boolean}>; total?: number;
     database?: {fields: Array<Column & {id: string; scribliFormula?: string}>};
-    batch?: {plan: string; changes: Array<{itemID: string}>}; kit: {history?: Receipt[]; import: Summary; plan: string; parentPath?: string; document: string; warnings?: string[]}}
+    batch?: {plan: string; changes: Array<{itemID: string}>}; kit: {history?: Receipt[]; rolledBackGroups?: string[];
+        impact: Array<{name: string; records: number}>; import: Summary; plan: string; parentPath?: string; document: string; warnings?: string[]}}
 
 const add = <K extends keyof HTMLElementTagNameMap>(host: HTMLElement, tag: K, text = "", className = "") => {
     const el = document.createElement(tag);
@@ -211,19 +212,30 @@ export const openTableImport = (box: string, parent = "", initial?: File) => {
         finally {root.inert = false;}
     };
     const button = (host: HTMLElement, title: string, run: () => Promise<void>) => {
-        add(host, "button", title, "b3-button").onclick = () => work(run);
+        const control = add(host, "button", title, "b3-button");
+        control.onclick = () => work(run);
+        return control;
     };
     const settings = add(root, "div", "", "database-report__controls");
     const history = add(root, "details");
     add(history, "summary", lang.importHistory);
     const ledger = add(history, "div");
-    const receipts = async () => (await request("preview_kit", {kit: {importHistory: true}})).kit.history || [];
-    history.ontoggle = () => {
-        if (!history.open) return;
-        void work(async () => {
-            ledger.replaceChildren();
-            const records = await receipts();
+    const readHistory = async () => (await request("preview_kit", {kit: {importHistory: true}})).kit;
+    const receipts = async () => (await readHistory()).history || [];
+    const loadHistory = async () => {
+        ledger.replaceChildren();
+        try {
+            const result = await readHistory();
+            const records = result.history || [];
+            const rolledBack = new Set(result.rolledBackGroups);
             if (!records.length) add(ledger, "p", lang.importEmpty);
+            const detail = document.createElement("div");
+            detail.setAttribute("role", "status");
+            const groupControls = new Map<string, HTMLButtonElement[]>();
+            const markComplete = (control: HTMLButtonElement) => {
+                control.disabled = true;
+                add(control.parentElement, "p", lang.importRolledBack).setAttribute("role", "status");
+            };
             for (const r of records) {
                 const section = add(ledger, "section");
                 add(section, "strong", `${r.name} / ${r.rows} / ${new Date(r.time).toLocaleString()}`);
@@ -231,33 +243,56 @@ export const openTableImport = (box: string, parent = "", initial?: File) => {
                     dialog.destroy();
                     window.openFileByURL(`scribli://blocks/${r.document}?focus=1`);
                 });
-                const detail = add(section, "div");
-                button(section, lang.importRollback, async () => {
+                const reviewRollback = button(section, lang.importRollback, async () => {
                     detail.replaceChildren();
+                    section.append(detail);
+                    let apply: () => Promise<Result>;
                     if (r.group) {
                         const kit = {rollbackImport: r.document};
                         const res = await request("preview_kit", {kit});
-                        add(detail, "p", lang.importRollbackHint);
-                        for (const item of records.filter(item => item.document === r.document)) add(detail, "p", `${item.name}: ${item.rows}`);
-                        button(detail, lang.apply, async () => {
-                            await request("apply_kit", {kit, revision: res.revision, plan: res.kit.plan});
-                            detail.textContent = lang.importRolledBack;
-                        });
-                        button(detail, lang.cancel, async () => detail.replaceChildren());
-                        return;
+                        add(detail, "p", lang.importGroupRollbackHint);
+                        for (const item of res.kit.impact) add(detail, "p", `${item.name}: ${item.records}`);
+                        apply = () => request("apply_kit", {kit, revision: res.revision, plan: res.kit.plan});
+                    } else {
+                        const object = `database:${r.database}`;
+                        const batch = {revision: r.revision, undo: true};
+                        const res = await request("preview_cells", {object, batch});
+                        add(detail, "p", `${lang.importRollbackHint} (${new Set(res.batch.changes.map(c => c.itemID)).size})`);
+                        apply = () => request("apply_cells", {object, batch: {...batch, plan: res.batch.plan}});
                     }
-                    const object = `database:${r.database}`;
-                    const batch = {revision: r.revision, undo: true};
-                    const res = await request("preview_cells", {object, batch});
-                    add(detail, "p", `${lang.importRollbackHint} (${new Set(res.batch.changes.map(c => c.itemID)).size})`);
                     button(detail, lang.apply, async () => {
-                        await request("apply_cells", {object, batch: {...batch, plan: res.batch.plan}});
-                        detail.textContent = lang.importRolledBack;
+                        detail.replaceChildren();
+                        dialog.setCloseDisabled(true);
+                        status.textContent = lang.importRollbackPending;
+                        try {
+                            await apply();
+                            for (const control of groupControls.get(r.document) || [reviewRollback]) markComplete(control);
+                        } finally {
+                            dialog.setCloseDisabled(false);
+                            status.textContent = "";
+                        }
                     });
-                    button(detail, lang.cancel, async () => detail.replaceChildren());
+                    const cancel = add(detail, "button", lang.cancel, "b3-button b3-button--cancel");
+                    cancel.onclick = () => {
+                        detail.replaceChildren();
+                        reviewRollback.focus();
+                    };
                 });
+                if (r.group) {
+                    if (rolledBack.has(r.document)) markComplete(reviewRollback);
+                    const controls = groupControls.get(r.document) || [];
+                    controls.push(reviewRollback);
+                    groupControls.set(r.document, controls);
+                }
             }
-        });
+        } catch (error) {
+            button(ledger, lang.retry, loadHistory);
+            throw error;
+        }
+    };
+    history.ontoggle = () => {
+        if (history.open) void work(loadHistory);
+        else ledger.replaceChildren();
     };
     const title = add(add(settings, "label", getNotebookName(box)), "input", "", "b3-text-field fn__block");
     title.placeholder = lang.importName;

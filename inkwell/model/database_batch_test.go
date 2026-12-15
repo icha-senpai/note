@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -242,6 +243,117 @@ func TestBatchRecordClocks(t *testing.T) {
 	repeat, deltas, err := prepareDatabaseCells(out, got, changes)
 	if err != nil || len(deltas) != 0 || !bytes.Equal(repeat, out) {
 		t.Fatal("unchanged batch advanced clocks", err)
+	}
+}
+
+func TestNumericAndDateGroupBoundaries(t *testing.T) {
+	for _, invalid := range []*av.GroupRange{nil, {NumEnd: 1}, {NumEnd: 1, NumStep: -1}, {NumStart: 2, NumEnd: 1, NumStep: 1}, {NumEnd: 1e20, NumStep: 1}} {
+		if validGroupRange(invalid) {
+			t.Fatalf("accepted invalid range %+v", invalid)
+		}
+	}
+	r := &av.GroupRange{NumStart: -1, NumEnd: 1, NumStep: 0.1}
+	for n, want := range map[float64]string{-1: "-1 - -0.9", -0.1: "-0.1 - 0", 0.3: "0.3 - 0.4", 1: "0.9 - 1", 1.01: groupValueNotInRange} {
+		if got := numberGroupName(r, n); got != want {
+			t.Fatalf("group for %v: %q, want %q", n, got, want)
+		}
+	}
+	r.NumEnd = 0.35
+	if got := numberGroupName(r, 0.35); got != "0.3 - 0.35" {
+		t.Fatal(got)
+	}
+	today := time.Date(2021, 1, 1, 0, 0, 0, 0, time.Local)
+	if got := dateGroupName(av.GroupMethodDateWeek, today, today); got != "2020-W53" {
+		t.Fatal(got)
+	}
+	for day, want := range map[int]string{-31: "2020-12", -30: groupValueLast30Days, -7: groupValueLast7Days, -1: groupValueYesterday, 0: groupValueToday, 1: groupValueTomorrow, 7: groupValueNext7Days, 8: groupValueNext30Days, 30: groupValueNext30Days, 31: "2021-02"} {
+		if got := dateGroupName(av.GroupMethodDateRelative, today.AddDate(0, 0, day).Add(16*time.Hour), today); got != want {
+			t.Fatalf("day %d: %s, want %s", day, got, want)
+		}
+	}
+}
+
+func TestBatchSelectGroupMembership(t *testing.T) {
+	old := util.AttrViewLangs
+	util.AttrViewLangs = map[string]map[string]any{util.Lang: {"table": "Table", "gallery": "Gallery", "kanban": "Board"}}
+	t.Cleanup(func() { util.AttrViewLangs = old })
+	a, b, c := ast.NewNodeID(), ast.NewNodeID(), ast.NewNodeID()
+	key := &av.Key{ID: "tags", Type: av.KeyTypeMSelect, Options: []*av.SelectOption{{Name: "A"}, {Name: "B"}}}
+	db := &av.AttributeView{ID: ast.NewNodeID(), Spec: 5, KeyValues: []*av.KeyValues{
+		{Key: &av.Key{ID: "title", Type: av.KeyTypeBlock}, Values: []*av.Value{{BlockID: a}, {BlockID: b}, {BlockID: c}}},
+		{Key: key, Values: []*av.Value{
+			{BlockID: a, Type: key.Type, MSelect: []*av.ValueSelect{{Content: "A"}}},
+			{BlockID: b, Type: key.Type, MSelect: []*av.ValueSelect{{Content: "A"}}},
+			{BlockID: c, Type: key.Type, MSelect: []*av.ValueSelect{{Content: "A"}}},
+		}},
+	}}
+	for _, layout := range []av.LayoutType{av.LayoutTypeKanban, av.LayoutTypeGallery, av.LayoutTypeTable} {
+		group := &av.View{ID: ast.NewNodeID(), GroupFolded: true, GroupSort: 4, GroupItemIDs: []string{c, b, a},
+			GroupVal: &av.Value{Type: av.KeyTypeSelect, MSelect: []*av.ValueSelect{{Content: "A"}}}}
+		db.Views = append(db.Views, &av.View{ID: ast.NewNodeID(), LayoutType: layout, Group: &av.ViewGroup{Field: key.ID}, Groups: []*av.View{group}})
+	}
+	raw, _ := json.Marshal(db)
+	raw = bytes.ReplaceAll(raw, []byte(`"groupSort":4`), []byte(`"groupSort":4,"future":9007199254740993`))
+	next, _, err := prepareDatabaseCells(raw, db, []DatabaseCellChange{
+		{ItemID: a, KeyID: key.ID, Value: []any{"B", "A"}},
+		{ItemID: b, KeyID: key.ID, Clear: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got av.AttributeView
+	if err = json.Unmarshal(next, &got); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(next, []byte(`"future":9007199254740993`)) != 3 || len(got.Views) != 3 {
+		t.Fatal("lost view metadata")
+	}
+	for i, view := range got.Views {
+		if len(view.Groups) != 3 || view.Groups[0].ID != db.Views[i].Groups[0].ID || !view.Groups[0].GroupFolded || view.Groups[0].GroupSort != 4 {
+			t.Fatalf("lost group identity in %s", view.LayoutType)
+		}
+		for name, expected := range map[string][]string{"A": {c, a}, "B": {a}, groupValueDefault: {b}} {
+			group := view.GetGroupByGroupValue(name)
+			if group == nil || !slices.Equal(group.GroupItemIDs, expected) {
+				t.Fatalf("incorrect membership in %s / %s: %+v", view.LayoutType, name, group)
+			}
+		}
+	}
+}
+
+func TestStaleGroupProjectionPreservesSource(t *testing.T) {
+	key := &av.Key{ID: "status", Type: av.KeyTypeCheckbox}
+	column := &av.KeyValues{Key: key, Values: []*av.Value{
+		{BlockID: "b", Type: key.Type, Checkbox: &av.ValueCheckbox{Checked: true}},
+	}}
+	db := &av.AttributeView{KeyValues: []*av.KeyValues{
+		{Key: &av.Key{Type: av.KeyTypeBlock}, Values: []*av.Value{{BlockID: "a"}, {BlockID: "b"}, {BlockID: "c"}}}, column,
+	}}
+	view := &av.View{Group: &av.ViewGroup{Field: key.ID}, Groups: []*av.View{
+		{ID: "yes", GroupVal: column.Values[0], GroupItemIDs: []string{"a", "removed"}},
+		{ID: "no", GroupVal: &av.Value{Type: key.Type, Checkbox: &av.ValueCheckbox{}}, GroupItemIDs: []string{"c", "b", "c"}},
+	}}
+	before, _ := json.Marshal(view)
+	groups := reconcileValueGroups(db, view)
+	if len(groups) != 2 || !slices.Equal(groups[0].GroupItemIDs, []string{"b"}) || !slices.Equal(groups[1].GroupItemIDs, []string{"c", "a"}) {
+		t.Fatalf("stale membership: %+v", groups)
+	}
+	after, _ := json.Marshal(view)
+	if !bytes.Equal(before, after) {
+		t.Fatal("projection changed the source view")
+	}
+	view.Groups = groups
+	if reconcileValueGroups(db, view) != nil {
+		t.Fatal("repeated projection changed a consistent view")
+	}
+	old := util.AttrViewLangs
+	util.AttrViewLangs = map[string]map[string]any{util.Lang: {"table": "Table"}}
+	t.Cleanup(func() { util.AttrViewLangs = old })
+	view.ID, view.LayoutType = ast.NewNodeID(), av.LayoutTypeTable
+	view.Groups = groups[1:]
+	first, again := reconcileValueGroups(db, view), reconcileValueGroups(db, view)
+	if len(first) != 2 || len(again) != 2 || !ast.IsNodeIDPattern(first[1].ID) || first[1].ID != again[1].ID {
+		t.Fatal("missing group did not retain its identity across reads")
 	}
 }
 

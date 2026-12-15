@@ -15,7 +15,7 @@ import {hideMessage, showMessage} from "../../../dialog/message";
 import {fetchPost} from "../../../util/fetch";
 import {hasClosestBlock} from "../../util/hasClosest";
 import {genCellValueByElement, getTypeByCellElement} from "./cell";
-import {writeText} from "../../util/compatibility";
+import {writeTextChecked} from "../../util/compatibility";
 import {escapeAriaLabel, escapeAttr, escapeHtml} from "../../../util/escape";
 import {renameAsset} from "../../../editor/rename";
 import * as dayjs from "dayjs";
@@ -25,20 +25,99 @@ import {base64ToURL, getCompressURL, removeCompressURL} from "../../../util/imag
 import {confirmDialog} from "../../../dialog/confirmDialog";
 import {filesize} from "filesize";
 
+const panels = new WeakMap<HTMLElement[], HTMLElement>();
+const pending = new WeakSet<HTMLElement>();
+
+const copyAssetText = async (text: string) => {
+    if (await writeTextChecked(text)) showMessage(window.scribli.languages.copied, 2000);
+    else showMessage(window.scribli.languages.clipboardWriteFailed, 4000, "error");
+};
+
+const bindAssetFields = (element: HTMLElement, cancel: () => void) => {
+    const fields = element.querySelectorAll("textarea");
+    fields.forEach((field, index) => {
+        field.setAttribute("aria-label", index ? window.scribli.languages.title : window.scribli.languages.link);
+        field.style.maxWidth = "calc(100vw - 56px)";
+        const copy = element.querySelectorAll<HTMLElement>('[data-action="copy"]')[index];
+        if (copy) {
+            copy.setAttribute("role", "button");
+            copy.tabIndex = 0;
+            copy.setAttribute("aria-label", `${window.scribli.languages.copy} ${field.getAttribute("aria-label")}`);
+            copy.onclick = event => {
+                event.stopPropagation();
+                void copyAssetText(field.value);
+            };
+            copy.onkeydown = event => {
+                if (!["Enter", " ", "Escape", "Tab"].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.key === "Escape") {
+                    cancel();
+                    window.scribli.menus.menu.remove();
+                } else if (event.key === "Tab") field.focus();
+                else if (!event.repeat) copy.click();
+            };
+        }
+        field.onkeydown = event => {
+            if (event.isComposing || !["Escape", "Enter", "Tab", "F6"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.key === "Tab") fields[(index + 1) % fields.length].focus();
+            else if (event.key === "F6") copy?.focus();
+            else {
+                if (event.key === "Escape") cancel();
+                else if (!fields[0].value.trim()) {
+                    fields[0].focus();
+                    return;
+                }
+                window.scribli.menus.menu.remove();
+            }
+        };
+    });
+};
+
 export const bindAssetEvent = (options: {
     protyle: IProtyle,
     menuElement: HTMLElement,
     cellElements: HTMLElement[],
     blockElement: Element
 }) => {
+    panels.set(options.cellElements, options.menuElement);
+    options.menuElement.querySelectorAll<HTMLElement>("[data-index]").forEach(row => {
+        row.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+        row.onkeydown = event => {
+            if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.repeat) return;
+            const from = Number(row.dataset.index);
+            moveAsset(options, row, from + (event.key === "ArrowUp" ? -1 : 1));
+        };
+    });
+    options.menuElement.querySelectorAll<SVGElement>('[data-type="editAssetItem"]').forEach(icon => {
+        icon.onkeydown = event => {
+            if (!["Enter", " "].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) icon.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+        };
+    });
     options.menuElement.querySelector("input").addEventListener("change", (event: InputEvent & {
         target: HTMLInputElement
     }) => {
-        if (event.target.files.length === 0) {
+        if (options.protyle?.disabled || event.target.files.length === 0) {
             return;
         }
         uploadFiles(options.protyle, event.target.files, event.target, (res) => {
-            const resData = JSON.parse(res);
+            if (!options.menuElement.isConnected || !event.target.isConnected || options.protyle?.disabled) return;
+            let resData: {code: number, data: {succMap: Record<string, string>}};
+            try {
+                resData = JSON.parse(res);
+                if (resData.code || !resData.data?.succMap) throw new Error();
+            } catch {
+                showMessage(window.scribli.languages.assetCellFailed, 4000, "error");
+                return;
+            }
             const value: IAVCellAssetValue[] = [];
             Object.keys(resData.data.succMap).forEach((key) => {
                 value.push({
@@ -59,11 +138,15 @@ export const bindAssetEvent = (options: {
 
 export const getAssetHTML = (cellElements: HTMLElement[]) => {
     let html = "";
-    genCellValueByElement("mAsset", cellElements[0]).mAsset.forEach((item, index) => {
+    const assets = genCellValueByElement("mAsset", cellElements[0]).mAsset;
+    const mixed = cellElements.slice(1).some(cell =>
+        JSON.stringify(genCellValueByElement("mAsset", cell).mAsset) !== JSON.stringify(assets));
+    if (mixed) html = `<div class="b3-menu__label" style="white-space:normal">${window.scribli.languages.assetCellMixed}</div>`;
+    else assets.forEach((item, index) => {
         let contentHTML;
         if (item.type === "image") {
             contentHTML = `<span data-type="openAssetItem" class="fn__flex-1 ariaLabel" aria-label="${escapeAriaLabel(item.content)}">
-    <img style="max-height: 180px;max-width: 360px;border-radius: var(--b3-border-radius);margin: 4px 0;" src="${getCompressURL(encodeURI(item.content))}"/>
+    <img draggable="false" style="max-height: 180px;max-width:min(360px,100%);border-radius: var(--b3-border-radius);margin: 4px 0;" src="${getCompressURL(encodeURI(item.content))}"/>
 </span>`;
         } else {
             contentHTML = `<span data-type="openAssetItem" class="fn__ellipsis b3-menu__label ariaLabel" aria-label="${escapeAriaLabel(item.content)}" style="max-width: 360px">${escapeHtml(item.name || item.content)}</span>`;
@@ -72,7 +155,7 @@ export const getAssetHTML = (cellElements: HTMLElement[]) => {
         html += `<button class="b3-menu__item" draggable="true" data-index="${index}" data-name="${escapeAttr(item.name)}" data-type="${item.type}" data-content="${escapeAttr(item.content)}">
 <svg class="b3-menu__icon fn__grab"><use xlink:href="#iconDrag"></use></svg>
 ${contentHTML}
-<svg class="b3-menu__action" data-type="editAssetItem"><use xlink:href="#iconEdit"></use></svg>
+<svg class="b3-menu__action" data-type="editAssetItem" role="button" tabindex="0" aria-label="${window.scribli.languages.edit}"><use xlink:href="#iconEdit"></use></svg>
 </button>`;
     });
     const ids: string[] = [];
@@ -88,7 +171,7 @@ ${contentHTML}
     <button class="b3-menu__item">
         <svg class="b3-menu__icon"><use xlink:href="#iconDownload"></use></svg>
         <span class="b3-menu__label">${window.scribli.languages.insertAsset}</span> 
-        <input multiple class="b3-form__upload" type="file">
+        <input multiple aria-label="${window.scribli.languages.insertAsset}" class="b3-form__upload" type="file">
     </button>
     <button data-type="addAssetLink" class="b3-menu__item">
         <svg class="b3-menu__icon"><use xlink:href="#iconLink"></use></svg>
@@ -97,53 +180,89 @@ ${contentHTML}
 </div>`;
 };
 
+export const moveAsset = (options: {protyle: IProtyle, cellElements?: HTMLElement[], blockElement: Element},
+                          row: HTMLElement, to: number) => {
+    const from = Number(row.dataset.index);
+    const rows = Array.from(row.parentElement.querySelectorAll<HTMLElement>("[data-index]"));
+    if (!options.cellElements || rows[from] !== row || !rows[to] || from === to) return;
+    updateAssetCell({
+        protyle: options.protyle,
+        cellElements: options.cellElements,
+        blockElement: options.blockElement,
+        move: {from, to, rows}
+    });
+};
+
 export const updateAssetCell = (options: {
     protyle: IProtyle,
     cellElements: HTMLElement[],
-    replaceValue?: IAVCellAssetValue[],
+    move?: {from: number, to: number, rows: HTMLElement[]},
     addValue?: IAVCellAssetValue[],
-    updateValue?: { index: number, value: IAVCellAssetValue }
+    updateValue?: { index: number, value: IAVCellAssetValue },
+    expected?: IAVCellAssetValue,
     removeIndex?: number,
     blockElement: Element
 }) => {
+    if (options.protyle?.disabled || options.protyle?.lite || window.scribli.config.readonly ||
+        !options.blockElement.isConnected || !options.cellElements.length) return;
+    const menuElement = panels.get(options.cellElements);
+    const fail = () => {
+        if (!menuElement?.isConnected) {
+            showMessage(window.scribli.languages.assetCellFailed, 4000, "error");
+            return;
+        }
+        let error = menuElement.querySelector<HTMLElement>('[role="alert"]');
+        if (!error) {
+            error = document.createElement("div");
+            error.className = "ft__error ft__breakword";
+            error.setAttribute("role", "alert");
+            menuElement.prepend(error);
+        }
+        error.textContent = window.scribli.languages.assetCellFailed;
+    };
     const viewType = options.blockElement.getAttribute("data-av-type") as TAVView;
     const colId = getColId(options.cellElements[0], viewType);
     const cellDoOperations: IOperation[] = [];
     const cellUndoOperations: IOperation[] = [];
-    let mAssetValue: IAVCellAssetValue[];
-    options.cellElements.forEach((item, elementIndex) => {
+    let firstAssets: IAVCellAssetValue[];
+    for (const [elementIndex, original] of options.cellElements.entries()) {
+        let item = original;
+        if (!item.closest(".av__row, .av__gallery-item, .custom-attr__avvalue")) return fail();
         const rowID = getFieldIdByCellElement(item, viewType);
         if (!options.blockElement.contains(item)) {
             if (viewType === "table") {
-                item = options.cellElements[elementIndex] = (options.blockElement.querySelector(`.av__row[data-id="${rowID}"] .av__cell[data-col-id="${item.dataset.colId}"]`) ||
-                    options.blockElement.querySelector(`.fn__flex-1[data-col-id="${item.dataset.colId}"]`)) as HTMLElement;
+                item = options.blockElement.querySelector(`.av__row[data-id="${rowID}"] .av__cell[data-col-id="${item.dataset.colId}"]`);
             } else {
-                item = options.cellElements[elementIndex] = (options.blockElement.querySelector(`.av__gallery-item[data-id="${rowID}"] .av__cell[data-field-id="${item.dataset.fieldId}"]`)) as HTMLElement;
+                item = options.blockElement.querySelector(`.av__gallery-item[data-id="${rowID}"] .av__cell[data-field-id="${item.dataset.fieldId}"]`);
             }
         }
+        if (!item || getColId(item, viewType) !== colId) return fail();
+        if (pending.has(item)) return;
+        options.cellElements[elementIndex] = item;
         const cellValue = genCellValueByElement(getTypeByCellElement(item) || item.dataset.type as TAVCol, item);
-        const oldValue = JSON.parse(JSON.stringify(cellValue));
-        if (elementIndex === 0) {
-            if (typeof options.removeIndex === "number") {
-                cellValue.mAsset.splice(options.removeIndex, 1);
-            } else if (options.addValue?.length > 0) {
-                cellValue.mAsset = cellValue.mAsset.concat(options.addValue);
-            } else if (options.updateValue) {
-                cellValue.mAsset.find((assetItem, index) => {
-                    if (index === options.updateValue.index) {
-                        assetItem.content = options.updateValue.value.content;
-                        assetItem.type = options.updateValue.value.type;
-                        assetItem.name = options.updateValue.value.name;
-                        return true;
-                    }
-                });
-            } else if (options.replaceValue?.length > 0) {
-                cellValue.mAsset = options.replaceValue;
-            }
-            mAssetValue = cellValue.mAsset;
-        } else {
-            cellValue.mAsset = mAssetValue;
+        if (!cellValue.mAsset) return fail();
+        if (options.expected) {
+            const selected = cellValue.mAsset[options.removeIndex ?? options.updateValue.index];
+            if (!selected || selected.content !== options.expected.content || selected.type !== options.expected.type ||
+                (selected.name || "") !== (options.expected.name || "")) return fail();
         }
+        const oldValue = JSON.parse(JSON.stringify(cellValue));
+        if (!elementIndex) firstAssets = oldValue.mAsset;
+        // Appends are per row. Positional edits are only meaningful for identical lists.
+        if (options.addValue?.length) cellValue.mAsset.push(...options.addValue);
+        else if (JSON.stringify(firstAssets) !== JSON.stringify(cellValue.mAsset)) return fail();
+        else if (typeof options.removeIndex === "number") cellValue.mAsset.splice(options.removeIndex, 1);
+        else if (options.updateValue) {
+            if (!cellValue.mAsset[options.updateValue.index]) return fail();
+            cellValue.mAsset[options.updateValue.index] = options.updateValue.value;
+        } else if (options.move) {
+            const {rows, from, to} = options.move;
+            if (rows.length !== cellValue.mAsset.length || rows.some(({dataset}, i) =>
+                dataset.content !== cellValue.mAsset[i].content || dataset.type !== cellValue.mAsset[i].type ||
+                dataset.name !== (cellValue.mAsset[i].name || ""))) return fail();
+            cellValue.mAsset.splice(to, 0, cellValue.mAsset.splice(from, 1)[0]);
+        }
+        else return;
         const avID = options.blockElement.getAttribute("data-av-id");
         cellDoOperations.push({
             action: "updateAttrViewCell",
@@ -161,20 +280,40 @@ export const updateAssetCell = (options: {
             avID,
             data: oldValue
         });
-        if (item.classList.contains("custom-attr__avvalue")) {
-            item.innerHTML = genAVValueHTML(cellValue);
-        } else {
-            updateAttrViewCellAnimation(item, cellValue);
-        }
-    });
+    }
     cellDoOperations.push({
         action: "doUpdateUpdated",
         id: options.blockElement.getAttribute("data-node-id"),
         data: dayjs().format("YYYYMMDDHHmmss"),
     });
-    transaction(options.protyle, cellDoOperations, cellUndoOperations);
-    const menuElement = document.querySelector(".av__panel > .b3-menu") as HTMLElement;
-    if (menuElement) {
+    const cells = options.cellElements.slice();
+    const busy = (value: boolean) => {
+        cells.forEach(cell => value ? pending.add(cell) : pending.delete(cell));
+        if (menuElement) {
+            menuElement.inert = value;
+            menuElement.setAttribute("aria-busy", String(value));
+        }
+    };
+    const refresh = (saved: boolean) => {
+        // Inkwell's update may redraw the table before the save callback runs.
+        const live = cells.map((cell, index) => {
+            if (cell.isConnected || cell.classList.contains("custom-attr__avvalue")) return cell;
+            const row = cellDoOperations[index].rowID;
+            return options.blockElement.querySelector<HTMLElement>(viewType === "table" ?
+                `.av__row[data-id="${row}"] .av__cell[data-col-id="${colId}"]` :
+                `.av__gallery-item[data-id="${row}"] .av__cell[data-field-id="${colId}"]`);
+        });
+        if (live.some(cell => !cell?.isConnected)) {
+            if (menuElement?.isConnected) menuElement.closest(".av__panel")?.remove();
+            return;
+        }
+        options.cellElements.splice(0, cells.length, ...live);
+        if (saved) live.forEach((cell, index) => {
+            const value = cellDoOperations[index].data as IAVCellValue;
+            if (cell.classList.contains("custom-attr__avvalue")) cell.innerHTML = genAVValueHTML(value);
+            else updateAttrViewCellAnimation(cell, value);
+        });
+        if (!menuElement?.isConnected) return;
         menuElement.innerHTML = getAssetHTML(options.cellElements);
         bindAssetEvent({
             protyle: options.protyle,
@@ -182,11 +321,26 @@ export const updateAssetCell = (options: {
             cellElements: options.cellElements,
             blockElement: options.blockElement
         });
-        const cellRect = (options.cellElements[0].classList.contains("custom-attr__avvalue") ? options.cellElements[0] : options.protyle.wysiwyg.element.querySelector(`.av__cell[data-id="${options.cellElements[0].dataset.id}"]`)).getBoundingClientRect();
+        const cellRect = options.cellElements[0].getBoundingClientRect();
         setTimeout(() => {
-            setPosition(menuElement, cellRect.left, cellRect.bottom, cellRect.height, 0, true);
+            if (menuElement.isConnected) setPosition(menuElement, cellRect.left, cellRect.bottom, cellRect.height, 0, true);
         }, Constants.TIMEOUT_LOAD);
-    }
+    };
+    busy(true);
+    transaction(options.protyle, cellDoOperations, cellUndoOperations, {
+        onError: () => {
+            refresh(false);
+            busy(false);
+            fail();
+        },
+        callback: () => {
+            refresh(true);
+            busy(false);
+            if (options.move && menuElement?.isConnected && document.activeElement === document.body) {
+                menuElement.querySelector<HTMLElement>(`[data-index="${options.move.to}"]`)?.focus();
+            }
+        }
+    });
 };
 
 export const editAssetItem = (options: {
@@ -201,21 +355,31 @@ export const editAssetItem = (options: {
 }) => {
     const linkAddress = removeCompressURL(options.content);
     const type = options.type as "image" | "file";
+    let cancelled = false;
+    let address = linkAddress;
+    try { address = decodeURI(linkAddress); } catch { /* Keep literal percent signs. */ }
+    const expected = {type, content: type === "image" ? address : linkAddress, name: options.name};
     const menu = new Menu(Constants.MENU_AV_ASSET_EDIT, async () => {
-        let currentLink = textElements[0].value;
-        if ((!textElements[1] && currentLink === decodeURI(linkAddress)) ||
-            (textElements[1] && currentLink === decodeURI(linkAddress) && textElements[1].value === options.name)) {
+        let currentLink = textElements[0].value.trim();
+        if (cancelled || !currentLink || options.protyle?.disabled ||
+            (currentLink === address && (!textElements[1] || textElements[1].value === options.name))) {
             return;
         }
         if (type === "image" && currentLink.startsWith("data:image/")) {
-            const base64Src = await base64ToURL([currentLink]);
-            currentLink = base64Src[0];
+            try {
+                [currentLink] = await base64ToURL([currentLink]);
+                if (!currentLink) throw new Error();
+            } catch {
+                showMessage(window.scribli.languages.assetCellFailed, 4000, "error");
+                return;
+            }
         }
 
         updateAssetCell({
             protyle: options.protyle,
             cellElements: options.cellElements,
             blockElement: options.blockElement,
+            expected,
             updateValue: {
                 index: options.index,
                 value: {
@@ -247,19 +411,7 @@ export const editAssetItem = (options: {
         <svg><use xlink:href="#iconCopy"></use></svg>
     </span>   
 </div><textarea style="width: ${isMobile() ? "100%" : "360px"};margin: 4px 0;resize: vertical;" rows="1" class="b3-text-field"></textarea>`,
-            bind(element) {
-                element.addEventListener("click", (event) => {
-                    let target = event.target as HTMLElement;
-                    while (target) {
-                        if (target.dataset.action === "copy") {
-                            writeText((target.parentElement.nextElementSibling as HTMLTextAreaElement).value);
-                            showMessage(window.scribli.languages.copied);
-                            break;
-                        }
-                        target = target.parentElement;
-                    }
-                });
-            }
+            bind: element => bindAssetFields(element, () => { cancelled = true; })
         });
         menu.addSeparator({id: "separator_1"});
         menu.addItem({
@@ -267,7 +419,8 @@ export const editAssetItem = (options: {
             label: window.scribli.languages.copy,
             icon: "iconCopy",
             click() {
-                writeText(`[${textElements[1].value || textElements[0].value}](${textElements[0].value})`);
+                cancelled = true;
+                void copyAssetText(`[${textElements[1].value || textElements[0].value}](${textElements[0].value})`);
             }
         });
     } else {
@@ -282,19 +435,7 @@ export const editAssetItem = (options: {
         <svg><use xlink:href="#iconCopy"></use></svg>
     </span>   
 </div><textarea rows="1" style="margin:4px 0;width: ${isMobile() ? "100%" : "360px"};resize: vertical;" class="b3-text-field"></textarea>`,
-            bind(element) {
-                element.addEventListener("click", (event) => {
-                    let target = event.target as HTMLElement;
-                    while (target) {
-                        if (target.dataset.action === "copy") {
-                            writeText((target.parentElement.nextElementSibling as HTMLTextAreaElement).value);
-                            showMessage(window.scribli.languages.copied);
-                            break;
-                        }
-                        target = target.parentElement;
-                    }
-                });
-            }
+            bind: element => bindAssetFields(element, () => { cancelled = true; })
         });
         menu.addSeparator({id: "separator_1"});
         menu.addItem({
@@ -302,7 +443,8 @@ export const editAssetItem = (options: {
             label: window.scribli.languages.copy,
             icon: "iconCopy",
             click() {
-                writeText(`![](${textElements[0].value})`);
+                cancelled = true;
+                void copyAssetText(`![](${textElements[0].value})`);
             }
         });
         menu.addItem({
@@ -319,10 +461,12 @@ export const editAssetItem = (options: {
         icon: "iconTrashcan",
         label: window.scribli.languages.delete,
         click() {
+            cancelled = true;
             updateAssetCell({
                 protyle: options.protyle,
                 cellElements: options.cellElements,
                 blockElement: options.blockElement,
+                expected,
                 removeIndex: options.index
             });
         }
@@ -333,7 +477,8 @@ export const editAssetItem = (options: {
             label: window.scribli.languages.rename,
             icon: "iconEdit",
             click() {
-                renameAsset(decodeURI(linkAddress));
+                cancelled = true;
+                renameAsset(address);
                 document.querySelector(".av__panel")?.remove();
             }
         });
@@ -366,8 +511,8 @@ export const editAssetItem = (options: {
         }).element);
     }
     if (linkAddress?.startsWith("assets/")) {
-        window.scribli.menus.menu.append(new MenuItem(exportAsset(decodeURI(linkAddress))).element);
-        window.scribli.menus.menu.append(new MenuItem(writeAssetToClipboard(decodeURI(linkAddress))).element);
+        window.scribli.menus.menu.append(new MenuItem(exportAsset(address)).element);
+        window.scribli.menus.menu.append(new MenuItem(writeAssetToClipboard(address)).element);
     }
     const rect = options.rect;
     menu.open({
@@ -377,7 +522,7 @@ export const editAssetItem = (options: {
         h: rect.height,
     });
     const textElements = menu.element.querySelectorAll("textarea");
-    textElements[0].value = decodeURI(linkAddress);
+    textElements[0].value = address;
     textElements[0].focus();
     textElements[0].select();
     if (textElements.length > 1) {
@@ -386,9 +531,10 @@ export const editAssetItem = (options: {
 };
 
 export const addAssetLink = (protyle: IProtyle, cellElements: HTMLElement[], target: HTMLElement, blockElement: Element) => {
+    let cancelled = false;
     const menu = new Menu(Constants.MENU_AV_ASSET_EDIT, () => {
         const textElements = menu.element.querySelectorAll("textarea");
-        if (!textElements[0].value && !textElements[1].value) {
+        if (cancelled || !textElements[0]?.value.trim()) {
             return;
         }
         updateAssetCell({
@@ -398,7 +544,7 @@ export const addAssetLink = (protyle: IProtyle, cellElements: HTMLElement[], tar
             addValue: [{
                 type: "file",
                 name: textElements[1].value,
-                content: textElements[0].value,
+                content: textElements[0].value.trim(),
             }]
         });
     });
@@ -408,6 +554,7 @@ export const addAssetLink = (protyle: IProtyle, cellElements: HTMLElement[], tar
     menu.addItem({
         iconHTML: "",
         type: "readonly",
+        bind: element => bindAssetFields(element, () => { cancelled = true; }),
         label: `${window.scribli.languages.link}
 <textarea rows="1" style="margin:4px 0;width: ${isMobile() ? "200" : "360"}px;resize: vertical;" class="b3-text-field"></textarea>
 <div class="fn__hr"></div>

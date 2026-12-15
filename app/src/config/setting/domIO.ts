@@ -3,16 +3,16 @@ import {getAtPath} from "../util/dotPath";
 export const normalizeNumberInputValue = (el: HTMLInputElement): number => {
     const step = el.getAttribute("step")?.trim().toLowerCase() ?? "";
     const useFloat = step === "any" || step.includes(".");
-    const parseNum = (s: string) => (useFloat ? parseFloat(s) : parseInt(s, 10));
-    let number = useFloat ? parseFloat(el.value) : parseInt(el.value, 10);
-    if (Number.isNaN(number)) {
+    let number = el.valueAsNumber;
+    if (!Number.isFinite(number)) {
         const raw = getAtPath(window.scribli.config, el.id);
         number = typeof raw === "number" && !Number.isNaN(raw) ? raw : 0;
     }
     const minRaw = el.getAttribute("min") ?? "";
     const maxRaw = el.getAttribute("max") ?? "";
-    const min = minRaw === "" ? NaN : parseNum(minRaw);
-    const max = maxRaw === "" ? NaN : parseNum(maxRaw);
+    if (!useFloat) number = Math.trunc(number);
+    const min = minRaw === "" ? NaN : Number(minRaw);
+    const max = maxRaw === "" ? NaN : Number(maxRaw);
     if (!Number.isNaN(min)) {
         number = Math.max(min, number);
     }
@@ -58,7 +58,7 @@ export const syncRangeRowValue = (el: HTMLElement): number | undefined => {
     const min = parseFloat(rangeEl.min);
     const max = parseFloat(rangeEl.max);
     const step = parseFloat(rangeEl.step);
-    const raw = el === selectEl ? parseInt(selectEl.value, 10) : normalizeNumberInputValue(rangeEl);
+    const raw = el === selectEl ? Number(selectEl.value) : normalizeNumberInputValue(rangeEl);
     const snapped = snapRangeValue(Number.isNaN(raw) ? min : raw, min, max, step);
     const valueStr = String(snapped);
     rangeEl.value = valueStr;

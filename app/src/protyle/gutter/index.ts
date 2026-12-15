@@ -105,6 +105,7 @@ export class Gutter {
     public element: HTMLElement;
     private gutterTip: string;
     private gutterTipBacklink: string;
+    private displaySave = Promise.resolve();
 
     constructor(protyle: IProtyle) {
         if (isMac()) {
@@ -1834,7 +1835,7 @@ export class Gutter {
                     useShell("showItemInFolder", path.join(avDir, avId) + ".json");
                 }
             }).element);
-        } else if ((type === "NodeVideo" || type === "NodeAudio") && !protyle.disabled) {
+        } else if (type === "NodeVideo" || type === "NodeAudio") {
             window.scribli.menus.menu.append(new MenuItem({id: "separator_VideoOrAudio", type: "separator"}).element);
             window.scribli.menus.menu.append(new MenuItem({
                 id: type === "NodeVideo" ? "assetVideo" : "assetAudio",
@@ -1865,6 +1866,24 @@ export class Gutter {
         } else if (type === "NodeBlockQueryEmbed" && !protyle.disabled) {
             window.scribli.menus.menu.append(new MenuItem({id: "separator_blockEmbed", type: "separator"}).element);
             const breadcrumb = nodeElement.getAttribute("breadcrumb");
+            const saveDisplay = (key: string, value: string) => {
+                this.displaySave = this.displaySave.then(() => persistDisplay(key, value));
+            };
+            const persistDisplay = async (key: string, value: string) => {
+                if (protyle.disabled || !nodeElement.isConnected) return;
+                try {
+                    const response = await fetchSyncPost("/api/attr/setBlockAttrs", {id, attrs: {[key]: value}});
+                    if (response?.code !== 0) throw new Error();
+                } catch {
+                    showMessage(window.scribli.languages.settingsSaveFailed, 5000, "error");
+                    return;
+                }
+                if (!nodeElement.isConnected || nodeElement.getAttribute("data-node-id") !== id) return;
+                if (value) nodeElement.setAttribute(key, value);
+                else nodeElement.removeAttribute(key);
+                nodeElement.removeAttribute("data-render");
+                blockRender(protyle, nodeElement);
+            };
             window.scribli.menus.menu.append(new MenuItem({
                 id: "blockEmbed",
                 type: "submenu",
@@ -1890,20 +1909,14 @@ export class Gutter {
                 }, {
                     id: "embedBlockBreadcrumb",
                     label: `<div class="fn__flex" style="margin-bottom: 4px"><span>${window.scribli.languages.embedBlockBreadcrumb}</span><span class="fn__space fn__flex-1"></span>
-<input type="checkbox" class="b3-switch fn__flex-center"${breadcrumb === "true" ? " checked" : ((window.scribli.config.editor.embedBlockBreadcrumb && breadcrumb !== "false") ? " checked" : "")}></div>`,
+<input type="checkbox" aria-label="${window.scribli.languages.embedBlockBreadcrumb}" class="b3-switch fn__flex-center"${breadcrumb === "true" ? " checked" : ((window.scribli.config.editor.embedBlockBreadcrumb && breadcrumb !== "false") ? " checked" : "")}></div>`,
                     bind(element) {
                         element.addEventListener("click", (event: MouseEvent) => {
                             const inputElement = element.querySelector("input");
                             if ((event.target as HTMLElement).tagName !== "INPUT") {
                                 inputElement.checked = !inputElement.checked;
                             }
-                            nodeElement.setAttribute("breadcrumb", inputElement.checked.toString());
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id,
-                                attrs: {breadcrumb: inputElement.checked.toString()}
-                            });
-                            nodeElement.removeAttribute("data-render");
-                            blockRender(protyle, nodeElement);
+                            void saveDisplay("breadcrumb", String(inputElement.checked));
                             window.scribli.menus.menu.remove();
                         });
                     }
@@ -1917,13 +1930,7 @@ export class Gutter {
                         iconHTML: "",
                         checked: nodeElement.getAttribute("custom-heading-mode") === "0",
                         click() {
-                            nodeElement.setAttribute("custom-heading-mode", "0");
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id,
-                                attrs: {"custom-heading-mode": "0"}
-                            });
-                            nodeElement.removeAttribute("data-render");
-                            blockRender(protyle, nodeElement);
+                            void saveDisplay("custom-heading-mode", "0");
                         }
                     }, {
                         id: "showHeadingOnlyTitle",
@@ -1931,13 +1938,7 @@ export class Gutter {
                         iconHTML: "",
                         checked: nodeElement.getAttribute("custom-heading-mode") === "1",
                         click() {
-                            nodeElement.setAttribute("custom-heading-mode", "1");
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id,
-                                attrs: {"custom-heading-mode": "1"}
-                            });
-                            nodeElement.removeAttribute("data-render");
-                            blockRender(protyle, nodeElement);
+                            void saveDisplay("custom-heading-mode", "1");
                         }
                     }, {
                         id: "showHeadingOnlyBlocks",
@@ -1945,13 +1946,7 @@ export class Gutter {
                         iconHTML: "",
                         checked: nodeElement.getAttribute("custom-heading-mode") === "2",
                         click() {
-                            nodeElement.setAttribute("custom-heading-mode", "2");
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id,
-                                attrs: {"custom-heading-mode": "2"}
-                            });
-                            nodeElement.removeAttribute("data-render");
-                            blockRender(protyle, nodeElement);
+                            void saveDisplay("custom-heading-mode", "2");
                         }
                     }, {
                         id: "default",
@@ -1959,13 +1954,7 @@ export class Gutter {
                         iconHTML: "",
                         checked: !nodeElement.getAttribute("custom-heading-mode"),
                         click() {
-                            nodeElement.removeAttribute("custom-heading-mode");
-                            fetchPost("/api/attr/setBlockAttrs", {
-                                id,
-                                attrs: {"custom-heading-mode": ""}
-                            });
-                            nodeElement.removeAttribute("data-render");
-                            blockRender(protyle, nodeElement);
+                            void saveDisplay("custom-heading-mode", "");
                         }
                     }]
                 }]

@@ -19,7 +19,7 @@ import {updateCellsValue} from "../render/av/cell";
 import {input} from "../wysiwyg/input";
 import {updateListOrder} from "../wysiwyg/list";
 import {fetchPost} from "../../util/fetch";
-import {getTableRangeCells, isIncludeCell, tablePasteTargets} from "./table";
+import {getTableRangeCells, selectedTableCells, tablePasteTargets} from "./table";
 import {getFieldIdByCellElement, getRowHTML} from "../render/av/row";
 import {getAvBodyData} from "../render/av/virtualScroll";
 import {processClonePHElement} from "../render/util";
@@ -296,26 +296,10 @@ const processTable = (range: Range, html: string, protyle: IProtyle, blockElemen
         return false;
     }
     const tableElement = blockElement.querySelector("table") as HTMLTableElement;
-    const scrollLeft = blockElement.firstElementChild.scrollLeft;
-    const scrollTop = tableElement.scrollTop;
     const tableSelectElement = blockElement.querySelector(".table__select") as HTMLElement;
-    let startCell = pasteRange?.table === tableElement ? pasteRange.startCell : undefined;
-    let endCell = pasteRange?.table === tableElement ? pasteRange.endCell : undefined;
-    if (!startCell || !endCell) {
-        tableElement.querySelectorAll("th, td").forEach((item: HTMLTableCellElement) => {
-            if (!item.classList.contains("fn__none") && isIncludeCell({
-                tableSelectElement,
-                scrollLeft,
-                scrollTop,
-                item,
-            })) {
-                if (!startCell) {
-                    startCell = item;
-                }
-                endCell = item;
-            }
-        });
-    }
+    const selected = selectedTableCells(blockElement);
+    const startCell = selected[0] || (pasteRange?.table === tableElement ? pasteRange.startCell : undefined);
+    const endCell = selected[selected.length - 1] || (pasteRange?.table === tableElement ? pasteRange.endCell : undefined);
     if (!startCell || !endCell) {
         return false;
     }

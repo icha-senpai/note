@@ -29,7 +29,9 @@ export const openTagMenu = (element: HTMLElement, event: MouseEvent, labelName: 
             }).element);
         }
     }
+    if (window.scribli.config.readonly) return;
     window.scribli.menus.menu.append(new MenuItem({
+        id: "rename",
         icon: "iconEdit",
         label: window.scribli.languages.rename,
         click: () => {
@@ -37,6 +39,7 @@ export const openTagMenu = (element: HTMLElement, event: MouseEvent, labelName: 
         }
     }).element);
     window.scribli.menus.menu.append(new MenuItem({
+        id: "remove",
         icon: "iconTrashcan",
         label: window.scribli.languages.remove,
         click: () => {

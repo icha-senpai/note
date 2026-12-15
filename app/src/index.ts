@@ -5,6 +5,7 @@ import {Constants} from "./constants";
 import {Menus} from "./menus";
 import {Model} from "./layout/Model";
 import {onGetConfig} from "./boot/onGetConfig";
+import {receiveStorageValue} from "./layout/topBar";
 import {initBlockPopover} from "./block/popover";
 import {addScript, addScriptSync} from "./protyle/util/addScript";
 import {genUUID} from "./util/genID";
@@ -131,12 +132,12 @@ export class App {
                             break;
                         case "setLocalStorageVal":
                             if (window.scribli.storage) {
-                                window.scribli.storage[data.data.key] = data.data.val;
+                                receiveStorageValue(data.data.key, data.data.val);
                             }
                             break;
                         case "setLocalStorageVals":
                             Object.keys(data.data.keyVals).forEach((k) => {
-                                window.scribli.storage[k] = data.data.keyVals[k];
+                                receiveStorageValue(k, data.data.keyVals[k]);
                             });
                             break;
                         case "removeLocalStorageVal":

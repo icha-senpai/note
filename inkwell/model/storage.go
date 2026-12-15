@@ -22,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -41,7 +42,8 @@ var localStorageLock = sync.Mutex{}
 func GetLocalStorage() (ret map[string]any) {
 	localStorageLock.Lock()
 	defer localStorageLock.Unlock()
-	return getLocalStorage()
+	data, _ := getLocalStorage()
+	return data
 }
 
 func SetLocalStorage(val map[string]any) (err error) {
@@ -51,11 +53,23 @@ func SetLocalStorage(val map[string]any) (err error) {
 }
 
 func SetLocalStorageVals(keyVals map[string]any) (setKeyVals map[string]any, err error) {
+	return SetLocalStorageValsIfCurrent(keyVals, nil)
+}
+
+func SetLocalStorageValsIfCurrent(keyVals, expected map[string]any) (setKeyVals map[string]any, err error) {
 	localStorageLock.Lock()
 	defer localStorageLock.Unlock()
 
 	setKeyVals = make(map[string]any, len(keyVals))
-	localStorage := getLocalStorage()
+	localStorage, err := getLocalStorage()
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range expected {
+		if !reflect.DeepEqual(localStorage[key], value) {
+			return nil, errors.New("Workspace settings changed. Refresh and try again.")
+		}
+	}
 	for k, v := range keyVals {
 		if v == nil {
 			err = fmt.Errorf("local storage value for key [%s] must not be empty", k)
@@ -72,15 +86,17 @@ func RemoveLocalStorageVals(keys []string) (err error) {
 	localStorageLock.Lock()
 	defer localStorageLock.Unlock()
 
-	localStorage := getLocalStorage()
+	localStorage, err := getLocalStorage()
+	if err != nil {
+		return err
+	}
 	for _, key := range keys {
 		delete(localStorage, key)
 	}
 	return setLocalStorage(localStorage)
 }
 
-func getLocalStorage() (ret map[string]any) {
-	// When local.json is corrupted, clear the file to avoid being unable to enter the main interface
+func getLocalStorage() (ret map[string]any, err error) {
 	ret = map[string]any{}
 	lsPath := filepath.Join(util.DataDir, "storage/local.json")
 	if !filelock.IsExist(lsPath) {
@@ -95,7 +111,10 @@ func getLocalStorage() (ret map[string]any) {
 
 	if err = gulu.JSON.UnmarshalJSON(data, &ret); err != nil {
 		logging.LogErrorf("unmarshal storage [local] failed: %s", err)
-		return
+		return map[string]any{}, err
+	}
+	if ret == nil {
+		return map[string]any{}, errors.New("Invalid local workspace settings")
 	}
 	return
 }
@@ -114,7 +133,7 @@ func setLocalStorage(val map[string]any) (err error) {
 	}
 
 	lsPath := filepath.Join(dirPath, "local.json")
-	err = filelock.WriteFile(lsPath, data)
+	err = filelock.WriteFileWithoutFatal(lsPath, data)
 	if err != nil {
 		logging.LogErrorf("write storage [local] failed: %s", err)
 		return
@@ -133,6 +152,7 @@ type Criterion struct {
 	K            string                 `json:"k"`
 	R            string                 `json:"r"`
 	Types        *CriterionTypes        `json:"types"`
+	SubTypes     map[string]bool        `json:"subTypes,omitempty"`
 	ReplaceTypes *CriterionReplaceTypes `json:"replaceTypes"`
 }
 
@@ -187,14 +207,13 @@ type CriterionReplaceTypes struct {
 
 var criteriaLock = sync.Mutex{}
 
-func GetCriteria() (ret []*Criterion) {
+func GetCriteria() ([]*Criterion, error) {
 	criteriaLock.Lock()
 	defer criteriaLock.Unlock()
-	ret, _ = getCriteria()
-	return
+	return getCriteria()
 }
 
-func SetCriterion(criterion *Criterion) (err error) {
+func SetCriterion(criterion *Criterion, previousName string, expected []*Criterion) (err error) {
 	if "" == criterion.Name {
 		return errors.New(Conf.Language(142))
 	}
@@ -207,6 +226,22 @@ func SetCriterion(criterion *Criterion) (err error) {
 		return
 	}
 
+	if expected != nil && !reflect.DeepEqual(criteria, expected) {
+		return errors.New("Saved searches changed. Reopen search and try again.")
+	}
+	if previousName != "" && previousName != criterion.Name {
+		found := false
+		for i, c := range criteria {
+			if c.Name == previousName {
+				criteria = append(criteria[:i], criteria[i+1:]...)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("Saved search no longer exists. Reopen search and try again.")
+		}
+	}
 	update := false
 	for i, c := range criteria {
 		if c.Name == criterion.Name {
@@ -223,7 +258,7 @@ func SetCriterion(criterion *Criterion) (err error) {
 	return
 }
 
-func RemoveCriterion(name string) (err error) {
+func RemoveCriterion(name string, expected []*Criterion) (err error) {
 	criteriaLock.Lock()
 	defer criteriaLock.Unlock()
 
@@ -232,6 +267,9 @@ func RemoveCriterion(name string) (err error) {
 		return
 	}
 
+	if expected != nil && !reflect.DeepEqual(criteria, expected) {
+		return errors.New("Saved searches changed. Reopen search and try again.")
+	}
 	for i, c := range criteria {
 		if c.Name == name {
 			criteria = append(criteria[:i], criteria[i+1:]...)
@@ -277,7 +315,7 @@ func setCriteria(criteria []*Criterion) (err error) {
 	}
 
 	lsPath := filepath.Join(dirPath, "criteria.json")
-	err = filelock.WriteFile(lsPath, data)
+	err = filelock.WriteFileWithoutFatal(lsPath, data)
 	if err != nil {
 		logging.LogErrorf("write storage [criteria] failed: %s", err)
 		return

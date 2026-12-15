@@ -1,4 +1,4 @@
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchPostStrict} from "../util/fetch";
 import {Dialog} from "../dialog";
 import {Protyle} from "../protyle";
 import {Constants} from "../constants";
@@ -147,7 +147,7 @@ const renderCompare = (app: App, element: HTMLElement) => {
 };
 
 export const showDiff = (app: App, data: { id: string, time: string }[]) => {
-    if (data.length !== 2) {
+    if (data.length !== 2 || data[0].id === data[1].id) {
         return;
     }
     let left: string;
@@ -197,20 +197,15 @@ export const showDiff = (app: App, data: { id: string, time: string }[]) => {
                 event.preventDefault();
                 event.stopPropagation();
                 break;
-            } else if (target.classList.contains("block__icon")) {
-                if (target.getAttribute("data-direct") === "left") {
-                    target.setAttribute("data-direct", "right");
-                    genHTML(right, left, dialog, "right");
-                } else {
-                    target.setAttribute("data-direct", "left");
-                    genHTML(left, right, dialog, "left");
-                }
+            } else if (target.hasAttribute("data-direct")) {
+                if (target.getAttribute("data-direct") === "left") genHTML(right, left, dialog, "right", true);
+                else genHTML(left, right, dialog, "left", true);
                 event.preventDefault();
                 event.stopPropagation();
                 break;
             } else if (target.getAttribute("data-type") == "rollback") {
                 confirmDialog("⚠️ " + window.scribli.languages.rollback,
-                    window.scribli.languages.rollbackConfirm.replace("${name}", target.parentElement.textContent).replace("${time}", dayjs(parseInt(target.parentElement.dataset.created)).format("YYYY-MM-DD HH:mm:ss")),
+                    window.scribli.languages.rollbackConfirm.replace("${name}", () => escapeHtml(target.parentElement.textContent.trim())).replace("${time}", dayjs(parseInt(target.parentElement.dataset.created)).format("YYYY-MM-DD HH:mm:ss")),
                     () => {
                         fetchPost("/api/repo/rollbackRepoSnapshotFile", {id: target.parentElement.dataset.id});
                     });
@@ -225,19 +220,23 @@ export const showDiff = (app: App, data: { id: string, time: string }[]) => {
     (document.activeElement as HTMLElement)?.blur();
 };
 
-const genHTML = (left: string, right: string, dialog: Dialog, direct: string) => {
+const genHTML = (left: string, right: string, dialog: Dialog, direct: string, refocus = false) => {
     leftEditor = undefined;
     rightEditor = undefined;
     const isPhone = isMobile();
-    fetchPost("/api/repo/diffRepoSnapshots", {left, right}, (response) => {
-        const headElement = dialog.element.querySelector(".b3-dialog__header");
+    const headElement = dialog.element.querySelector(".b3-dialog__header");
+    const body = headElement.nextElementSibling;
+    headElement.textContent = window.scribli.languages.compare;
+    body.textContent = window.scribli.languages.loading;
+    void fetchPostStrict("/api/repo/diffRepoSnapshots", {left, right}, (response) => {
+        if (!dialog.element.isConnected) return;
         headElement.innerHTML = `<div style="padding: 0;min-height: auto;" class="block__icons">
     <span class="fn__flex-1"></span>
     <code class="fn__code${isPhone ? " fn__none" : ""}" data-snapshot="${left}">${left.substring(0, 7)}</code>
     ${isPhone ? "" : '<span class="fn__space"></span>'}
     ${dayjs(response.data.left.created).format("YYYY-MM-DD HH:mm")}
     <span class="fn__space"></span>
-    <span class="block__icon block__icon--show b3-tooltips b3-tooltips__s" aria-label="${window.scribli.languages.switchDirect}" data-direct="${direct}"><svg><use xlink:href="#iconScrollHoriz"></use></svg></span>
+    <button class="block__icon block__icon--show b3-tooltips b3-tooltips__s" aria-label="${window.scribli.languages.switchDirect}" data-direct="${direct}"><svg><use xlink:href="#iconScrollHoriz"></use></svg></button>
     <span class="fn__space"></span>
     <code class="fn__code${isPhone ? " fn__none" : ""}" data-snapshot="${right}">${right.substring(0, 7)}</code>
     ${isPhone ? "" : '<span class="fn__space"></span>'}
@@ -281,14 +280,14 @@ const genHTML = (left: string, right: string, dialog: Dialog, direct: string) =>
     <div class="fn__flex-1 fn__flex" data-type="editors">
         <div class="fn__none fn__flex-1 fn__flex-column">
             <div class="history__date">${dayjs(response.data.left.created).format("YYYY-MM-DD HH:mm")}</div>
-            <div class="protyle-title__input ft__center ft__breakword">${response.data.left.title}</div>
+            <div class="protyle-title__input ft__center ft__breakword">${escapeHtml(response.data.left.title || "")}</div>
             <div class="ft__center"></div>
             <textarea class="history__text fn__none fn__flex-1" readonly></textarea>
             <div class="fn__flex-1"></div>
         </div>
         <div class="fn__none fn__flex-1 fn__flex-column" style="border-left: 1px solid var(--b3-border-color);">
-            <div class="history__date">${response.data.right.title} ${dayjs(response.data.right.created).format("YYYY-MM-DD HH:mm")}</div>
-            <div class="protyle-title__input ft__center ft__breakword">${response.data.right.title}</div>
+            <div class="history__date">${dayjs(response.data.right.created).format("YYYY-MM-DD HH:mm")}</div>
+            <div class="protyle-title__input ft__center ft__breakword">${escapeHtml(response.data.right.title || "")}</div>
             <div class="ft__center"></div>
             <textarea class="history__text fn__none fn__flex-1" readonly></textarea>
             <div class="fn__flex-1"></div>
@@ -296,5 +295,12 @@ const genHTML = (left: string, right: string, dialog: Dialog, direct: string) =>
     </div>
 </div>`;
         resizeSide(dialog.element.querySelector(".history__resize"), dialog.element.querySelector(".history__side"), "sideDiffWidth");
+        if (refocus && window.scribli.dialogs.at(-1) === dialog) headElement.querySelector("button").focus();
+    }).catch(() => {
+        body.innerHTML = `<div class="b3-dialog__content"><p role="alert">${window.scribli.languages.snapshotHistoryLoadFailed}</p>
+<button class="b3-button">${window.scribli.languages.retry}</button></div>`;
+        const retry = body.querySelector("button");
+        retry.onclick = () => genHTML(left, right, dialog, direct, true);
+        if (window.scribli.dialogs.at(-1) === dialog) retry.focus();
     });
 };

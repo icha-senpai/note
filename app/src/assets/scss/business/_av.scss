@@ -61,6 +61,7 @@
 
   &__header {
     position: relative;
+    container: av-header / inline-size;
 
     .layout-tab-bar {
       background-color: transparent;
@@ -85,8 +86,54 @@
     box-shadow: 0 -1px inset var(--b3-theme-background-light);
     font-size: 87.5%;
 
+    @container av-header (max-width: 540px) {
+      flex-wrap: wrap;
+      gap: 4px;
+      padding-bottom: 4px;
+
+      > .layout-tab-bar {
+        flex: 1 1 calc(100% - 88px);
+        min-width: 0;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+
+      > .fn__space,
+      > .fn__flex-1 {
+        display: none;
+      }
+
+      > .block__icon {
+        opacity: 1;
+      }
+
+      .av__new {
+        margin-left: auto;
+        flex-shrink: 0;
+      }
+
+      > div:has(> [data-type="av-search"][tabindex="0"]) {
+        order: 1;
+        flex: 1 0 100%;
+        min-width: 0;
+
+        [data-type="av-search"] {
+          width: 100% !important;
+          margin-right: 0 !important;
+          padding-right: 24px;
+          box-sizing: border-box;
+        }
+      }
+    }
+
+    &:focus-within .block__icon,
     &--show .block__icon {
       opacity: 1;
+    }
+
+    [role="button"]:focus-visible, button:focus-visible {
+      outline: 2px solid var(--b3-theme-primary);
+      outline-offset: -2px;
     }
 
     .block__icon svg {
@@ -983,6 +1030,21 @@
       min-width: 290px;
       max-width: 290px;
 
+      &:has([data-type="addSort"]) {
+        min-width: 0;
+        width: min(420px, calc(100vw - 24px));
+        max-width: calc(100vw - 24px);
+
+        button:disabled {
+          opacity: .32;
+          cursor: default;
+        }
+
+        [data-sort-field] {
+          text-overflow: ellipsis;
+        }
+      }
+
       &__items {
         max-height: calc(100vh - 60px);
       }
@@ -1056,7 +1118,8 @@
         }
       }
 
-      &__item:hover .b3-menu__action {
+      &__item:hover .b3-menu__action,
+      &__item:focus-within .b3-menu__action {
         opacity: 1;
       }
 
@@ -1250,9 +1313,36 @@
       }
 
       &.av__filter-panel {
-        min-width: 340px;
-        max-width: 80vw;
+        min-width: min(340px, calc(100vw - 24px));
+        max-width: calc(100vw - 24px);
         width: fit-content;
+
+        .av__filter-group-actions button {
+          opacity: 1;
+        }
+
+        @media (max-width: 720px) {
+          width: calc(100vw - 24px);
+
+          .av__filter-group-item {
+            display: grid;
+            grid-template-columns: 1fr auto;
+          }
+
+          .av__filter-group-children {
+            grid-row: 2;
+            grid-column: 1 / -1;
+          }
+
+          .av__filter-rowinner {
+            flex-wrap: wrap;
+            min-width: 0;
+          }
+
+          .av__filter-value {
+            flex-basis: 100%;
+          }
+        }
       }
 
       .av__filter-date-row {
@@ -1369,6 +1459,23 @@
   }
 
   &__group {
+    &-name {
+      overflow-wrap: anywhere;
+    }
+
+    button.av__group-icon {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      flex-shrink: 0;
+
+      &:focus-visible {
+        outline: 2px solid var(--b3-theme-primary);
+        outline-offset: 1px;
+      }
+    }
+
     &-title {
       position: sticky;
       left: 0;
@@ -1568,6 +1675,7 @@
 }
 
 .protyle-wysiwyg[data-readonly="true"] {
+  .av__gallery-item .av__row-actions,
   .av__kanban-drag,
   .av__kanban-column-name,
   .av__kanban-column-menu,
@@ -1579,6 +1687,10 @@
   .av__kanban-column-label {
     display: inline;
   }
+}
+
+.av__kanban-column-input[aria-invalid="true"] {
+  box-shadow: inset 0 0 0 1px var(--b3-theme-error);
 }
 
 .av__kanban-tools .av__kanban-column-actions {
@@ -1601,6 +1713,20 @@
   cursor: grab;
   svg { width: 14px; height: 14px; pointer-events: none; }
   &:active { cursor: grabbing; }
+}
+
+.av__gallery-item:focus-visible::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--b3-theme-primary);
+}
+
+.av__gallery-actions button:focus-visible {
+  outline: 2px solid var(--b3-theme-primary);
+  outline-offset: -2px;
 }
 
 .av__gallery-item:focus-within .av__gallery-actions {

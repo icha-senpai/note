@@ -1,7 +1,6 @@
 // FileLock - Read and write files with lock.
 // Copyright (c) 2022-present, Scribli
 
-
 package filelock
 
 import (
@@ -196,15 +195,18 @@ func ReadFile(filePath string) (data []byte, err error) {
 }
 
 func WriteFile(filePath string, data []byte) (err error) {
-	lock(filePath)
-	defer unlock(filePath)
-
-	err = gulu.File.WriteFileSafer(filePath, data, 0644)
+	err = WriteFileWithoutFatal(filePath, data)
 	if isDenied(err) {
 		logging.LogFatalf(logging.ExitCodeFileSysErr, "write file [%s] failed: %s", filePath, err)
 		return
 	}
 	return
+}
+
+func WriteFileWithoutFatal(filePath string, data []byte) error {
+	lock(filePath)
+	defer unlock(filePath)
+	return gulu.File.WriteFileSafer(filePath, data, 0644)
 }
 
 func WriteFileByReader(filePath string, reader io.Reader) (err error) {

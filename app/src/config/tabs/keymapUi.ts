@@ -5,7 +5,9 @@ import {isMac, updateHotkeyTip} from "../../protyle/util/compatibility";
 import {matchHotKey} from "../../protyle/util/hotKey";
 import {Constants} from "../../constants";
 import {hideMessage, showMessage} from "../../dialog/message";
-import {fetchPost} from "../../util/fetch";
+import {fetchPostStrict} from "../../util/fetch";
+import {createSettingSaveQueue} from "../util/saveQueue";
+import {setSettingSaveState} from "../util/saveStatus";
 import {exportLayout} from "../../layout/util";
 import {confirmDialog} from "../../dialog/confirmDialog";
 import {sendGlobalShortcut, sendUnregisterGlobalShortcut} from "../../boot/globalEvent/keydown";
@@ -39,6 +41,10 @@ const genKeymapTabHtml = () => genKeymapToolbarHtml() + genConfigGroup(genKeymap
 
 const bindKeymapToolbar = (root: HTMLElement) => {
     root.querySelector("#keymapRefreshBtn")?.addEventListener("click", () => {
+        if (pendingKeymap) {
+            root.closest(".config__panel")?.querySelector<HTMLButtonElement>('[data-type="settings-save"] button:not(.fn__none)')?.focus();
+            return;
+        }
         void exportLayout({
             cb() {
                 window.location.reload();
@@ -48,21 +54,12 @@ const bindKeymapToolbar = (root: HTMLElement) => {
     });
     root.querySelector("#keymapResetBtn")?.addEventListener("click", () => {
         confirmDialog("⚠️ " + window.scribli.languages.reset, window.scribli.languages.confirmReset, () => {
-            fetchPost("/api/setting/setKeymap", {
-                data: Constants.SCRIBLI_KEYMAP,
-            }, () => {
+            queueKeymap(JSON.parse(JSON.stringify(Constants.SCRIBLI_KEYMAP)), () => {
                 /// #if !BROWSER
                 ipcRenderer.send(Constants.SCRIBLI_CMD, {
                     cmd: "writeLog",
                     msg: "user reset keymap",
                 });
-                if (window.scribli.config.keymap.general.toggleWin.default !== window.scribli.config.keymap.general.toggleWin.custom) {
-                    ipcRenderer.send(Constants.SCRIBLI_CMD, {
-                        cmd: "unregisterGlobalShortcut",
-                        accelerator: window.scribli.config.keymap.general.toggleWin.custom,
-                    });
-                }
-                sendGlobalShortcut(window.scribli.ws.app);
                 /// #endif
                 void exportLayout({
                     cb() {
@@ -220,6 +217,7 @@ const genKeymapListHtml = () => {
         </button>
     </div>
     <div class="fn__hr"></div>
+    <div class="b3-list--empty fn__none" data-keymap-empty role="status">${window.scribli.languages.noMatchingCommands}</div>
     ${genKeymapListBlock(window.scribli.languages.general, generalHtml)}
     ${genKeymapListBlock(window.scribli.languages.editor, editorHtml, true)}
     ${genKeymapListBlock(window.scribli.languages.plugin, pluginHtml, true)}
@@ -228,17 +226,18 @@ const genKeymapListHtml = () => {
 
 const genKeymapRowHtml = (label: string, dataKey: string, custom: string, defaultValue: string) => {
     const keyValue = updateHotkeyTip(custom);
-    return `<label class="b3-list-item b3-list-item--narrow b3-list-item--hide-action">
+    const name = Lute.EscapeHTMLStr(label);
+    return `<div class="b3-list-item b3-list-item--narrow b3-list-item--hide-action">
     <span class="b3-list-item__text">${label}</span>
-    <span data-type="reset" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.reset}">
+    <button type="button" data-type="reset" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.reset}: ${name}">
         <svg><use xlink:href="#iconUndo"></use></svg>
-    </span>
-    <span data-type="clear" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.remove}">
+    </button>
+    <button type="button" data-type="clear" class="b3-list-item__action b3-tooltips b3-tooltips__w" aria-label="${window.scribli.languages.remove}: ${name}">
         <svg><use xlink:href="#iconTrashcan"></use></svg>
-    </span>
-    <span data-type="update" class="config-keymap__key">${keyValue}</span>
-    <input data-key="${dataKey}" data-value="${custom}" data-default="${defaultValue}" class="b3-text-field fn__none" value="${keyValue}" spellcheck="false" autocomplete="off" inputmode="none" readonly>
-</label>`;
+    </button>
+    <button type="button" data-type="update" aria-label="${name}: ${keyValue}" class="config-keymap__key">${keyValue}</button>
+    <input aria-label="${name}" data-key="${dataKey}" data-value="${custom}" data-default="${defaultValue}" class="b3-text-field fn__none" value="${keyValue}" spellcheck="false" autocomplete="off" inputmode="none" readonly>
+</div>`;
 };
 
 const EDITOR_KEYMAP_SEGMENTS = ["general", "insert", "heading", "list", "table"] as const satisfies readonly (keyof Config.IKeymapEditor)[];
@@ -246,6 +245,7 @@ const EDITOR_KEYMAP_SEGMENTS = ["general", "insert", "heading", "list", "table"]
 const isEditorKeymapSegment = (key: string): key is keyof Config.IKeymapEditor =>
     (EDITOR_KEYMAP_SEGMENTS as readonly string[]).includes(key);
 
+let pendingKeymap: Config.IKeymap | undefined;
 const getKeymapTemplateAndConfig = (keys: string): {
     template: Record<string, Config.IKey>;
     config: Record<string, Config.IKey>;
@@ -254,13 +254,13 @@ const getKeymapTemplateAndConfig = (keys: string): {
     if (parts.length === 1 && parts[0] === "general") {
         return {
             template: Constants.SCRIBLI_KEYMAP.general,
-            config: window.scribli.config.keymap.general,
+            config: (pendingKeymap || window.scribli.config.keymap).general,
         };
     }
     if (parts[0] === "editor" && isEditorKeymapSegment(parts[1])) {
         return {
             template: Constants.SCRIBLI_KEYMAP.editor[parts[1]],
-            config: window.scribli.config.keymap.editor[parts[1]],
+            config: (pendingKeymap || window.scribli.config.keymap).editor[parts[1]],
         };
     }
     return {template: {}, config: {}};
@@ -294,12 +294,12 @@ const genKeymapListBlock = (title: string, html: string, open = false) => {
 };
 
 const genKeymapToggle = (title: string, open?: boolean) =>
-    `<div class="b3-list-item b3-list-item--narrow toggle">
+    `<button type="button" aria-expanded="${!!open}" class="b3-list-item b3-list-item--narrow toggle">
     <span class="b3-list-item__toggle b3-list-item__toggle--hl">
         <svg class="b3-list-item__arrow${open ? " b3-list-item__arrow--open" : ""}"><use xlink:href="#iconRight"></use></svg>
     </span>
     <span class="b3-list-item__text ft__on-surface">${title}</span>
-</div>`;
+</button>`;
 
 const buildKeymapPluginCommandHtml = (item: Plugin) => {
     const pluginKeyPrefix = `plugin${Constants.ZWSP}${item.name}${Constants.ZWSP}`;
@@ -358,8 +358,16 @@ const bindKeymapList = (root: HTMLElement) => {
         sendGlobalShortcut(window.scribli.ws.app);
     });
     searchKeymapElement.addEventListener("keydown", (event: KeyboardEvent) => {
+        if (event.key === "Tab") return;
         event.stopPropagation();
         event.preventDefault();
+        if (event.key === "Escape") {
+            searchKeymapElement.value = "";
+            searchKeymapElement.dataset.keymap = "";
+            searchKeymapList(keymapListElement, searchElement.value, "");
+            searchElement.focus();
+            return;
+        }
         const keymapStr = getKeymapString(event);
         searchKeymapElement.value = updateHotkeyTip(keymapStr);
         searchKeymapElement.dataset.keymap = keymapStr;
@@ -370,7 +378,13 @@ const bindKeymapList = (root: HTMLElement) => {
         searchKeymapElement.value = "";
         searchKeymapElement.dataset.keymap = "";
         resetKeymapList(keymapListElement);
+        searchElement.focus();
     });
+    const syncButton = (input: HTMLInputElement) => {
+        const button = input.previousElementSibling;
+        button.textContent = input.value;
+        button.setAttribute("aria-label", `${input.getAttribute("aria-label")}: ${input.value}`);
+    };
     keymapListElement.addEventListener("click", (event) => {
         let target = event.target as HTMLElement;
         while (target && !target.isEqualNode(keymapListElement)) {
@@ -379,7 +393,7 @@ const bindKeymapList = (root: HTMLElement) => {
                 const inputElement = target.parentElement.querySelector(".b3-text-field") as HTMLInputElement;
                 inputElement.value = updateHotkeyTip(inputElement.getAttribute("data-default"));
                 inputElement.setAttribute("data-value", inputElement.getAttribute("data-default"));
-                inputElement.previousElementSibling.textContent = inputElement.value;
+                syncButton(inputElement);
                 setKeymapFromDom(root);
                 event.preventDefault();
                 event.stopPropagation();
@@ -387,7 +401,7 @@ const bindKeymapList = (root: HTMLElement) => {
             } else if (type === "clear") {
                 const inputElement = target.parentElement.querySelector(".b3-text-field") as HTMLInputElement;
                 inputElement.value = "";
-                inputElement.previousElementSibling.textContent = "";
+                syncButton(inputElement);
                 inputElement.setAttribute("data-value", "");
                 setKeymapFromDom(root);
                 event.preventDefault();
@@ -410,6 +424,7 @@ const bindKeymapList = (root: HTMLElement) => {
                 event.stopPropagation();
                 break;
             } else if (target.classList.contains("toggle")) {
+                target.setAttribute("aria-expanded", String(target.nextElementSibling.classList.contains("fn__none")));
                 if (target.nextElementSibling.classList.contains("fn__none")) {
                     target.firstElementChild.firstElementChild.classList.add("b3-list-item__arrow--open");
                     target.nextElementSibling.classList.remove("fn__none");
@@ -424,20 +439,24 @@ const bindKeymapList = (root: HTMLElement) => {
             target = target.parentElement;
         }
     });
-    let timeout: number;
     const getKeymapInput = (target: EventTarget | null): HTMLInputElement | null =>
-        (target as HTMLElement)?.closest?.("label.b3-list-item")?.querySelector("input") as HTMLInputElement || null;
+        target instanceof HTMLInputElement && target.hasAttribute("data-key") ? target : null;
     keymapListElement.addEventListener("keydown", (event: KeyboardEvent) => {
         const inputElement = getKeymapInput(event.target);
-        if (!inputElement) {
+        if (!inputElement || event.key === "Tab") {
             return;
         }
         event.stopPropagation();
         event.preventDefault();
+        if (event.key === "Escape") {
+            inputElement.blur();
+            (inputElement.previousElementSibling as HTMLButtonElement).focus();
+            return;
+        }
+        if (event.repeat || event.isComposing || ["Shift", "Alt", "Meta", "Control"].includes(event.key)) return;
         const keymapStr = getKeymapString(event);
         const adoptKeymapStr = updateHotkeyTip(keymapStr);
-        clearTimeout(timeout);
-        timeout = window.setTimeout(() => {
+        if (keymapStr) {
             const keys = inputElement.getAttribute("data-key").split(Constants.ZWSP);
             let hasConflict = false;
             if (["⌘", "⇧", "⌥", "⌃"].includes(keymapStr.at(-1) ?? "")) {
@@ -454,7 +473,7 @@ const bindKeymapList = (root: HTMLElement) => {
             }
             if (!hasConflict) {
                 const conflictTips: string[] = [];
-                for (const inputItem of root.querySelectorAll<HTMLInputElement>(`label.b3-list-item input[data-value="${CSS.escape(keymapStr)}"]`)) {
+                for (const inputItem of root.querySelectorAll<HTMLInputElement>(`#keymapList input[data-value="${CSS.escape(keymapStr)}"]`)) {
                     if (inputItem === inputElement) {
                         continue;
                     }
@@ -462,7 +481,7 @@ const bindKeymapList = (root: HTMLElement) => {
                     const secondElement = thirdElement.parentElement.previousElementSibling;
                     const firstElement = secondElement.parentElement.previousElementSibling;
                     const tipParts: string[] = [];
-                    if (firstElement.classList.contains("b3-list-item")) {
+                    if (firstElement?.classList.contains("b3-list-item")) {
                         tipParts.push(firstElement.textContent.trim());
                     }
                     tipParts.push(secondElement.textContent.trim());
@@ -483,7 +502,7 @@ const bindKeymapList = (root: HTMLElement) => {
             inputElement.setAttribute("data-value", keymapStr);
             inputElement.value = adoptKeymapStr;
             setKeymapFromDom(root);
-        }, Constants.TIMEOUT_TRANSITION);
+        }
     });
     keymapListElement.addEventListener("focusout", (event: FocusEvent) => {
         const inputElement = getKeymapInput(event.target);
@@ -491,11 +510,9 @@ const bindKeymapList = (root: HTMLElement) => {
             return;
         }
         sendGlobalShortcut(window.scribli.ws.app);
-        setTimeout(() => {
-            inputElement.classList.add("fn__none");
-            inputElement.previousElementSibling.textContent = inputElement.value;
-            inputElement.previousElementSibling.classList.remove("fn__none");
-        }, Constants.TIMEOUT_INPUT);
+        inputElement.classList.add("fn__none");
+        syncButton(inputElement);
+        inputElement.previousElementSibling.classList.remove("fn__none");
     });
     keymapListElement.addEventListener("focusin", (event: FocusEvent) => {
         if (!getKeymapInput(event.target)) {
@@ -600,6 +617,8 @@ const searchKeymapList = (keymapListElement: HTMLElement, keywords: string, keym
 };
 
 const finishKeymapListSearch = (keymapListElement: HTMLElement, isFiltering: boolean) => {
+    keymapListElement.querySelector("[data-keymap-empty]").classList.toggle("fn__none",
+        !isFiltering || !!keymapListElement.querySelector(".b3-list-item--hide-action:not(.fn__none)"));
     const keymapListBlocks = keymapListElement.querySelectorAll(":scope > .b3-list");
     const editorBlock = keymapListBlocks[1] as HTMLElement | undefined;
     if (editorBlock) {
@@ -609,6 +628,9 @@ const finishKeymapListSearch = (keymapListElement: HTMLElement, isFiltering: boo
     if (pluginBlock) {
         toggleKeymapSearchItem(pluginBlock, isFiltering);
     }
+    keymapListElement.querySelectorAll(".toggle").forEach(toggle => {
+        toggle.setAttribute("aria-expanded", String(!toggle.nextElementSibling.classList.contains("fn__none")));
+    });
 };
 
 const toggleKeymapSearchItem = (editorKeymapElement: HTMLElement, isFiltering: boolean) => {
@@ -627,9 +649,9 @@ const toggleKeymapSearchItem = (editorKeymapElement: HTMLElement, isFiltering: b
 };
 
 const setKeymapFromDom = (root: HTMLElement) => {
-    const data: Config.IKeymap = JSON.parse(JSON.stringify(Constants.SCRIBLI_KEYMAP));
-    data.plugin = window.scribli.config.keymap.plugin || {};
-    root.querySelectorAll("label.b3-list-item input").forEach((item) => {
+    const data: Config.IKeymap = JSON.parse(JSON.stringify(pendingKeymap || window.scribli.config.keymap));
+    data.plugin ||= {};
+    root.querySelectorAll("#keymapList input[data-key]").forEach((item) => {
         const keys = item.getAttribute("data-key").split(Constants.ZWSP);
         const newHotkey = item.getAttribute("data-value");
         if (keys[0] === "general") {
@@ -638,11 +660,18 @@ const setKeymapFromDom = (root: HTMLElement) => {
             data.editor[keys[1]][keys[2]].custom = newHotkey;
         } else if (keys[0] === "plugin") {
             data.plugin[keys[1]][keys[2]].custom = newHotkey;
-            const plugin = window.scribli.ws.app.plugins.find((item) => item.name === keys[1]);
-            const command = plugin?.commands.find((item) => item.langKey === keys[2]);
-            if (!command) {
-                return;
-            }
+        }
+    });
+    queueKeymap(data);
+};
+
+const applyKeymap = (data: Config.IKeymap) => {
+    const oldToggleWin = window.scribli.config.keymap.general.toggleWin.custom;
+    window.scribli.config.keymap = data;
+    for (const plugin of window.scribli.ws.app.plugins) {
+        for (const command of plugin.commands) {
+            const newHotkey = data.plugin?.[plugin.name]?.[command.langKey]?.custom;
+            if (newHotkey === undefined) continue;
             /// #if !BROWSER
             if (command.globalCallback && command.customHotkey && command.customHotkey !== newHotkey) {
                 ipcRenderer.send(Constants.SCRIBLI_CMD, {
@@ -653,24 +682,34 @@ const setKeymapFromDom = (root: HTMLElement) => {
             /// #endif
             command.customHotkey = newHotkey;
         }
-    });
-    const oldToggleWin = window.scribli.config.keymap.general.toggleWin.custom;
-    window.scribli.config.keymap = data;
-    fetchPost("/api/setting/setKeymap", {
-        data,
-    }, () => {
-        /// #if !BROWSER
+    }
+    /// #if !BROWSER
+    if (oldToggleWin !== data.general.toggleWin.custom) {
         ipcRenderer.send(Constants.SCRIBLI_CMD, {
-            cmd: "writeLog",
-            msg: "user update keymap:" + JSON.stringify(window.scribli.config.keymap),
+            cmd: "unregisterGlobalShortcut",
+            accelerator: oldToggleWin,
         });
-        if (oldToggleWin !== window.scribli.config.keymap.general.toggleWin.custom) {
-            ipcRenderer.send(Constants.SCRIBLI_CMD, {
-                cmd: "unregisterGlobalShortcut",
-                accelerator: oldToggleWin,
-            });
-        }
-        sendGlobalShortcut(window.scribli.ws.app);
-        /// #endif
+    }
+    sendGlobalShortcut(window.scribli.ws.app);
+    /// #endif
+};
+
+const keymapQueue = createSettingSaveQueue<{data: Config.IKeymap}>({
+    read: () => ({data: window.scribli.config.keymap}),
+    async save(payload) {
+        await fetchPostStrict("/api/setting/setKeymap", payload);
+        return payload;
+    },
+    apply: ({data}) => applyKeymap(data),
+    status(state) {
+        setSettingSaveState("keymap", state, keymapQueue.retry);
+        if (state === "saved") pendingKeymap = undefined;
+    },
+});
+
+const queueKeymap = (data: Config.IKeymap, applied?: () => void) => {
+    pendingKeymap = data;
+    keymapQueue.patch("data", data, () => {
+        if (pendingKeymap === data) applied?.();
     });
 };

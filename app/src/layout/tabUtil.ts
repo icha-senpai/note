@@ -25,6 +25,7 @@ import {Constants} from "../constants";
 import {fetchPost} from "../util/fetch";
 import {isWindow} from "../util/functions";
 import {Wnd} from "./Wnd";
+import {prepareWindowClose} from "../window/closeWin";
 
 export const setTabPosition = (onlyPadding = false, onlyClear = false) => {
     const isWindowMode = isWindow();
@@ -75,7 +76,9 @@ export const setTabPosition = (onlyPadding = false, onlyClear = false) => {
 
             if (isWindowMode) {
                 if (headerRect.right === centerRect.right) {
-                    (headerElement.lastElementChild as HTMLElement).style.marginRight = document.querySelector(".toolbar__window").clientWidth - 4 + "px";
+                    const width = document.querySelector(".toolbar__window").clientWidth;
+                    document.body.style.setProperty("--window-controls-width", width + "px");
+                    (headerElement.lastElementChild as HTMLElement).style.marginRight = width - 4 + "px";
                 }
             } else {
                 if (headerRect.right < toolbarDragRect.right && headerRect.right === centerRect.right) {
@@ -435,24 +438,31 @@ const pushRootID = (rootIDs: string[], item: Tab) => {
 };
 
 export const closeTabByType = (tab: Tab, type: "closeOthers" | "closeAll" | "other", tabs?: Tab[]) => {
+    if (isWindow() && type !== "other") {
+        const targets = tab.parent.children.filter(item => (type !== "closeOthers" || item !== tab) && !item.headElement.classList.contains("item--pin"));
+        const editors = targets.flatMap(item => item.model instanceof Editor && item.model.editor ? [item.model.editor.protyle] : []);
+        if (editors.some(editor => editor.element.inert)) return;
+        editors.forEach(editor => editor.element.inert = true);
+        void prepareWindowClose(editors).then(saved => {
+            editors.forEach(editor => editor.element.inert = false);
+            if (saved) closePreparedTabs(tab, type, targets);
+        });
+        return;
+    }
+    closePreparedTabs(tab, type, tabs);
+};
+
+const closePreparedTabs = (tab: Tab, type: "closeOthers" | "closeAll" | "other", tabs?: Tab[]) => {
     const rootIDs: string[] = [];
-    if (type === "closeOthers") {
-        for (let index = 0; index < tab.parent.children.length; index++) {
-            const item = tab.parent.children[index];
-            if (item.id !== tab.id && !item.headElement.classList.contains("item--pin")) {
-                pushRootID(rootIDs, item);
-                item.parent.removeTab(item.id, true, false);
-                index--;
-            }
-        }
-    } else if (type === "closeAll") {
-        for (let index = 0; index < tab.parent.children.length; index++) {
-            const item = tab.parent.children[index];
-            if (!item.headElement.classList.contains("item--pin")) {
-                pushRootID(rootIDs, item);
-                item.parent.removeTab(item.id, true);
-                index--;
-            }
+    if (type === "closeOthers" || type === "closeAll") {
+        // An upload can veto closing a tab. Visit each original tab at most once.
+        for (const item of tabs || tab.parent.children.slice()) {
+            if (!tab.parent.children.includes(item)) continue;
+            if ((type === "closeOthers" && item === tab) || item.headElement.classList.contains("item--pin")) continue;
+            const count = rootIDs.length;
+            pushRootID(rootIDs, item);
+            item.parent.removeTab(item.id, true, type === "closeAll");
+            if (item.parent.children.includes(item)) rootIDs.length = count;
         }
     } else if (tabs.length > 0) {
         for (let index = 0; index < tabs.length; index++) {
@@ -464,9 +474,9 @@ export const closeTabByType = (tab: Tab, type: "closeOthers" | "closeAll" | "oth
     if (rootIDs.length > 0) {
         fetchPost("/api/storage/batchUpdateRecentDocCloseTime", {rootIDs});
     }
-    if (tab.headElement.parentElement && !tab.headElement.parentElement.querySelector(".item--focus")) {
-        tab.parent.switchTab(tab.headElement, true);
-    } else if (tab.parent.children.length > 0) {
-        tab.parent.switchTab(tab.parent.children[tab.parent.children.length - 1].headElement, true);
+    const remaining = tab.parent.children;
+    if (remaining.length && !remaining.some(item => item.headElement.classList.contains("item--focus"))) {
+        const next = remaining.includes(tab) ? tab : remaining[remaining.length - 1];
+        tab.parent.switchTab(next.headElement, true);
     }
 };

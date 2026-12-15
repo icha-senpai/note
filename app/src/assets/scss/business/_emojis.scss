@@ -8,6 +8,15 @@
   height: 100%;
   box-sizing: border-box;
 
+  [role="button"]:focus-visible {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -2px;
+  }
+
+  [role="alert"]:not(:empty) {
+    padding: 4px 8px;
+  }
+
   &__tabheader {
     display: flex;
     border-bottom: 1px solid var(--b3-border-color);

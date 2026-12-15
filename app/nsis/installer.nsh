@@ -48,15 +48,26 @@ FunctionEnd
     ${EndIf}
 
     !insertmacro WriteInstallLog "installer-start version=${VERSION} package=$EXEPATH"
+!macroend
+
+; Replace electron-builder's forced termination path for both install and uninstall.
+!macro customCheckAppRunning
     Push $R8
-    Push $R7
-    nsExec::Exec 'TASKKILL /F /IM "Scribli.exe"'
-    Pop $R8
-    ; Do not terminate unrelated applications named Inkwell. The attached engine exits with Scribli.
-    nsExec::Exec 'TASKKILL /F /IM "Scribli-Kernel.exe"'
-    Pop $R7
-    !insertmacro WriteInstallLog "process-cleanup-complete version=${VERSION} app-result=$R8 legacy-engine-result=$R7"
-    Pop $R7
+    ${Do}
+        ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R8
+        ${nsProcess::Unload}
+        ${If} $R8 == 603
+            ${ExitDo}
+        ${EndIf}
+        ${If} $R8 != 0
+            MessageBox MB_OK|MB_ICONSTOP "Could not check whether Scribli is running (error $R8)." /SD IDOK
+            SetErrorLevel 1
+            Quit
+        ${EndIf}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Save your work and quit Scribli, including the tray icon, then choose Retry." /SD IDCANCEL IDRETRY +3
+        SetErrorLevel 1
+        Quit
+    ${Loop}
     Pop $R8
 !macroend
 
@@ -81,7 +92,6 @@ FunctionEnd
 !macro customInstall
     !insertmacro RegisterMarkdownOpenWith
     !insertmacro WriteInstallLog "payload-extracted version=${VERSION} target=$INSTDIR"
-    RMDir /r "$PROFILE\AppData\Local\scribli-updater"
     nsExec::ExecToLog 'cmd /c mklink /H "$INSTDIR\resources\inkwell\scribli.exe" "$INSTDIR\resources\inkwell\Inkwell.exe" 2>nul || ver>nul'
     ${If} $installMode == "all"
         nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\inkwell\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"Machine\");if((-not $p) -or -not ($p.Split(\";\") -contains $k)){$p=\"$k;$p\";[Environment]::SetEnvironmentVariable(\"Path\",$p,\"Machine\")}else{Write-Host \"already in PATH\"}"'
@@ -94,26 +104,8 @@ FunctionEnd
 !macro customUnInstall
     ${IfNot} ${isUpdated}
         !insertmacro UnregisterMarkdownOpenWith
-        IfFileExists "$PROFILE\.config\scribli\*.*" 0 skipConfigDelete
-            MessageBox MB_YESNO "Do you want to delete the global configuration ($PROFILE\.config\scribli\)?$\n" \
-                /SD IDYES IDYES AcceptedRMConf IDNO SkippedRMConf
-                AcceptedRMConf:
-                    RMDir /r "$PROFILE\.config\scribli\"
-                SkippedRMConf:
-        skipConfigDelete:
     ${EndIf}
 
-    ${IfNot} ${isUpdated}
-        IfFileExists "$PROFILE\Scribli\*.*" 0 skipWorkspaceDelete
-            MessageBox MB_YESNO "Do you want to completely delete the default workspace ($PROFILE\Scribli\)?$\n" \
-                /SD IDNO IDYES AcceptedRMWorkspace IDNO SkippedRMWrokspace
-                AcceptedRMWorkspace:
-                    RMDir /r "$PROFILE\Scribli\"
-                SkippedRMWrokspace:
-        skipWorkspaceDelete:
-    ${EndIf}
-
-    RMDir /r "$PROFILE\AppData\Local\scribli-updater"
     ${If} $installMode == "all"
         nsExec::ExecToLog 'powershell -NoProfile -Command "$k=\"$INSTDIR\resources\inkwell\";$p=[Environment]::GetEnvironmentVariable(\"Path\",\"Machine\");if($p){$a=$p.Split(\";\") | ?{$_ -and ($_ -ne $k)};$p=[string]::Join(\";\",$a);[Environment]::SetEnvironmentVariable(\"Path\",$p,\"Machine\")}"'
     ${Else}

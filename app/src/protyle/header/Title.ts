@@ -12,7 +12,7 @@ import {MenuItem} from "../../menus/Menu";
 import {openFileAttr,} from "../../menus/commonMenuItem";
 import {Constants} from "../../constants";
 import {matchHotKey} from "../util/hotKey";
-import {isMac, readText} from "../util/compatibility";
+import {readText} from "../util/compatibility";
 import * as dayjs from "dayjs";
 import {openFileById} from "../../editor/util";
 import {getDocDisplayName, isEncryptedBox} from "../../util/pathName";
@@ -25,7 +25,7 @@ import {hideTooltip} from "../../dialog/tooltip";
 import {commonClick} from "../wysiwyg/commonClick";
 import {openTitleMenu} from "./openTitleMenu";
 import {electronUndo} from "../undo";
-import {enableLuteMarkdownSyntax, restoreLuteMarkdownSyntax} from "../util/paste";
+import {enableLuteMarkdownSyntax, pasteTarget, restoreLuteMarkdownSyntax} from "../util/paste";
 import {queueTransaction} from "../util/transactionQueue";
 
 export class Title {
@@ -34,6 +34,8 @@ export class Title {
     private timeout: number;
     private pendingRename: () => Promise<void>;
     private renameResult = Promise.resolve();
+    private failedLockRename?: {id: string, title: string, result: Promise<void>};
+    private draftRoot?: string;
     private invalidRename = false;
     private pasteTimeout: number;
     private pendingPaste: () => void;
@@ -41,18 +43,42 @@ export class Title {
     constructor(protyle: IProtyle) {
         this.element = document.createElement("div");
         this.element.className = "protyle-title";
+        // Detached windows can expose this field before the document ID and saved title arrive.
+        this.element.inert = true;
         if (window.scribli.config.editor.displayBookmarkIcon) {
             this.element.classList.add("protyle-wysiwyg--attr");
         }
         if (protyle.options.render?.titleShowTop) {
             this.element.innerHTML = '<div class="protyle-attr"></div>';
         } else {
-            this.element.innerHTML = `<span aria-label="${isMac() ? window.scribli.languages.gutterTip2 : window.scribli.languages.gutterTip2.replace("⇧", "Shift+")}" data-position="west" class="protyle-title__icon ariaLabel"><svg><use xlink:href="#iconFile"></use></svg></span>
+            this.element.innerHTML = `<button type="button" aria-label="${window.scribli.languages.documentMenu}" aria-description="${window.scribli.languages.documentMenuHint}" data-position="west" class="protyle-title__icon ariaLabel"><svg><use xlink:href="#iconFile"></use></svg></button>
 <div contenteditable="true" spellcheck="${window.scribli.config.editor.spellcheck}" class="protyle-title__input" data-tip="${window.scribli.languages._kernel[16]}"> </div><div class="protyle-attr"></div>`;
             this.editElement = this.element.querySelector(".protyle-title__input");
+            const pasteTitle = async (plain: boolean) => {
+                const stillCurrent = pasteTarget(protyle, this.editElement);
+                if (!stillCurrent) return;
+                let text = await readText() || "";
+                if (!text || !stillCurrent()) return;
+                if (plain) {
+                    text = text.replace(/<<assets\//g, "__@lt2assets/@__").replace(/>>/g, "__@gt2@__");
+                    text = text.replace(/</g, ";;;lt;;;").replace(/>/g, ";;;gt;;;");
+                    text = text.replace(/__@lt2assets\/@__/g, "<<assets/").replace(/__@gt2@__/g, ">>");
+                    enableLuteMarkdownSyntax(protyle);
+                    try {
+                        text = protyle.lute.BlockDOM2EscapeMarkerContent(protyle.lute.Md2BlockDOM(text));
+                    } finally {
+                        restoreLuteMarkdownSyntax(protyle);
+                    }
+                    text = text.replace(/;;;lt;;;[^;]+;;;gt;;;/g, "");
+                }
+                const value = replaceFileName(text);
+                if (value && document.execCommand("insertText", false, value)) this.rename(protyle);
+            };
             this.editElement.addEventListener("paste", (event: ClipboardEvent) => {
                 event.stopPropagation();
                 event.preventDefault();
+                const stillCurrent = pasteTarget(protyle, this.editElement);
+                if (!stillCurrent) return;
                 let text = event.clipboardData.getData("text/scribli") || event.clipboardData.getData("text/Scribli");
                 if (text) {
                     try {
@@ -65,9 +91,12 @@ export class Title {
                 } else {
                     text = event.clipboardData.getData("text/plain");
                 }
+                const value = replaceFileName(text);
+                if (!value) return;
                 this.pendingPaste = () => {
                     this.pendingPaste = undefined;
-                    document.execCommand("insertText", false, replaceFileName(text));
+                    if (!stillCurrent()) return;
+                    document.execCommand("insertText", false, value);
                     this.rename(protyle);
                 };
                 this.pasteTimeout = window.setTimeout(() => this.pendingPaste?.(), 0);
@@ -105,18 +134,7 @@ export class Title {
                 if (matchHotKey("⇧⌘V", event)) {
                     event.preventDefault();
                     event.stopPropagation();
-                    let textPlain = await readText() || "";
-                    if (textPlain) {
-                        textPlain = textPlain.replace(/<<assets\//g, "__@lt2assets/@__").replace(/>>/g, "__@gt2@__");
-                        textPlain = textPlain.replace(/</g, ";;;lt;;;").replace(/>/g, ";;;gt;;;");
-                        textPlain = textPlain.replace(/__@lt2assets\/@__/g, "<<assets/").replace(/__@gt2@__/g, ">>");
-                        enableLuteMarkdownSyntax(protyle);
-                        let content = protyle.lute.BlockDOM2EscapeMarkerContent(protyle.lute.Md2BlockDOM(textPlain));
-                        restoreLuteMarkdownSyntax(protyle);
-                        content = content.replace(/;;;lt;;;[^;]+;;;gt;;;/g, "");
-                        document.execCommand("insertText", false, replaceFileName(content));
-                        this.rename(protyle);
-                    }
+                    await pasteTitle(true);
                     return;
                 }
                 if (matchHotKey(window.scribli.config.keymap.general.enterBack.custom, event)) {
@@ -191,6 +209,8 @@ export class Title {
             });
             const iconElement = this.element.querySelector(".protyle-title__icon") as HTMLElement;
             iconElement.addEventListener("click", (event) => {
+                event.stopPropagation();
+                event.preventDefault();
                 if (event.shiftKey) {
                     const docInfoParam: IObject = {
                         id: protyle.block.rootID
@@ -262,13 +282,7 @@ export class Title {
                         if (document.queryCommandSupported("paste")) {
                             document.execCommand("paste");
                         } else {
-                            try {
-                                const text = await readText() || "";
-                                document.execCommand("insertText", false, replaceFileName(text));
-                                this.rename(protyle);
-                            } catch (e) {
-                                console.log(e);
-                            }
+                            await pasteTitle(false);
                         }
                     }
                 }).element);
@@ -277,16 +291,8 @@ export class Title {
                     label: window.scribli.languages.pasteAsPlainText,
                     accelerator: "⇧⌘V",
                     click: async () => {
-                        let textPlain = await readText() || "";
-                        textPlain = textPlain.replace(/<<assets\//g, "__@lt2assets/@__").replace(/>>/g, "__@gt2@__");
-                        textPlain = textPlain.replace(/</g, ";;;lt;;;").replace(/>/g, ";;;gt;;;");
-                        textPlain = textPlain.replace(/__@lt2assets\/@__/g, "<<assets/").replace(/__@gt2@__/g, ">>");
-                        enableLuteMarkdownSyntax(protyle);
-                        let content = protyle.lute.BlockDOM2EscapeMarkerContent(protyle.lute.Md2BlockDOM(textPlain));
-                        restoreLuteMarkdownSyntax(protyle);
-                        content = content.replace(/;;;lt;;;[^;]+;;;gt;;;/g, "");
-                        document.execCommand("insertText", false, replaceFileName(content));
-                        this.rename(protyle);
+                        focusByRange(range);
+                        await pasteTitle(true);
                     }
                 }).element);
                 window.scribli.menus.menu.append(new MenuItem({
@@ -318,6 +324,7 @@ export class Title {
     }
 
     private rename(protyle: IProtyle) {
+        this.failedLockRename = undefined;
         clearTimeout(this.timeout);
         this.pendingRename = undefined;
         if (!validateName(this.editElement.textContent, this.editElement)) {
@@ -328,12 +335,13 @@ export class Title {
             return false;
         }
         this.invalidRename = false;
+        this.draftRoot = protyle.block?.rootID;
         hideTooltip();
         this.pendingRename = () => {
             const fileName = replaceFileName(this.editElement.textContent);
             if (fileName !== this.editElement.textContent) {
                 const offset = getSelectionOffset(this.editElement);
-                this.setTitle(fileName);
+                this.editElement.textContent = fileName;
                 focusByOffset(this.editElement, offset.start, offset.end);
             }
             return queueTransaction(protyle, () => fetchPostStrict("/api/filetree/renameDoc", {
@@ -345,6 +353,23 @@ export class Title {
         this.timeout = window.setTimeout(() => {
             void this.flushPendingRename().catch(() => undefined);
         }, Constants.TIMEOUT_INPUT);
+    }
+
+    public async prepareLock(protyle: IProtyle) {
+        const id = protyle.block.rootID;
+        const title = this.editElement.textContent;
+        const prior = this.failedLockRename;
+        this.failedLockRename = undefined;
+        if (!this.pendingRename && !this.invalidRename && prior?.id === id && prior.title === title && prior.result === this.renameResult) {
+            this.rename(protyle);
+        }
+        const result = this.flushPendingRename();
+        try {
+            await result;
+        } catch (error) {
+            if (result === this.renameResult) this.failedLockRename = {id, title, result};
+            throw error;
+        }
     }
 
     public flushPendingRename(): Promise<void> {
@@ -359,11 +384,17 @@ export class Title {
         this.pendingRename = undefined;
         if (task) {
             this.renameResult = task();
+            const result = this.renameResult;
+            void result.then(() => {
+                if (this.renameResult === result && !this.pendingRename) this.draftRoot = undefined;
+            }, () => undefined);
         }
         return this.renameResult;
     }
 
     public setTitle(title: string, empty = false) {
+        // A reload can return the old stored title while a rename is pending or rejected.
+        if (this.draftRoot && this.draftRoot === this.element.dataset.nodeId && !this.invalidRename) return;
         if (nbsp2space(title) !== nbsp2space(this.editElement.textContent)) {
             this.editElement.textContent = empty ? "" : title;
         }
@@ -388,6 +419,7 @@ export class Title {
         protyle.wysiwyg.renderCustom(response.data.ial);
         this.element.setAttribute("data-render", "true");
         this.setTitle(response.data.ial.title, response.data.ial[Constants.CUSTOM_SY_TITLE_EMPTY] === "true");
+        this.element.inert = false;
         if (protyle.model?.parent) {
             protyle.model.parent.updateTitle(getDocDisplayName(response.data.name, response.data.ial[Constants.CUSTOM_SY_TITLE_EMPTY] === "true"));
         }

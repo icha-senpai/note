@@ -1,6 +1,6 @@
 import {getAllModels, getAllWnds} from "../../layout/getAll";
 import {addLoading} from "../ui/initUI";
-import {fetchPost} from "../../util/fetch";
+import {fetchPost, fetchPostStrict} from "../../util/fetch";
 import {Constants} from "../../constants";
 import {hideAllElements, hideElements} from "../ui/hideElements";
 import {hasClosestByClassName} from "../util/hasClosest";
@@ -97,20 +97,39 @@ export const fullscreen = (element: Element, btnElement?: Element) => {
 
 const locking = new WeakSet<IProtyle>();
 
-export const updateReadonly = async (target: Element, protyle: IProtyle) => {
+const widthSaves = new WeakMap<IProtyle, Promise<void>>();
+
+export const updateDocumentWidth = (protyle: IProtyle, value: string) => {
+    const id = protyle.block.rootID;
+    const pending = widthSaves.get(protyle) || Promise.resolve();
+    const save = pending.then(async () => {
+        if (protyle.disabled || window.scribli.config.readonly || !protyle.element.isConnected || protyle.block.rootID !== id) return;
+        try {
+            await fetchPostStrict("/api/attr/setBlockAttrs", {id, attrs: {[Constants.CUSTOM_SY_FULLWIDTH]: value}});
+        } catch {
+            showMessage(window.scribli.languages.settingsSaveFailed, 5000, "error");
+        }
+    });
+    widthSaves.set(protyle, save);
+    return save;
+};
+
+export const updateReadonly = async (target: Element, protyle: IProtyle, requested?: boolean) => {
     const icon = target?.querySelector("use");
     const unavailable = () => window.scribli.config.readonly || protyle.element.getAttribute("disabled-forever") === "true";
     if (!icon || unavailable() || locking.has(protyle)) {
         return;
     }
-    const lock = icon.getAttribute("xlink:href") === "#iconUnlock";
+    const lock = requested ?? (icon.getAttribute("xlink:href") === "#iconUnlock");
+    if (requested !== undefined && (requested === protyle.disabled || window.scribli.config.editor.readOnly)) return;
+    if (lock) protyle.wysiwyg.element.dispatchEvent(new Event("cancel-media-resize"));
     const id = protyle.block.rootID;
     const temporary = window.scribli.config.editor.readOnly;
     if (lock && protyle.title) {
         locking.add(protyle);
         const title = protyle.title.editElement?.textContent;
         try {
-            await protyle.title.flushPendingRename();
+            await protyle.title.prepareLock(protyle);
         } catch {
             showMessage(window.scribli.languages.titleLockSaveFailed, 6000, "error");
             return;
@@ -129,6 +148,13 @@ export const updateReadonly = async (target: Element, protyle: IProtyle) => {
             enableProtyle(protyle);
         }
     } else {
-        fetchPost("/api/attr/setBlockAttrs", {id, attrs: {[Constants.CUSTOM_SY_READONLY]: String(lock)}});
+        locking.add(protyle);
+        try {
+            await fetchPostStrict("/api/attr/setBlockAttrs", {id, attrs: {[Constants.CUSTOM_SY_READONLY]: String(lock)}});
+        } catch {
+            showMessage(window.scribli.languages.settingsSaveFailed, 5000, "error");
+        } finally {
+            locking.delete(protyle);
+        }
     }
 };

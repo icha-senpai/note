@@ -31,7 +31,6 @@ import (
 	"github.com/icha-senpai/note/inkwell/sql"
 	"github.com/icha-senpai/note/inkwell/treenode"
 	"github.com/icha-senpai/note/inkwell/util"
-	"github.com/icha-senpai/note/third_party/forks/filelock"
 	"github.com/icha-senpai/note/third_party/forks/gulu"
 	"github.com/icha-senpai/note/third_party/forks/logging"
 	"github.com/icha-senpai/note/third_party/forks/lute/ast"
@@ -64,7 +63,7 @@ func GetFlashcardsByBlockIDs(blockIDs []string) (ret []*Block) {
 	}
 
 	cards := deck.GetCardsByBlockIDs(blockIDs)
-	blocks, _, _ := getCardsBlocks(cards, 1, math.MaxInt)
+	blocks, _, _ := getCardsBlocks(cards, 1, math.MaxInt, nil)
 
 	for _, blockID := range blockIDs {
 		found := false
@@ -124,7 +123,24 @@ func SetFlashcardsDueTime(cardDues []*SetFlashcardDueTime) (err error) {
 }
 
 func ResetFlashcards(typ, id, deckID string, blockIDs []string) error {
-	return resetFlashcards(typ, id, deckID, blockIDs, nil)
+	return resetFlashcards(typ, id, deckID, blockIDs, nil, "")
+}
+
+func ResetPreviewedFlashcards(typ, id, deckID, revision string) error {
+	if revision == "" || deckID == "" {
+		return errors.New("refresh the study preview before resetting")
+	}
+	return resetFlashcards(typ, id, deckID, nil, nil, revision)
+}
+
+// Include every card in the scope, independent of page size and display order.
+func previewRevision(deckID string, cards []riff.Card) string {
+	revisions := make([]string, len(cards))
+	for i, card := range cards {
+		revisions[i] = scheduleRevision(deckID, card)
+	}
+	sort.Strings(revisions)
+	return resourceHash([]byte(deckID + ":" + strings.Join(revisions, ":")))
 }
 
 type CardReset struct {
@@ -136,10 +152,10 @@ func ResetCurrentFlashcard(deckID, blockID string, reset *CardReset) error {
 	if reset == nil || reset.ScheduleRevision == "" || !ast.IsNodeIDPattern(reset.CardID) || !ast.IsNodeIDPattern(deckID) || !ast.IsNodeIDPattern(blockID) {
 		return errors.New("select one card and its current schedule")
 	}
-	return resetFlashcards("", "", deckID, []string{blockID}, reset)
+	return resetFlashcards("", "", deckID, []string{blockID}, reset, "")
 }
 
-func resetFlashcards(typ, id, deckID string, blockIDs []string, reset *CardReset) error {
+func resetFlashcards(typ, id, deckID string, blockIDs []string, reset *CardReset, revision string) error {
 	FlushTxQueue()
 	release, err := util.TryWorkspaceWrite()
 	if err != nil {
@@ -200,6 +216,9 @@ func resetFlashcards(typ, id, deckID string, blockIDs []string, reset *CardReset
 			selected = d.GetBlockIDs()
 		}
 		cards := d.GetCardsByBlockIDs(selected)
+		if revision != "" && previewRevision(key, cards) != revision {
+			return errors.New("study deck changed; refresh before resetting")
+		}
 		if reset != nil && (len(cards) != 1 || cards[0].ID() != reset.CardID || scheduleRevision(key, cards[0]) != reset.ScheduleRevision) {
 			return errors.New("study card changed; refresh before resetting")
 		}
@@ -297,58 +316,30 @@ var (
 	deckLock = sync.Mutex{}
 )
 
-func GetNotebookFlashcards(boxID string, page, pageSize int) (blocks []*Block, total, pageCount int) {
+func GetNotebookFlashcards(boxID string, page, pageSize int) (blocks []*Block, total, pageCount int, revision string) {
+	lockStudyDecks()
+	defer deckLock.Unlock()
 	blocks = []*Block{}
-
-	entries, err := os.ReadDir(filepath.Join(util.DataDir, boxID))
-	if err != nil {
-		logging.LogErrorf("read dir failed: %s", err)
-		return
-	}
-
-	var rootIDs []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-
-		if !strings.HasSuffix(entry.Name(), ".sy") {
-			continue
-		}
-
-		rootIDs = append(rootIDs, strings.TrimSuffix(entry.Name(), ".sy"))
-	}
-
-	var treeBlockIDs []string
-	for _, rootID := range rootIDs {
-		_, blockIDs := getTreeSubTreeChildBlocks(rootID)
-		treeBlockIDs = append(treeBlockIDs, blockIDs...)
-	}
-	treeBlockIDs = gulu.Str.RemoveDuplicatedElem(treeBlockIDs)
 
 	deck := Decks[builtinDeckID]
 	if nil == deck {
 		return
 	}
+	_, blockIDs := getBoxBlocks(boxID)
+	cards := deck.GetCardsByBlockIDs(blockIDs)
 
-	var allBlockIDs []string
-	deckBlockIDs := deck.GetBlockIDs()
-	for _, blockID := range deckBlockIDs {
-		if gulu.Str.Contains(blockID, treeBlockIDs) {
-			allBlockIDs = append(allBlockIDs, blockID)
-		}
-	}
-	allBlockIDs = gulu.Str.RemoveDuplicatedElem(allBlockIDs)
-	cards := deck.GetCardsByBlockIDs(allBlockIDs)
-
-	blocks, total, pageCount = getCardsBlocks(cards, page, pageSize)
+	revision = previewRevision(builtinDeckID, cards)
+	blocks, total, pageCount = getCardsBlocks(cards, page, pageSize, nil)
 	return
 }
 
-func GetTreeFlashcards(rootID string, page, pageSize int) (blocks []*Block, total, pageCount int) {
+func GetTreeFlashcards(rootID string, page, pageSize int) (blocks []*Block, total, pageCount int, revision string) {
+	lockStudyDecks()
+	defer deckLock.Unlock()
 	blocks = []*Block{}
 	cards := getTreeSubTreeFlashcards(rootID)
-	blocks, total, pageCount = getCardsBlocks(cards, page, pageSize)
+	revision = previewRevision(builtinDeckID, cards)
+	blocks, total, pageCount = getCardsBlocks(cards, page, pageSize, nil)
 	return
 }
 
@@ -390,13 +381,19 @@ func getTreeFlashcards(rootID string) (ret []riff.Card) {
 	return
 }
 
-func GetDeckFlashcards(deckID string, page, pageSize int) (blocks []*Block, total, pageCount int) {
+func GetDeckFlashcards(deckID string, page, pageSize int) (blocks []*Block, total, pageCount int, revision string) {
+	lockStudyDecks()
+	defer deckLock.Unlock()
 	blocks = []*Block{}
 	var cards []riff.Card
+	owners := make(map[riff.Card]*riff.Deck)
 	if "" == deckID {
 		for _, deck := range Decks {
 			blockIDs := deck.GetBlockIDs()
-			cards = append(cards, deck.GetCardsByBlockIDs(blockIDs)...)
+			for _, card := range deck.GetCardsByBlockIDs(blockIDs) {
+				owners[card] = deck
+				cards = append(cards, card)
+			}
 		}
 	} else {
 		deck := Decks[deckID]
@@ -406,13 +403,17 @@ func GetDeckFlashcards(deckID string, page, pageSize int) (blocks []*Block, tota
 
 		blockIDs := deck.GetBlockIDs()
 		cards = append(cards, deck.GetCardsByBlockIDs(blockIDs)...)
+		revision = previewRevision(deckID, cards)
+		for _, card := range cards {
+			owners[card] = deck
+		}
 	}
 
-	blocks, total, pageCount = getCardsBlocks(cards, page, pageSize)
+	blocks, total, pageCount = getCardsBlocks(cards, page, pageSize, owners)
 	return
 }
 
-func getCardsBlocks(cards []riff.Card, page, pageSize int) (blocks []*Block, total, pageCount int) {
+func getCardsBlocks(cards []riff.Card, page, pageSize int, owners map[riff.Card]*riff.Deck) (blocks []*Block, total, pageCount int) {
 	// sort by due date asc
 	sort.Slice(cards, func(i, j int) bool {
 		due1 := cards[i].(*riff.FSRSCard).C.Due
@@ -457,16 +458,21 @@ func getCardsBlocks(cards []riff.Card, page, pageSize int) (blocks []*Block, tot
 
 	for i, b := range blocks {
 		if nil == b {
-			blocks[i] = &Block{
+			b = &Block{
 				ID:      blockIDs[i],
 				Content: Conf.Language(180),
 			}
-
-			continue
+			blocks[i] = b
 		}
 
 		b.RiffCardID = cards[i].ID()
 		b.RiffCard = getRiffCard(cards[i].(*riff.FSRSCard).C)
+		deckID := builtinDeckID
+		if owner := owners[cards[i]]; owner != nil {
+			deckID = owner.ID
+			b.RiffDeckID, b.RiffDeckName = owner.ID, owner.Name
+		}
+		b.RiffCard.ScheduleRevision = scheduleRevision(deckID, cards[i])
 	}
 	return
 }
@@ -882,6 +888,39 @@ func (tx *Transaction) doRemoveFlashcards(operation *Operation) (ret *TxErr) {
 	deckID := operation.DeckID
 	blockIDs := operation.BlockIDs
 
+	if operation.removeDeck {
+		if deckID == builtinDeckID {
+			return &TxErr{code: TxErrCodePushMsg, msg: "cannot delete the built-in deck"}
+		}
+		deck, err := tx.study.deck(deckID, false)
+		if err != nil {
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+		}
+		blockIDs = deck.GetBlockIDs()
+		if operation.ExpectedSchedule != "" && (operation.expectedDeckName != deck.Name ||
+			operation.ExpectedSchedule != previewRevision(deckID, deck.GetCardsByBlockIDs(blockIDs))) {
+			return &TxErr{code: TxErrCodePushMsg, msg: "study deck changed; refresh before deleting"}
+		}
+		if len(blockIDs) > 0 {
+			if err = tx.removeBlocksDeckAttr(blockIDs, deckID); err != nil {
+				return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+			}
+		}
+		for _, ext := range []string{".deck", ".cards"} {
+			tx.study.sources["storage/riff/"+deckID+ext].Deleted = true
+		}
+		return nil
+	}
+	if operation.ExpectedSchedule != "" {
+		deck, err := tx.study.deck(deckID, false)
+		if err != nil {
+			return &TxErr{code: TxErrCodePushMsg, msg: err.Error()}
+		}
+		cards := deck.GetCardsByBlockIDs(blockIDs)
+		if len(blockIDs) != 1 || len(cards) != 1 || scheduleRevision(deckID, cards[0]) != operation.ExpectedSchedule {
+			return &TxErr{code: TxErrCodePushMsg, msg: "study card changed; refresh before removing"}
+		}
+	}
 	if err := tx.removeBlocksDeckAttr(blockIDs, deckID); err != nil {
 		return &TxErr{code: TxErrCodeWriteTree, msg: err.Error(), id: deckID}
 	}
@@ -1118,13 +1157,7 @@ func RenameDeck(deckID, name string) (err error) {
 	if deck == nil {
 		return errors.New("study deck unavailable")
 	}
-	deck.Name = name
-	err = deck.Save()
-	if err != nil {
-		logging.LogErrorf("save deck [%s] failed: %s", deckID, err)
-		return
-	}
-	return
+	return deck.Rename(name)
 }
 
 func StudyDeckByID(id string) *riff.Deck {
@@ -1133,31 +1166,16 @@ func StudyDeckByID(id string) *riff.Deck {
 	return Decks[id]
 }
 
-func RemoveDeck(deckID string) (err error) {
-	lockStudyDecks()
-	defer deckLock.Unlock()
+func RemoveDeck(deckID string) error {
+	return RemovePreviewedDeck(deckID, "", "")
+}
 
-	if Decks[deckID] == nil {
-		return errors.New("study deck unavailable")
-	}
-
-	riffSavePath := getRiffDir()
-	deckPath := filepath.Join(riffSavePath, deckID+".deck")
-	if filelock.IsExist(deckPath) {
-		if err = filelock.Remove(deckPath); err != nil {
-			return
-		}
-	}
-
-	cardsPath := filepath.Join(riffSavePath, deckID+".cards")
-	if filelock.IsExist(cardsPath) {
-		if err = filelock.Remove(cardsPath); err != nil {
-			return
-		}
-	}
-
-	loadFlashcardsLocked()
-	return
+func RemovePreviewedDeck(deckID, name, revision string) error {
+	FlushTxQueue()
+	return PerformTxSync(&Transaction{DoOperations: []*Operation{{
+		Action: "removeFlashcards", DeckID: deckID, removeDeck: true,
+		expectedDeckName: name, ExpectedSchedule: revision,
+	}}})
 }
 
 func CreateDeck(name string) (deck *riff.Deck, err error) {
@@ -1176,12 +1194,12 @@ func createDeck0(name string, deckID string) (deck *riff.Deck, err error) {
 		return
 	}
 	deck.Name = name
-	Decks[deckID] = deck
 	err = deck.Save()
 	if err != nil {
 		logging.LogErrorf("save deck [%s] failed: %s", deckID, err)
 		return
 	}
+	Decks[deckID] = deck
 	return
 }
 
