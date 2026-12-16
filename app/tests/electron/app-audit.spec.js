@@ -5590,7 +5590,18 @@ test("Reusable passages follow edits independently and reject a stale pin", asyn
     }
 });
 
-test("Writing desk embeds only reviewed source images in an offline proof", async ({browserName: _browserName}, testInfo) => {
+const openBookPanel = async (page, title, panel) => {
+    const shelf = page.locator(".manuscript-shelf:visible");
+    if (await shelf.evaluate(el => el.open)) await shelf.locator(".manuscript-shelf__refresh").click();
+    else await shelf.locator("summary").click();
+    await shelf.getByText(title, {exact: true}).click();
+    const writer = page.locator(".writer:visible");
+    await writer.locator(`[data-act="${panel}"]`).click();
+    await expect(page.locator(`.desk-guide--${panel}`)).toBeVisible();
+    return writer;
+};
+
+test("Publish embeds only reviewed source images in an offline proof", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
     const {page, api, workspace} = scribli;
@@ -5618,10 +5629,8 @@ test("Writing desk embeds only reviewed source images in an offline proof", asyn
         expect(draft.html).not.toContain(asset);
         expect(draft.html).toContain("Missing figure");
         expect(draft.html).toBe((await api("/api/knowledge/call", {notebook, action: "manuscripts", ...query})).draft.html);
-        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
-        await page.getByText("Writing desk", {exact: true}).last().click();
-        const desk = page.locator(".writing-desk");
-        await desk.getByText("Split preview").click();
+        await openBookPanel(page, "Illustrated report", "publish");
+        const desk = page.locator(".desk-guide--publish");
         await desk.getByLabel("Include local images").check();
         await expect(desk.locator("[data-image-summary]")).toHaveText("Images included: 1 / Images omitted: 1");
         const image = desk.frameLocator("iframe").getByAltText("Chapter diagram");
@@ -5651,7 +5660,7 @@ test("Writing desk embeds only reviewed source images in an offline proof", asyn
     }
 });
 
-test("Writing desk shares research sources and restores one earlier edition without rewriting other citations", async ({browserName: _browserName}, testInfo) => {
+test("Research shares sources and restores one earlier edition without rewriting other citations", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
     const {page, api} = scribli;
@@ -5672,10 +5681,8 @@ test("Writing desk shares research sources and restores one earlier edition with
             layout: {references: true}, sections: blocks.map(object => ({object, pinned: true}))}});
         const manuscriptID = saved.draft.id;
         const read = () => api("/api/knowledge/call", {notebook, action: "manuscripts", manuscriptID});
-        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
-        await page.getByText("Writing desk", {exact: true}).last().click();
-        const desk = page.locator(".writing-desk");
-        await desk.getByText("Research sources", {exact: true}).click();
+        await openBookPanel(page, "Methods", "research");
+        const desk = page.locator(".desk-guide--research");
         await desk.getByText("Add research source", {exact: true}).click();
         await desk.getByLabel("Source title", {exact: true}).fill("First edition");
         await desk.getByLabel("Author or speaker").fill("A. Writer");
@@ -5715,7 +5722,7 @@ test("Writing desk shares research sources and restores one earlier edition with
     }
 });
 
-test("Writing desk assembles native sections, compares pins and restores reviewed text", async ({browserName: _browserName}, testInfo) => {
+test("Manuscript panels assemble native sections, compare pins and restore reviewed text", async ({browserName: _browserName}, testInfo) => {
     void _browserName;
     const scribli = await launchScribli(testInfo, {share: true, workspaceArg: false});
     const {page, api} = scribli;
@@ -5736,9 +5743,15 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
             sections: [{object: paragraph, heading: "Evidence", pinned: true, notes: "Not for publication", citation: "Interview 7"}]}});
         const manuscriptID = saved.draft.id;
         expect(saved.draft.markdown).toContain("**reviewed**");
-        await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click({force: true});
-        await page.getByText("Writing desk", {exact: true}).last().click();
+        const writer = await openBookPanel(page, "Field notes", "add");
         const desk = page.locator(".writing-desk");
+        const switchPanel = async key => {
+            await desk.getByText("Back to writing", {exact: true}).click();
+            await expect(desk).toHaveCount(0);
+            await writer.locator(`[data-act="${key}"]`).click();
+            await expect(page.locator(`.desk-guide--${key}`)).toBeVisible();
+        };
+        const confirm = page.locator(".b3-dialog--open #confirmDialogConfirmBtn");
         await expect(desk.locator("main pre")).toContainText("reviewed");
         await desk.getByLabel("Section source", {exact: true}).selectOption(doc);
         await desk.getByText("Add section", {exact: true}).click();
@@ -5746,7 +5759,8 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
         await second.getByPlaceholder("Optional heading").fill("Introduction");
         await second.getByLabel("Editorial stage").selectOption("review");
         await second.getByText("Move up", {exact: true}).click();
-        await desk.getByText("Save manuscript", {exact: true}).click();
+        await desk.locator("[data-w=save]").click();
+        await expect(desk.locator("[data-w=save]")).toBeDisabled();
         await expect(desk.locator("main pre").first()).toContainText("reviewed");
         const read = () => api("/api/knowledge/call", {action: "manuscripts", notebook, manuscriptID});
         const edited = await read();
@@ -5757,17 +5771,21 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
         expect(fs.readFileSync(nativePath)).toEqual(before);
         await updateBlock(scribli, paragraph, "Changed after review");
         await expect.poll(async () => (await read()).draft.sections[1].changed).toBe(true);
-        await desk.locator("[data-w=reload]").click();
-        await expect(desk.locator("main section").first().locator("pre")).toHaveText("Changed after review");
-        await expect(second.locator("pre").first()).toContainText("reviewed");
+        await switchPanel("review");
+        await desk.locator("nav button").first().click();
+        await expect(desk.locator(".review-reader:visible")).toHaveText("Changed after review");
+        await desk.locator("nav button").nth(1).click();
+        await expect(second.locator(".review-reader")).toContainText("reviewed");
         await second.getByText("Compare current source").click();
         await second.getByText("Use current source").click();
         await desk.locator("[data-w=save]").click();
         await expect.poll(async () => (await client("manuscripts", {manuscriptID})).draft.sections[1].markdown).toBe("Changed after review");
+        await switchPanel("history");
         await desk.getByLabel("Manuscript versions").selectOption(edited.revision);
         await desk.getByText("Preview version").click();
         await expect(second.locator("pre").first()).toContainText("reviewed");
         await desk.getByText("Restore version").click();
+        await confirm.click();
         await expect(desk.locator("[data-w=restore]")).toBeHidden();
         const restored = await read();
         expect(restored.draft.sections[1].markdown).toContain("reviewed");
@@ -5778,27 +5796,30 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
         }});
         const thread = suggestion.draft.sections[0].threads[0];
         expect(thread.state).toBe("open");
-        await desk.locator("[data-w=reload]").click();
+        await switchPanel("review");
+        await desk.locator("nav button").first().click();
         const panel = desk.locator(".writing-review").first();
-        await panel.locator("summary").first().click();
-        await expect(panel.locator("[data-threads] del")).toHaveText("after");
-        await expect(panel.locator("[data-threads] ins")).toHaveText("during");
-        await panel.getByText("Show passage").click();
-        expect(await panel.getByLabel("Select a passage").evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd))).toBe("after");
+        await panel.locator(".review-item").first().click();
+        await expect(panel.locator("del")).toHaveText("after");
+        await expect(panel.locator("ins")).toHaveText("during");
+        await expect(panel.locator("mark.current")).toHaveText("after");
         await panel.getByPlaceholder("Reply").fill("Confirmed against the transcript");
         await panel.getByRole("button", {name: "Reply", exact: true}).click();
         await expect(panel).toContainText("Confirmed against the transcript");
         await panel.getByText("Accept and pin").click();
-        await expect(panel.locator("[data-threads] article")).toHaveAttribute("data-state", "accepted");
+        await expect(panel.locator(".review-reader")).toHaveText("Changed during review");
         const accepted = await read();
         expect(accepted.draft.sections[0].pinned).toBe(true);
         expect(accepted.draft.markdown).toContain("Changed during review");
         expect(accepted.draft.markdown).not.toContain("Confirmed against");
         expect((await getBlockKramdown(scribli, paragraph)).kramdown).toContain("Changed after review");
-        await panel.getByLabel("Select a passage").evaluate(el => el.setSelectionRange(0, 7));
+        await panel.locator(".review-reader").evaluate(el => {
+            window.getSelection().setBaseAndExtent(el.firstChild, 0, el.firstChild, 7);
+            el.dispatchEvent(new MouseEvent("mouseup"));
+        });
         await panel.locator("[data-proposal]").fill("Verify first word");
         await panel.getByText("Add comment", {exact: true}).click();
-        await expect(panel.locator("[data-threads] article")).toHaveCount(2);
+        await expect(panel.locator(".review-history")).toContainText("Verify first word");
         const reviewed = await client("manuscripts", {manuscriptID});
         const comment = reviewed.draft.sections[0].threads[1];
         expect(comment.quote).toBe("Changed");
@@ -5806,7 +5827,8 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
             editorial: {operation: "resolve", id: comment.id, section: current.id}});
         expect(resolved.draft.sections[0].threads[1].state).toBe("resolved");
         await desk.locator("[data-w=reload]").click();
-        await expect(panel.locator("article").last()).toHaveAttribute("data-state", "resolved");
+        await expect(panel.locator(".review-body article")).toHaveAttribute("data-state", "resolved");
+        await switchPanel("publish");
         await desk.getByText("Print layout", {exact: true}).click();
         await desk.getByPlaceholder("Author or byline").fill("Research team");
         await expect(desk.getByPlaceholder("Author or byline")).toHaveValue("Research team");
@@ -5836,18 +5858,22 @@ test("Writing desk assembles native sections, compares pins and restores reviewe
         });
         expect(geometry).toBe(true);
         await desk.getByText("Split preview").click();
-        await panel.locator("summary").first().click();
+        await switchPanel("review");
+        await desk.locator("nav button").first().click();
+        await panel.getByText("New comment", {exact: true}).click();
         await panel.getByText("Track changes in Markdown").click();
         await panel.getByLabel("Edit proposed text").fill("Changed before review");
         await panel.getByText("Submit as one suggestion").click();
-        const last = panel.locator("[data-threads] article").last();
+        const last = panel.locator(".review-body article").last();
         await expect(last.locator("del")).toHaveText("during");
         await expect(last.locator("ins")).toHaveText("before");
         await last.getByText("Accept and pin").click();
-        await expect(desk.locator("main section").first().locator("pre").first()).toHaveText("Changed before review");
+        await expect(panel.locator(".review-reader")).toHaveText("Changed before review");
+        await switchPanel("history");
         await desk.getByLabel("Manuscript versions").selectOption(edited.revision);
         await desk.getByText("Preview version").click();
         await desk.getByText("Restore only this section").first().click();
+        await confirm.click();
         await expect(desk.locator("[data-w=restore]")).toBeHidden();
         const partial = await read();
         expect(partial.draft.layout.byline).toBe("Research team");

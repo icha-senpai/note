@@ -7,6 +7,12 @@ import (
 	"github.com/icha-senpai/note/inkwell/model"
 )
 
+func editorialNoteSchema() Property {
+	return Property{Type: "array", Description: "Private to the manuscript, excluded from publication. Omit to preserve; [] clears. Quote and zero-based Unicode start apply to sections only.", Items: &Property{Type: "object", Required: []string{"title"}, Properties: map[string]Property{
+		"id": {Type: "string"}, "title": {Type: "string"}, "text": {Type: "string"}, "category": {Type: "string"}, "priority": {Type: "string", Enum: []string{"normal", "low", "high"}}, "done": {Type: "boolean"}, "quote": {Type: "string"}, "start": {Type: "integer"},
+	}}}
+}
+
 func init() {
 	report := Property{Type: "object", Description: "Database report definition without revision, drill or page", Properties: map[string]Property{
 		"row": {Type: "string"}, "column": {Type: "string"}, "measure": {Type: "string"}, "dateField": {Type: "string"}, "period": {Type: "string"}, "from": {Type: "string"}, "through": {Type: "string"}, "capture": {Type: "string"},
@@ -95,6 +101,8 @@ func init() {
 			"restoreSection":  {Type: "string", Description: "Optional saved section ID for restoreRevision. Restore just this section, including its pin and reviews, keeping the rest of the current outline."},
 			"manuscript": {Type: "object", Description: "Full outline. Omit id to create. Section IDs and hashes come from draft. To refresh a changed pin supply its liveHash as hash.", Required: []string{"title", "sections"}, Properties: map[string]Property{
 				"id": {Type: "string"}, "title": {Type: "string"}, "goal": {Type: "integer"}, "archived": {Type: "boolean"},
+				"editorialNotes": editorialNoteSchema(),
+				"emptyFolders":   {Type: "array", Description: "Empty outline folders. Index counts preceding sections. Omit to preserve; [] clears.", Items: &Property{Type: "object", Required: []string{"name", "index"}, Properties: map[string]Property{"name": {Type: "string"}, "index": {Type: "integer"}}}},
 				"sources": {Type: "array", Description: "Reusable references scoped to this manuscript. Omit to preserve existing entries. IDs are stable 1-64 character alphanumeric keys with optional underscores and hyphens.", Items: &Property{Type: "object", Required: []string{"id", "title"}, Properties: map[string]Property{
 					"id": {Type: "string"}, "title": {Type: "string"}, "author": {Type: "string"}, "date": {Type: "string"}, "identifier": {Type: "string"},
 				}}},
@@ -105,6 +113,8 @@ func init() {
 				}},
 				"sections": {Type: "array", Items: &Property{Type: "object", Required: []string{"object"}, Properties: map[string]Property{
 					"id": {Type: "string"}, "object": {Type: "string", Description: "Document, block or capture ID"}, "heading": {Type: "string"}, "notes": {Type: "string"}, "citation": {Type: "string"},
+					"editorialNotes": editorialNoteSchema(),
+					"folder":         {Type: "string", Description: "Outline group, not included in publication"}, "scene": {Type: "boolean", Description: "Display as a scene in the writing outline"},
 					"citations": {Type: "array", Description: "Ordered source references. Omit to preserve; [] clears.", Items: &Property{Type: "object", Required: []string{"source"}, Properties: map[string]Property{"source": {Type: "string"}, "locator": {Type: "string"}}}},
 					"stage":     {Type: "string", Enum: []string{"draft", "review", "revised", "final"}}, "goal": {Type: "integer"}, "exclude": {Type: "boolean"}, "pinned": {Type: "boolean"}, "hash": {Type: "string"},
 				}}},
@@ -395,9 +405,22 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 		result.Manuscripts[i].Layout.Byline = redactSensitiveText(result.Manuscripts[i].Layout.Byline)
 	}
 	if d := result.Draft; d != nil {
+		redactNotes := func(notes []model.EditorialNote) {
+			for i := range notes {
+				n := &notes[i]
+				n.Title = redactSensitiveText(n.Title)
+				n.Category = redactSensitiveText(n.Category)
+				n.Text = redactSensitiveText(n.Text)
+				n.Quote = redactSensitiveText(n.Quote)
+			}
+		}
+		redactNotes(d.EditorialNotes)
 		d.Layout.Byline = redactSensitiveText(d.Layout.Byline)
 		d.Title = redactSensitiveText(d.Title)
 		d.Markdown = redactSensitiveText(d.Markdown)
+		for i := range d.EmptyFolders {
+			d.EmptyFolders[i].Name = redactSensitiveText(d.EmptyFolders[i].Name)
+		}
 		for i := range d.Sources {
 			src := &d.Sources[i]
 			src.Title = redactSensitiveText(src.Title)
@@ -408,7 +431,9 @@ func knowledgeHandler(ctx context.Context, args map[string]any) (CallToolResult,
 		for i := range d.Sections {
 			p := &d.Sections[i]
 			p.Heading = redactSensitiveText(p.Heading)
+			p.Folder = redactSensitiveText(p.Folder)
 			p.Notes = redactSensitiveText(p.Notes)
+			redactNotes(p.EditorialNotes)
 			p.Citation = redactSensitiveText(p.Citation)
 			for j := range p.Citations {
 				p.Citations[j].Locator = redactSensitiveText(p.Citations[j].Locator)

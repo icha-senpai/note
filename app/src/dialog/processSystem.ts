@@ -148,7 +148,7 @@ export const exitScribli = async (setCurrentWorkspace = true) => {
     fetchPost("/api/system/exit", {force: false, setCurrentWorkspace}, (response) => {
         if (response.code === 1) {
             const msgId = showMessage(response.msg, response.data.closeTimeout, "error");
-            const buttonElement = document.querySelector(`#message [data-id="${msgId}"] button`);
+            const buttonElement = document.querySelector(`#message [data-id="${msgId}"] .b3-snackbar__content button.b3-button--white`);
             if (buttonElement) {
                 buttonElement.addEventListener("click", () => {
                     if (response.data.installPkgPath) {

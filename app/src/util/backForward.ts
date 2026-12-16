@@ -24,8 +24,11 @@ const focusStack = async (app: App, stack: IBackStack) => {
     hideElements(["gutter", "toolbar", "hint", "util", "dialog"], stack.protyle);
     let blockElement: HTMLElement;
     if (!document.contains(stack.protyle.element)) {
-        const response = await fetchSyncPost("/api/block/checkBlockExist", {id: stack.protyle.block.rootID});
-        if (!response.data) {
+        // A document can survive replacement of the paragraph saved in history.
+        const rootID = stack.protyle.block.rootID;
+        const ids = Array.from(new Set([rootID, stack.id, stack.zoomId].filter(Boolean)));
+        const response = await fetchSyncPost("/api/block/checkBlocksExist", {ids});
+        if (response.code !== 0 || !stack.id || ids.some(id => !response.data?.[id])) {
             return false;
         }
         let wnd: Wnd;
@@ -42,15 +45,13 @@ const focusStack = async (app: App, stack: IBackStack) => {
                 blockInfoParam.notebook = stack.protyle.notebookId;
             }
             const info = await fetchSyncPost("/api/block/getBlockInfo", blockInfoParam);
-            if (info.code === 3) {
-                showMessage(info.msg);
-                return;
-            }
+            if (info.code === 3) showMessage(info.msg);
+            if (info.code !== 0 || info.data?.rootID !== rootID) return false;
             const tab = new Tab({
                 title: info.data.rootTitle,
                 docIcon: info.data.rootIcon,
                 callback(tab) {
-                    const scrollAttr = saveScroll(stack.protyle, true) as IScrollAttr;
+                    const scrollAttr = (saveScroll(stack.protyle, true) || {}) as IScrollAttr;
                     scrollAttr.rootId = stack.protyle.block.rootID;
                     scrollAttr.focusId = stack.id;
                     scrollAttr.focusStart = stack.position.start;
@@ -103,8 +104,10 @@ const focusStack = async (app: App, stack: IBackStack) => {
                         return true;
                     }
                 });
-                focusByOffset(getContenteditableElement(blockElement), stack.position.start, stack.position.end);
-                scrollCenter(protyle, blockElement, "start");
+                if (blockElement) {
+                    focusByOffset(getContenteditableElement(blockElement), stack.position.start, stack.position.end);
+                    scrollCenter(protyle, blockElement, "start");
+                }
             }
             return true;
         } else {

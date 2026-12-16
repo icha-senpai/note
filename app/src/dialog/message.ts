@@ -87,7 +87,7 @@ export const showMessage = (message: string, timeout = 6000, type = "info", mess
 id="tempMessage"></div>`);
             tempMessages = document.getElementById("tempMessage");
         }
-        tempMessages.insertAdjacentHTML("beforeend", `<div style="background: white;padding: 8px 16px;border-radius: 6px;margin-bottom: 16px;"  
+        tempMessages.insertAdjacentHTML("beforeend", `<div style="background: white;color:#222;padding: 8px 16px;border-radius: 6px;margin-bottom: 16px;"
 data-timeout="${timeout}" 
 data-type="${type}" 
 data-message-id="${messageId || ""}">${message}</div>`);

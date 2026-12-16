@@ -251,6 +251,55 @@ html[data-frontend="browser-desktop"] {
   }
 }
 
+.manuscript-shelf {
+  position: relative;
+  flex: none;
+  border-bottom: 1px solid var(--b3-border-color);
+
+  summary, button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 29px;
+    padding: 3px 8px;
+    box-sizing: border-box;
+    border: none;
+    border-radius: var(--b3-border-radius);
+    background: transparent;
+    color: var(--b3-theme-on-background);
+    cursor: pointer;
+    font: inherit;
+
+    &:hover { background: var(--b3-list-hover); }
+    &:focus-visible { outline: 2px solid var(--b3-theme-primary); outline-offset: -2px; }
+  }
+
+  svg { width: 13px; height: 13px; flex: none; fill: currentColor; }
+  summary { font-weight: 600; list-style: none; }
+  &[open] summary { margin-right: 32px; }
+  &[open] summary svg { transform: rotate(90deg); }
+  &__refresh { position: absolute; top: 0; right: 2px; }
+  &__list {
+    max-height: min(30vh, 320px);
+    overflow-y: auto;
+    padding: 0 6px 6px 12px;
+    color: var(--b3-theme-on-surface);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+    button { width: 100%; text-align: left; }
+    strong, span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    strong { padding: 6px 0 2px; font-size: 12px; }
+    small { flex: none; margin-left: auto; color: var(--b3-theme-on-surface); font-variant-numeric: tabular-nums; }
+    .manuscript-shelf__new { color: var(--b3-theme-primary); }
+    .manuscript-shelf__row {
+      display: flex;
+      button:first-child { min-width: 0; flex: 1; }
+      .manuscript-more { width: 28px; color: var(--b3-theme-on-surface); }
+      .manuscript-more[aria-expanded=true] { background: var(--b3-list-hover); }
+    }
+  }
+}
+
 .file-tree {
   &.sy__bookmark, &.sy__tag, &.sy__outline, &.sy__backlink, &.graph {
     // Keep retry beside the toolbar, clear of bottom-right notifications.

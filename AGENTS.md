@@ -171,6 +171,8 @@ Generated build outputs may change when running build/package commands, but do n
 
 ## 9. Git And Release Safety
 
+For each installable build, increment the patch number for same-feature iterations and small fixes (5.1.x), the minor number for larger feature releases (5.x.0), and the major number for major releases (6.0.0). Keep the desktop package, Inkwell version and Windows version resources aligned.
+
 1. Never run `git commit` or `git push` unless Boss explicitly asks.
 2. Do not revert user changes. If the worktree is dirty, inspect enough to avoid overwriting unrelated edits.
 3. Do not add upstream release, Docker, AUR, app-store, signing, payment, subscription, or cloud-service publishing.

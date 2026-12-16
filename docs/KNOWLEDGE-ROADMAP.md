@@ -69,7 +69,7 @@ The acceptance boundary is selective text and passage recovery, not a general me
 | Passage review and suggestions | `editorial`, `manuscripts`, `save_manuscript` | Read, manage to review | Thread history, stale rejection, reattachment, tracked replacement and section recovery. Accepted edits affect the manuscript copy only. |
 | Publication preparation | `manuscripts`, `save_manuscript` | Read, manage to configure | Shared HTML, references, contents, print styles, split preview and opt-in local JPEG/PNG. Offline PDF rendering tested; physical printer output is not covered. |
 
-See [notebook workspace](API-MCP-SURFACE.md#notebook-workspace), [capture inbox](API-MCP-SURFACE.md#capture-inbox) and [writing desk](API-MCP-SURFACE.md#writing-desk) for the contracts.
+See [notebook workspace](API-MCP-SURFACE.md#notebook-workspace), [capture inbox](API-MCP-SURFACE.md#capture-inbox) and [manuscripts](API-MCP-SURFACE.md#manuscripts) for the contracts.
 
 ## C2 - Document branches
 

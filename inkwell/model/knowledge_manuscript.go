@@ -14,34 +14,82 @@ import (
 )
 
 type Manuscript struct {
-	Sources  []ResearchSource    `json:"sources,omitempty"`
-	Layout   PublicationLayout   `json:"layout"`
-	ID       string              `json:"id"`
-	Title    string              `json:"title"`
-	Goal     int                 `json:"goal"`
-	Archived bool                `json:"archived"`
-	Sections []ManuscriptSection `json:"sections"`
+	EditorialNotes []EditorialNote     `json:"editorialNotes,omitempty"`
+	EmptyFolders   []ManuscriptFolder  `json:"emptyFolders,omitempty"`
+	Sources        []ResearchSource    `json:"sources,omitempty"`
+	Layout         PublicationLayout   `json:"layout"`
+	ID             string              `json:"id"`
+	Title          string              `json:"title"`
+	Goal           int                 `json:"goal"`
+	Archived       bool                `json:"archived"`
+	Sections       []ManuscriptSection `json:"sections"`
+}
+
+// Empty folders have no section on which to store their label. Their position
+// is the number of sections preceding them, independent of publication layout.
+type ManuscriptFolder struct {
+	Name  string `json:"name"`
+	Index int    `json:"index"`
 }
 
 type ManuscriptSection struct {
-	Citations    []ResearchCitation `json:"citations,omitempty"`
-	Threads      []EditorialThread  `json:"threads,omitempty"`
-	ID           string             `json:"id"`
-	Object       string             `json:"object"`
-	Heading      string             `json:"heading"`
-	Stage        string             `json:"stage"`
-	Goal         int                `json:"goal"`
-	Notes        string             `json:"notes"`
-	Citation     string             `json:"citation"`
-	Exclude      bool               `json:"exclude"`
-	Pinned       bool               `json:"pinned"`
-	Hash         string             `json:"hash"`
-	LiveHash     string             `json:"liveHash,omitempty"`
-	LiveMarkdown string             `json:"liveMarkdown,omitempty"`
-	Words        int                `json:"words"`
-	Markdown     string             `json:"markdown,omitempty"`
-	Changed      bool               `json:"changed,omitempty"`
-	Missing      bool               `json:"missing,omitempty"`
+	EditorialNotes []EditorialNote    `json:"editorialNotes,omitempty"`
+	Citations      []ResearchCitation `json:"citations,omitempty"`
+	Threads        []EditorialThread  `json:"threads,omitempty"`
+	ID             string             `json:"id"`
+	Object         string             `json:"object"`
+	Heading        string             `json:"heading"`
+	Folder         string             `json:"folder,omitempty"`
+	Scene          bool               `json:"scene,omitempty"`
+	Stage          string             `json:"stage"`
+	Goal           int                `json:"goal"`
+	Notes          string             `json:"notes"`
+	Citation       string             `json:"citation"`
+	Exclude        bool               `json:"exclude"`
+	Pinned         bool               `json:"pinned"`
+	Hash           string             `json:"hash"`
+	LiveHash       string             `json:"liveHash,omitempty"`
+	LiveMarkdown   string             `json:"liveMarkdown,omitempty"`
+	Words          int                `json:"words"`
+	Markdown       string             `json:"markdown,omitempty"`
+	Changed        bool               `json:"changed,omitempty"`
+	Missing        bool               `json:"missing,omitempty"`
+}
+
+type EditorialNote struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Text     string `json:"text"`
+	Category string `json:"category"`
+	Priority string `json:"priority"`
+	Done     bool   `json:"done"`
+	Quote    string `json:"quote,omitempty"`
+	Start    int    `json:"start,omitempty"`
+}
+
+func normalizeEditorialNotes(notes, previous []EditorialNote, seen map[string]bool, chapter bool) ([]EditorialNote, error) {
+	if notes == nil {
+		notes = previous
+	}
+	notes = slices.Clone(notes)
+	for i := range notes {
+		n := &notes[i]
+		n.Title = strings.TrimSpace(n.Title)
+		if n.ID == "" {
+			n.ID = ast.NewNodeID()
+		}
+		if n.Priority == "" {
+			n.Priority = "normal"
+		}
+		if seen[n.ID] || len(seen) >= 5000 || len(n.ID) > 64 || n.Title == "" || len(n.Title) > 512 ||
+			strings.ContainsAny(n.Title+n.ID+n.Category, "\r\n") || len(n.Text) > 65536 || len(n.Category) > 256 ||
+			!slices.Contains([]string{"low", "normal", "high"}, n.Priority) || len(n.Quote) > 65536 || n.Start < 0 ||
+			(!chapter && n.Quote != "") || (n.Quote == "" && n.Start != 0) {
+			return nil, errors.New("invalid or duplicate editorial note")
+		}
+		seen[n.ID] = true
+	}
+	return notes, nil
 }
 
 type ManuscriptDraft struct {
@@ -153,6 +201,7 @@ func (s *knowledgeState) manuscriptChange(req KnowledgeRequest) (*Manuscript, er
 		return nil, errors.New("invalid manuscript title, goal or section count")
 	}
 	previous := map[string]ManuscriptSection{}
+	var priorNotes []EditorialNote
 	if m.ID == "" {
 		m.ID = ast.NewNodeID()
 	} else {
@@ -163,15 +212,40 @@ func (s *knowledgeState) manuscriptChange(req KnowledgeRequest) (*Manuscript, er
 		if m.Sources == nil {
 			m.Sources = old.Sources
 		}
+		priorNotes = old.EditorialNotes
+		if m.EmptyFolders == nil {
+			m.EmptyFolders = old.EmptyFolders
+		}
 		for _, section := range old.Sections {
 			previous[section.ID] = section
 		}
+	}
+	seen := map[string]bool{}
+	var noteErr error
+	m.EditorialNotes, noteErr = normalizeEditorialNotes(m.EditorialNotes, priorNotes, seen, false)
+	if noteErr != nil {
+		return nil, noteErr
+	}
+	if len(m.EmptyFolders) > 1000 {
+		return nil, errors.New("too many empty folders")
+	}
+	m.EmptyFolders = slices.Clone(m.EmptyFolders)
+	for i := range m.EmptyFolders {
+		f := &m.EmptyFolders[i]
+		f.Name = strings.TrimSpace(f.Name)
+		if f.Name == "" || len(f.Name) > 512 || strings.ContainsAny(f.Name, "\r\n") || f.Index < 0 {
+			return nil, errors.New("invalid empty folder")
+		}
+		f.Index = min(f.Index, len(m.Sections))
 	}
 	if err := m.validateSources(); err != nil {
 		return nil, err
 	}
 	for i := range m.Sections {
 		part := &m.Sections[i]
+		if len(part.Folder) > 512 || strings.ContainsAny(part.Folder, "\r\n") {
+			return nil, errors.New("invalid manuscript folder")
+		}
 		if part.Goal < 0 || len(part.Heading) > 512 || strings.ContainsAny(part.Heading, "\r\n") || len(part.Notes) > 65536 || len(part.Citation) > 4096 {
 			return nil, errors.New("invalid section metadata")
 		}
@@ -188,6 +262,10 @@ func (s *knowledgeState) manuscriptChange(req KnowledgeRequest) (*Manuscript, er
 			return nil, errors.New("unknown, repeated or reassigned section ID")
 		}
 		delete(previous, part.ID)
+		part.EditorialNotes, noteErr = normalizeEditorialNotes(part.EditorialNotes, old.EditorialNotes, seen, true)
+		if noteErr != nil {
+			return nil, noteErr
+		}
 		if part.Citations == nil {
 			part.Citations = old.Citations
 		}
@@ -316,14 +394,29 @@ func (s *knowledgeState) publicationDraft(box, id string, includeImages bool) (*
 	return d, nil
 }
 
+// List counts reflect the saved outline, without reading every live source or
+// adding derived fields to the persisted journal.
+type ManuscriptSummary struct {
+	Manuscript
+	SavedWords int `json:"savedWords"`
+}
+
 func (s *knowledgeState) manuscriptResult(req KnowledgeRequest, result *KnowledgeResult) error {
-	result.Manuscripts = []Manuscript{}
+	result.Manuscripts = []ManuscriptSummary{}
 	for _, m := range s.manuscripts {
+		words := 0
+		for _, section := range m.Sections {
+			if !section.Exclude {
+				words += section.Words
+			}
+		}
 		m.Sections = nil
+		m.EmptyFolders = nil
+		m.EditorialNotes = nil
 		m.Sources = nil
-		result.Manuscripts = append(result.Manuscripts, m)
+		result.Manuscripts = append(result.Manuscripts, ManuscriptSummary{Manuscript: m, SavedWords: words})
 	}
-	slices.SortFunc(result.Manuscripts, func(a, b Manuscript) int { return strings.Compare(a.Title+a.ID, b.Title+b.ID) })
+	slices.SortFunc(result.Manuscripts, func(a, b ManuscriptSummary) int { return strings.Compare(a.Title+a.ID, b.Title+b.ID) })
 	if req.ManuscriptID != "" {
 		d, err := s.publicationDraft(req.Notebook, req.ManuscriptID, req.Action == "manuscripts" && req.IncludeImages)
 		if err != nil {

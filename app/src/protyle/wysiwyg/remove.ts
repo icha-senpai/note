@@ -234,14 +234,16 @@ export const removeBlock = async (protyle: IProtyle, blockElement: Element, rang
             inserts.splice(0, 0, ...foldOperations.undoOperations);
         });
         if (sideElement) {
-            if (protyle.block.showAll && sideElement.classList.contains("protyle-wysiwyg") && protyle.wysiwyg.element.childElementCount === 0) {
+            // A full manuscript chapter also uses CB_GET_ALL, but has no parent to zoom out to.
+            const empty = sideElement === protyle.wysiwyg.element && !sideElement.childElementCount;
+            if (empty && protyle.block.showAll && protyle.block.id !== protyle.block.rootID) {
                 setTimeout(() => {
-                    if (document.contains(protyle.element)) {
+                    if (document.contains(protyle.element) && !protyle.wysiwyg.element.childElementCount) {
                         zoomOut({protyle, id: protyle.block.parent2ID, focusId: protyle.block.parent2ID});
                     }
                 }, Constants.TIMEOUT_INPUT * 2 + 100);
             } else {
-                if ((sideElement.classList.contains("protyle-wysiwyg") && protyle.wysiwyg.element.childElementCount === 0)) {
+                if (empty) {
                     const newID = Lute.NewNodeID();
                     const emptyElement = genEmptyElement(false, true, newID);
                     sideElement.insertAdjacentElement("afterbegin", emptyElement);
@@ -249,13 +251,13 @@ export const removeBlock = async (protyle: IProtyle, blockElement: Element, rang
                         action: "insert",
                         data: emptyElement.outerHTML,
                         id: newID,
-                        parentID: sideElement.getAttribute("data-node-id") || protyle.block.parentID
+                        parentID: sideElement.getAttribute("data-node-id") || protyle.block.parentID || protyle.block.rootID
                     });
                     inserts.push({
                         action: "delete",
                         id: newID,
                     });
-                    sideElement = undefined;
+                    sideElement = emptyElement;
                     focusByWbr(emptyElement, range);
                 }
                 // 
@@ -324,7 +326,7 @@ export const removeBlock = async (protyle: IProtyle, blockElement: Element, rang
         }
         // 
         setTimeout(() => {
-            if (!document.contains(protyle.element)) {
+            if (!document.contains(protyle.element) || !protyle.wysiwyg.element.lastElementChild) {
                 return;
             }
             if (protyle.wysiwyg.element.lastElementChild.getAttribute("data-eof") !== "2" &&

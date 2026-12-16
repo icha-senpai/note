@@ -1,12 +1,24 @@
 import {Dialog} from "./dialog";
 import {confirmDialog} from "./dialog/confirmDialog";
-import {openBranches} from "./history/branches";
-import {openKnowledge} from "./knowledge";
-import {manuscriptReview, ReviewDraft, ReviewSection} from "./manuscriptReview";
+import {manuscriptReview, ReviewDraft, ReviewPosition, ReviewSection} from "./manuscriptReview";
 import {fetchSyncPost} from "./util/fetch";
 import {isBrowser} from "./util/functions";
 
+export interface EditorialNote {
+    id?: string;
+    title: string;
+    text: string;
+    category: string;
+    priority: string;
+    done: boolean;
+    quote?: string;
+    start?: number;
+}
+
 interface Section extends ReviewSection {
+    editorialNotes?: EditorialNote[];
+    folder?: string;
+    scene?: boolean;
     citations?: Array<{source: string; locator: string}>;
     id?: string;
     object: string;
@@ -26,7 +38,9 @@ interface Section extends ReviewSection {
     words?: number;
 }
 
-interface Book {
+export interface Book {
+    editorialNotes?: EditorialNote[];
+    emptyFolders?: Array<{name: string; index: number}>;
     sources?: Array<{id: string; title: string; author: string; date: string; identifier: string}>;
     imagesIncluded?: number;
     imagesOmitted?: number;
@@ -44,7 +58,7 @@ interface Book {
     complete?: boolean;
 }
 
-interface Result {
+export interface Result {
     revision: string;
     manuscripts?: Book[];
     draft?: Book;
@@ -54,8 +68,34 @@ interface Result {
     history?: Array<{revision: string; time: string; source: string}>;
 }
 
-export const openManuscripts = (box: string, documentID = "") => {
+export const manuscriptPayload = (book: Book) => ({
+    editorialNotes: book.editorialNotes || [],
+    emptyFolders: book.emptyFolders || [],
+    id: book.id, title: book.title, goal: book.goal, layout: book.layout, archived: book.archived, sources: book.sources,
+    sections: book.sections.map(p => ({id: p.id, object: p.object, stage: p.stage, heading: p.heading, notes: p.notes,
+        editorialNotes: p.editorialNotes || [], folder: p.folder, scene: p.scene, citation: p.citation, citations: p.citations, pinned: p.pinned, exclude: p.exclude,
+        goal: p.goal, hash: !p.pinned && p.liveHash ? p.liveHash : p.hash})),
+});
+
+export const notifyManuscriptSave = (box: string) => {
+    document.querySelectorAll(".manuscript-shelf").forEach(shelf =>
+        shelf.dispatchEvent(new CustomEvent("manuscripts-changed", {detail: box})));
+};
+
+export type ManuscriptPanel = "publish" | "review" | "research" | "history" | "add" | "settings";
+
+export const openManuscripts = (box: string, documentID: string, selection: string,
+    mode: {panel: ManuscriptPanel; section?: string; refresh?: boolean; onSaved: (book: Book) => void; notes?: (id: string) => void; review?: (id: string) => void}) => {
     const lang = window.scribli.languages;
+    const panelTitle = {publish: lang.publish, review: lang.configGroupReview, research: lang.writerResearch,
+        history: lang.history, add: lang.writerAddExisting, settings: lang.writerSettings}[mode.panel];
+    const publishing = mode.panel === "publish";
+    const reviewing = mode.panel === "review";
+    const history = mode.panel === "history";
+    const adding = mode.panel === "add";
+    const research = mode.panel === "research";
+    const setup = mode.panel === "settings";
+    let savedBook: Book;
     let closed = false;
     let revision = "";
     let dirty = false;
@@ -65,27 +105,26 @@ export const openManuscripts = (box: string, documentID = "") => {
     let page = 1;
     let loading = true;
     let saving = false;
+    let changed = false;
     const drafts = new Map<string, ReviewDraft>();
     const close = (event: CustomEvent<string>) => { if (event.detail === box) dialog.destroy(); };
     const dialog = new Dialog({
-        title: lang.writingDesk, width: "min(1200px, 96vw)", height: "min(880px, 92vh)",
+        title: panelTitle,
+        width: setup ? "min(540px, 96vw)" : "min(1200px, 96vw)", height: setup ? "auto" : "min(880px, 92vh)",
         beforeDismiss: () => {
             if (saving) return false;
             if (!dirty && !drafts.size) return true;
             const focused = document.activeElement as HTMLElement;
             const restore = () => { if (focused?.isConnected) focused.focus(); };
-            const prompt = confirmDialog(lang.writingDesk, lang.writingDiscardClose, () => dialog.destroy(), restore, false, restore);
+            const prompt = confirmDialog(panelTitle, lang.writingDiscardClose, () => dialog.destroy(), restore, false, restore);
             prompt.element.querySelector<HTMLButtonElement>("#cancelDialogConfirmBtn").focus();
             return false;
         },
         content: `<div class="writing-desk">
             <header>
-                <select class="b3-select" aria-label="${lang.writingBook}"></select>
-                <button data-w="new">${lang.writingNew}</button>
                 <button data-w="save">${lang.writingSave}</button>
                 <button data-w="reload">${lang.refresh}</button>
                 <button data-w="archive">${lang.branchArchive}</button>
-                <button data-w="focus">${lang.writingFocus}</button>
                 <button data-w="download">${lang.writingDownload}</button>
                 <button data-w="split">${lang.writingSplit}</button>
                 <button data-w="html">${lang.writingHTML}</button>
@@ -144,11 +183,12 @@ export const openManuscripts = (box: string, documentID = "") => {
             closed = true;
             window.removeEventListener("scribli:closeNotebook", close);
             root.replaceChildren();
+            if (changed || mode.refresh) mode.onSaved(savedBook || book);
         },
     });
     window.addEventListener("scribli:closeNotebook", close);
     const root = dialog.element.querySelector<HTMLElement>(".writing-desk");
-    const [picker, kind, source, version] = Array.from(root.querySelectorAll("select"));
+    const [kind, source, version] = Array.from(root.querySelectorAll("select"));
     const [title, goal, search] = Array.from(root.querySelectorAll<HTMLInputElement>("aside input"));
     const library = root.querySelector<HTMLElement>("[data-library] div");
     const status = root.querySelector("[role=status]");
@@ -164,9 +204,73 @@ export const openManuscripts = (box: string, documentID = "") => {
     const warnings = root.querySelector("[data-warnings]");
     const warningLabels: Record<string, string> = {missing: lang.writingMissing, changed: lang.writingChanged,
         unfinished: lang.writingUnfinished, discussion: lang.writingPending, media: lang.writingMedia};
-    const op = (key: string) => root.querySelector<HTMLButtonElement>(`[data-w="${key}"]`);
+    const actions = new Map(Array.from(root.querySelectorAll<HTMLButtonElement>("[data-w]"), b => [b.dataset.w, b]));
+    const op = (key: string) => actions.get(key);
+    const addSource = root.querySelector<HTMLElement>("[data-add]");
+    const results = root.querySelector<HTMLElement>("[data-results]");
+    const progress = root.querySelector("progress");
+    const progressText = root.querySelector("[data-progress]");
     root.querySelectorAll("button").forEach(b => b.className = "b3-button b3-button--text");
     op("save").className = "b3-button";
+    const positions = new Map<string, ReviewPosition>();
+    let selectedSection = mode?.section;
+    const proofNote = document.createElement("p");
+    const guide = document.createElement("div");
+    const text = (tag: string, value: string) => {
+        const el = document.createElement(tag);
+        el.textContent = value;
+        return el;
+    };
+    {
+        root.classList.add("desk-guide", `desk-guide--${mode.panel}`);
+        const aside = root.querySelector("aside");
+        const header = root.querySelector("header");
+        const back = document.createElement("button");
+        back.className = "b3-button b3-button--text";
+        back.textContent = lang.writerBack;
+        back.onclick = () => Dialog.dismissTop();
+        guide.append(text("strong", ""), text("p", {publish: lang.writerPublishGuide, review: lang.writerReviewGuide,
+            history: lang.writerHistoryGuide, research: lang.writerResearchGuide, add: lang.writerAddGuide, settings: lang.writerSettingsGuide}[mode.panel]));
+        op("save").textContent = lang.writerSaveChanges;
+        const sources = root.querySelector<HTMLDetailsElement>("[data-library]");
+        const layout = root.querySelector<HTMLDetailsElement>(".writing-layout");
+        const imageLabel = images.parentElement;
+        const goalLabel = goal.parentElement;
+        // Only mount controls for the current task. Detached controls cannot
+        // receive keyboard shortcuts or appear in accessibility navigation.
+        header.replaceChildren(guide, op("save"), back);
+        aside.replaceChildren();
+        header.insertBefore(op("reload"), back);
+        if (history || adding) header.append(op("split"));
+        if (history) op("save").hidden = true;
+        if (publishing) {
+            const exportOptions = document.createElement("div");
+            exportOptions.className = "desk-guide__export";
+            op("print").textContent = lang.writerPrint;
+            exportOptions.append(text("h3", lang.writerExport), op("print"), text("p", lang.writerPrintHint),
+                op("html"), text("p", lang.writerHTMLHint), op("download"), text("p", lang.writerMarkdownHint),
+                imageLabel, text("p", lang.writerIncludeHint), imageSummary);
+            aside.append(exportOptions, layout, text("h3", lang.writerChecklist), warnings, op("split"));
+            proofNote.className = "desk-guide__notice";
+            frame.title = lang.writerProof;
+            root.append(proofNote);
+            main.hidden = true;
+        } else if (reviewing) {
+            aside.append(text("h3", lang.writerOutline), nav);
+        } else if (history) {
+            aside.append(text("h3", lang.writingVersions), version, op("preview"), op("restore"), nav);
+            op("reload").textContent = lang.writerCurrent;
+        } else if (research) {
+            sources.open = true;
+            aside.append(sources);
+        } else if (setup) {
+            aside.append(text("label", lang.writingTitle), title, goalLabel, progress, progressText, op("archive"));
+            main.hidden = true;
+        } else if (adding) {
+            if (!selection) aside.append(text("label", lang.writingTitle), title);
+            aside.append(addSource, nav);
+        }
+    }
     const request = async (action: string, args: object = {}): Promise<Result> => {
         if (action === "save_manuscript" || action === "editorial") {
             if (window.scribli.config.readonly || !writable) throw new Error(lang.recordReadOnly);
@@ -174,6 +278,11 @@ export const openManuscripts = (box: string, documentID = "") => {
         }
         const response = await fetchSyncPost(isBrowser() ? "/api/knowledge/call" : "/api/knowledge/desktop",
             {action, notebook: box, ...args}, undefined, true);
+        if ((action === "save_manuscript" || action === "editorial") && response?.code === 0 && response.data?.draft) {
+            changed = true;
+            savedBook = response.data.draft;
+            notifyManuscriptSave(box);
+        }
         if (closed || dialog.element.inert || response?.code || !response?.data) throw new Error(response?.msg || lang.branchUnavailable);
         return response.data;
     };
@@ -186,7 +295,6 @@ export const openManuscripts = (box: string, documentID = "") => {
         status.classList.remove("ft__error");
         try { await work(); } catch (error) {
             if (!closed) {
-                picker.value = book?.id || "";
                 status.classList.add("ft__error");
                 status.textContent = error.message;
             }
@@ -206,14 +314,23 @@ export const openManuscripts = (box: string, documentID = "") => {
         return b;
     };
     const sync = () => {
-        const canEdit = writable && !past;
+        const canEdit = writable && !past && (!book.archived || setup);
         const pending = dirty || drafts.size > 0;
-        picker.disabled = pending;
+        root.dataset.preventClose = String(pending);
+        main.querySelectorAll<HTMLButtonElement>("[data-planner]").forEach(b => b.disabled = pending);
+        guide.firstElementChild.textContent = book.title || lang.writingNew;
+        if (publishing) {
+            proofNote.textContent = dirty ? lang.writerLayoutHint : lang.writerNoProof;
+            proofNote.hidden = !dirty && !!book.html;
+            root.classList.toggle("writing-desk--split", !dirty && !!book.html);
+            main.hidden = dirty || !root.classList.contains("desk-guide--compare");
+            warnings.querySelectorAll("button").forEach(b => b.disabled = dirty);
+        }
         title.readOnly = goal.readOnly = !canEdit;
         settings.disabled = !canEdit;
         op("save").disabled = !canEdit || !dirty || !title.value.trim() || !goal.checkValidity() ||
             [size, margin, spacing].some(el => !el.checkValidity());
-        op("new").disabled = !writable || pending;
+        if (adding && !book.id && !book.sections.length) op("save").disabled = true;
         op("archive").disabled = !canEdit || !book.id || pending;
         op("archive").textContent = book.archived ? lang.restore : lang.branchArchive;
         op("preview").disabled = pending || !version.value;
@@ -226,17 +343,16 @@ export const openManuscripts = (box: string, documentID = "") => {
         if (dirty || !book.html) root.classList.remove("writing-desk--split");
         frame.hidden = !root.classList.contains("writing-desk--split");
         op("split").setAttribute("aria-pressed", String(!frame.hidden));
-        op("focus").setAttribute("aria-pressed", String(root.classList.contains("writing-desk--focus")));
-        root.querySelector<HTMLElement>("[data-add]").hidden = !canEdit;
+        if (publishing) op("split").setAttribute("aria-pressed", String(!main.hidden));
+        addSource.hidden = !canEdit;
         main.querySelectorAll<HTMLButtonElement>("[data-review-conflict]").forEach(control => {
             control.disabled = drafts.has(control.closest("section").dataset.section);
         });
         const words = book.sections.reduce((n, p) => n + (p.exclude ? 0 : p.words || 0), 0);
-        const progress = root.querySelector("progress");
         progress.hidden = !book.goal;
         progress.max = book.goal || 1;
         progress.value = words;
-        root.querySelector("[data-progress]").textContent = `${lang.wordCount}: ${words}${book.goal ? ` / ${book.goal}` : ""}`;
+        progressText.textContent = `${lang.wordCount}: ${words}${book.goal ? ` / ${book.goal}` : ""}`;
     };
     const modified = () => {
         dirty = true;
@@ -250,7 +366,6 @@ export const openManuscripts = (box: string, documentID = "") => {
             breaks: breaks.checked, references: references.checked};
         modified();
     };
-    const results = root.querySelector<HTMLElement>("[data-results]");
     const clearResults = () => {
         source.replaceChildren();
         source.disabled = op("add").disabled = op("prev").disabled = op("next").disabled = true;
@@ -267,7 +382,10 @@ export const openManuscripts = (box: string, documentID = "") => {
         }
         page = requested;
         source.replaceChildren(...result.objects.map(o => new Option(`${o.title} · ${o.id.slice(-7)}`, o.id)));
-        if (result.objects.some(o => o.id === documentID)) source.value = documentID;
+        if (documentID && kind.value === "document" && !search.value && requested === 1) {
+            if (!result.objects.some(o => o.id === documentID)) source.add(new Option(`${lang.knowledgeDocuments} · ${documentID}`, documentID));
+            source.value = documentID;
+        }
         source.disabled = op("add").disabled = !source.value;
         if (!source.value) results.textContent = lang.emptyContent;
         op("prev").disabled = page <= 1;
@@ -281,7 +399,7 @@ export const openManuscripts = (box: string, documentID = "") => {
         nav.replaceChildren();
         title.value = book.title;
         goal.value = String(book.goal);
-        const readOnly = !writable || !!past;
+        const readOnly = !writable || !!past || book.archived || history;
         library.replaceChildren();
         op("source").disabled = readOnly;
         const entries = new Map(book.sources.map(entry => [entry.id, entry]));
@@ -325,11 +443,28 @@ export const openManuscripts = (box: string, documentID = "") => {
             fields.append(remove);
             library.append(fields);
         }
-        book.sections.forEach((part, i) => {
+        if (reviewing && !book.sections.some(p => p.id === selectedSection)) selectedSection = book.sections[0]?.id;
+        if (reviewing && !book.sections.length) main.append(text("p", lang.writerNoChapters));
+        if (!setup) book.sections.forEach((part, i) => {
+            if (publishing) {
+                if (!part.exclude) {
+                    const excerpt = document.createElement("section");
+                    excerpt.append(text("h2", part.heading || `${lang.writerChapter} ${i + 1}`), text("pre", part.markdown || ""));
+                    main.append(excerpt);
+                }
+                return;
+            }
             const section = document.createElement("section");
             section.dataset.section = part.id || "";
             section.dataset.object = part.object;
-            const jump = button(`${i + 1}. ${part.heading || part.object}`, () => section.scrollIntoView({block: "start"}));
+            const chapter = part.heading || `${part.scene ? lang.writerScene : lang.writerChapter} ${i + 1}`;
+            const jump = button(reviewing ? chapter : `${i + 1}. ${part.heading || part.object}`, () => {
+                if (!reviewing) return section.scrollIntoView({block: "start"});
+                selectedSection = part.id;
+                main.querySelectorAll("section").forEach(el => el.hidden = el !== section);
+                nav.querySelectorAll("button").forEach(el => el.setAttribute("aria-current", String(el === jump)));
+                main.scrollTop = 0;
+            });
             nav.append(jump);
             section.innerHTML = `<div class="writing-desk__row">
                 <input class="b3-text-field" placeholder="${lang.writingHeading}" maxlength="160">
@@ -358,13 +493,14 @@ export const openManuscripts = (box: string, documentID = "") => {
             section.append(readingCitation);
             const label = section.querySelector("small");
             const updateLabel = () => {
-                readingTitle.textContent = part.heading;
+                readingTitle.textContent = part.heading || chapter;
                 readingCitation.textContent = [part.citation, ...(part.citations || []).map(c => {
                     const entry = entries.get(c.source);
                     return [entry?.author, entry?.title, entry?.date, entry?.identifier, c.locator].filter(Boolean).join(", ");
                 })].filter(Boolean).join("\n");
                 section.dataset.excluded = String(part.exclude);
-                label.textContent = `${part.object} · ${lang.wordCount}: ${part.words ?? "-"}${part.goal ? ` / ${part.goal}` : ""} ${part.missing ? lang.writingMissing : part.changed ? lang.writingChanged : ""}`;
+                const state = part.missing ? lang.writingMissing : part.changed ? (reviewing && !part.pinned ? lang.writerLatest : lang.writingChanged) : "";
+                label.textContent = `${reviewing ? "" : part.object + " · "}${lang.wordCount}: ${part.words ?? "-"}${part.goal ? ` / ${part.goal}` : ""}${state ? ` · ${state}` : ""}`;
             };
             heading.value = part.heading;
             target.value = String(part.goal);
@@ -374,7 +510,7 @@ export const openManuscripts = (box: string, documentID = "") => {
             notes.value = part.notes;
             citation.value = part.citation;
             labels.push(updateLabel);
-            if (book.sources.length) {
+            if (research && book.sources.length) {
                 const refs = document.createElement("details");
                 const summary = document.createElement("summary");
                 summary.textContent = `${lang.writingCitations} (${part.citations?.length || 0})`;
@@ -439,6 +575,18 @@ export const openManuscripts = (box: string, documentID = "") => {
             }
             updateLabel();
             section.querySelector("pre").textContent = part.markdown ?? (part.missing ? lang.writingMissing : lang.writingLoad);
+            if (research || history) {
+                section.querySelector(".writing-desk__row").remove();
+                section.querySelector(".writing-desk__notes").remove();
+                readingTitle.className = "";
+                readingTitle.textContent = chapter;
+                label.remove();
+                if (research) {
+                    section.querySelector("pre").remove();
+                    main.append(section);
+                    return;
+                }
+            }
             for (const input of [heading, target, stage, pin, exclude, notes, citation]) {
                 input.disabled = readOnly;
                 input.oninput = () => {
@@ -449,12 +597,12 @@ export const openManuscripts = (box: string, documentID = "") => {
                     part.stage = stage.value;
                     part.notes = notes.value;
                     part.citation = citation.value;
-                    jump.textContent = `${i + 1}. ${part.heading || part.object}`;
+                    jump.textContent = reviewing ? part.heading || chapter : `${i + 1}. ${part.heading || part.object}`;
                     updateLabel();
                     modified();
                 };
             }
-            if (part.liveHash) {
+            if (part.liveHash && !adding) {
                 const comparison = document.createElement("details");
                 const summary = document.createElement("summary");
                 summary.textContent = lang.writingCompare;
@@ -475,19 +623,13 @@ export const openManuscripts = (box: string, documentID = "") => {
                 }
                 section.append(comparison);
             }
-            footer.append(button(lang.knowledge, () => openKnowledge(box, box, part.object)));
             if (past && writable) footer.append(button(lang.writingSectionRestore, () => {
-                void run(async () => display(await request("save_manuscript", {revision, manuscriptID: book.id,
-                    restoreRevision: past, restoreSection: part.id})));
+                confirmDialog(lang.writingSectionRestore, lang.writerRestorePart, () => {
+                    void run(async () => display(await request("save_manuscript", {revision, manuscriptID: book.id,
+                        restoreRevision: past, restoreSection: part.id})));
+                });
             }));
-            if (!part.object.startsWith("capture:") && !part.missing) {
-                footer.append(button(lang.knowledgeOpen, () => window.openFileByURL(`scribli://blocks/${part.object}?focus=1`)));
-                footer.append(button(lang.documentBranches, () => run(async () => {
-                    const result = await request("get", {object: part.object});
-                    openBranches(result.objects[0].document || part.object, box);
-                })));
-            }
-            if (!readOnly) {
+            if (adding && !readOnly && !part.id) {
                 for (const delta of [-1, 1]) {
                     const move = button(delta < 0 ? lang.moveUp : lang.moveDown, () => {
                         const list = book.sections;
@@ -498,7 +640,7 @@ export const openManuscripts = (box: string, documentID = "") => {
                         moved.scrollIntoView({block: "nearest"});
                         moved.querySelector<HTMLElement>("input,select")?.focus({preventScroll: true});
                     });
-                    move.disabled = !book.sections[i + delta];
+                    move.disabled = !book.sections[i + delta] || !!book.sections[i + delta]?.folder;
                     footer.append(move);
                 }
                 const remove = button(lang.remove, () => {
@@ -509,7 +651,14 @@ export const openManuscripts = (box: string, documentID = "") => {
                 remove.dataset.reviewConflict = "true";
                 footer.append(remove);
             }
-            if (part.id) {
+            if (adding) {
+                section.querySelector(".writing-desk__notes").remove();
+                if (part.id) {
+                    section.querySelector(".writing-desk__row").remove();
+                    section.prepend(text("h2", chapter));
+                }
+            }
+            if (reviewing && part.id) {
                 const draft: ReviewDraft = drafts.get(part.id) || {hash: part.hash, start: 0, end: 0, replies: new Map()};
                 const trackDraft = () => {
                     if (draft.edit !== undefined || draft.proposal || draft.replies.size) drafts.set(part.id, draft);
@@ -518,6 +667,8 @@ export const openManuscripts = (box: string, documentID = "") => {
                     status.textContent = drafts.size ? lang.writingReviewPending : dirty ? lang.writingUnsaved : "";
                     sync();
                 };
+                if (reviewing && !positions.has(part.id)) positions.set(part.id, {});
+                const position = positions.get(part.id);
                 const panel = manuscriptReview(part, readOnly, (change: {operation: string; id?: string}, clear) => {
                     if (dirty) {
                         status.textContent = lang.writingSaveFirst;
@@ -532,16 +683,56 @@ export const openManuscripts = (box: string, documentID = "") => {
                         const result = await request("editorial", {revision, manuscriptID: book.id, editorial: {section: part.id, ...change}});
                         clear?.();
                         trackDraft();
+                        if (position) {
+                            const updated = result.draft.sections.find(p => p.id === part.id);
+                            const thread = change.id ? updated?.threads?.find(t => t.id === change.id) : updated?.threads?.at(-1);
+                            position.composing = false;
+                            position.thread = thread?.state === "open" ? thread.id : undefined;
+                            if (!change.id || change.operation === "reopen") {
+                                position.filter = "open";
+                                position.query = "";
+                            }
+                        }
                         display(result);
                         const reopened = main.querySelector<HTMLDetailsElement>(`section[data-section="${part.id}"] .writing-review`);
                         if (reopened) {
                             reopened.open = true;
-                            reopened.scrollIntoView({block: "nearest"});
+                            if (!reviewing) reopened.scrollIntoView({block: "nearest"});
                         }
                     });
-                }, draft, trackDraft);
-                panel.open = drafts.has(part.id);
+                }, draft, trackDraft, position);
+                panel.open = reviewing || drafts.has(part.id);
                 section.append(panel);
+            }
+            if (reviewing) {
+                section.hidden = part.id !== selectedSection;
+                jump.setAttribute("aria-current", String(!section.hidden));
+                const discussion = section.querySelector<HTMLElement>(".writing-review");
+                const options = document.createElement("details");
+                const row = section.querySelector(".writing-desk__row");
+                options.append(text("summary", lang.writerReviewOptions), text("p", lang.writerReviewPin), row, citation);
+                heading.setAttribute("aria-label", lang.writingHeading);
+                stage.before(text("span", lang.writingStage));
+                const note = text("label", lang.writingNotes);
+                note.append(notes);
+                section.querySelector(".writing-desk__notes").remove();
+                footer.hidden = true;
+                section.querySelector("pre").hidden = !!discussion;
+                section.prepend(text("h2", chapter), label);
+                if (discussion) {
+                    discussion.querySelector("summary").textContent = lang.writerReviewText;
+                    label.after(discussion);
+                }
+                if (mode.notes) {
+                    const planner = button(`${lang.writerNotes} (${(part.editorialNotes?.length || 0) + Number(!!part.notes)})`, () => {
+                        if (dirty || drafts.size || saving) return;
+                        dialog.destroy();
+                        mode.notes(part.id);
+                    });
+                    planner.dataset.planner = "true";
+                    section.append(planner);
+                } else section.append(note, text("p", lang.writerReviewNote));
+                section.append(options);
             }
             main.append(section);
         });
@@ -553,8 +744,6 @@ export const openManuscripts = (box: string, documentID = "") => {
         if (!past) {
             revision = data.revision;
             writable = !window.scribli.config.readonly && (!isBrowser() || data.access.http === "manage");
-            picker.replaceChildren(new Option(lang.writingNew, ""), ...(data.manuscripts || []).map(m =>
-                new Option(m.archived ? `${lang.branchArchive}: ${m.title}` : m.title, m.id)));
             version.replaceChildren(...(data.history || []).map(e => new Option(`${new Date(e.time).toLocaleString()} · ${e.source}`, e.revision)));
         }
         book = data.draft || {title: "", goal: 0, sections: [], archived: false};
@@ -586,19 +775,27 @@ export const openManuscripts = (box: string, documentID = "") => {
         warnings.replaceChildren();
         for (const issue of book.warnings || []) {
             const index = book.sections.findIndex(p => p.id === issue.section);
-            warnings.append(button(`${index + 1}. ${warningLabels[issue.reason]}`, () => {
-                main.querySelector(`[data-section="${issue.section}"]`)?.scrollIntoView({block: "start"});
+            const part = book.sections[index];
+            const name = `${part?.heading || `${lang.writerChapter} ${index + 1}`} · ${warningLabels[issue.reason] || issue.reason}`;
+            if (mode.review && part) warnings.append(button(name, () => {
+                if (dirty || saving) return;
+                dialog.destroy();
+                mode.review(part.id);
             }));
+            else warnings.append(text("p", name));
         }
-        picker.value = book.id || "";
+        if (!warnings.childElementCount) warnings.append(text("p", lang.writerChecklistClear));
         status.textContent = drafts.size ? lang.writingReviewPending : past ? lang.knowledgeHistorical : book.complete === false ? lang.writingIncomplete : "";
         render();
+        if ((history || research) && mode.section) main.querySelector<HTMLElement>(`[data-section="${CSS.escape(mode.section)}"]`)?.scrollIntoView({block: "nearest"});
     };
     const load = (id = "", at = "") => run(async () => display(await request("manuscripts", {manuscriptID: id, at}), at));
     const save = (archive = book.archived) => run(async () => {
-        const sections = book.sections.map(p => ({id: p.id, object: p.object, stage: p.stage, heading: p.heading, notes: p.notes,
-            citation: p.citation, citations: p.citations, pinned: p.pinned, exclude: p.exclude, goal: p.goal, hash: !p.pinned && p.liveHash ? p.liveHash : p.hash}));
-        display(await request("save_manuscript", {revision, manuscript: {id: book.id, title: book.title, goal: book.goal, layout: book.layout, archived: archive, sections, sources: book.sources}}));
+        display(await request("save_manuscript", {revision, manuscript: {...manuscriptPayload(book), archived: archive}}));
+        if (adding) {
+            status.textContent = lang.writerLinked;
+            if (documentID && selection) dialog.destroy();
+        }
     });
     title.oninput = () => { book.title = title.value; modified(); };
     op("source").onclick = () => {
@@ -627,10 +824,11 @@ export const openManuscripts = (box: string, documentID = "") => {
         render();
         main.lastElementChild.scrollIntoView({block: "nearest"});
     };
-    picker.onchange = () => load(picker.value);
-    op("new").onclick = () => load();
     op("save").onclick = () => save();
-    op("archive").onclick = () => save(!book.archived);
+    op("archive").onclick = () => {
+        if (book.archived) void save(false);
+        else confirmDialog(lang.branchArchive, lang.writerArchiveConfirm, () => { void save(true); });
+    };
     op("reload").onclick = () => {
         if (loading) return initialize();
         if (dirty || drafts.size) confirmDialog(lang.refresh, lang.writingDiscard, () => run(async () => {
@@ -643,16 +841,12 @@ export const openManuscripts = (box: string, documentID = "") => {
     };
     op("preview").onclick = () => load(book.id, version.value);
     op("restore").onclick = () => {
-        if (past && writable) void run(async () => display(await request("save_manuscript", {revision, manuscriptID: book.id, restoreRevision: past})));
-    };
-    op("focus").onclick = () => {
-        root.classList.remove("writing-desk--split");
-        root.classList.toggle("writing-desk--focus");
-        sync();
+        if (past && writable) confirmDialog(lang.writingRestore, lang.writerRestoreConfirm, () => {
+            void run(async () => display(await request("save_manuscript", {revision, manuscriptID: book.id, restoreRevision: past})));
+        });
     };
     op("split").onclick = () => {
-        root.classList.remove("writing-desk--focus");
-        root.classList.toggle("writing-desk--split");
+        root.classList.toggle(publishing ? "desk-guide--compare" : "writing-desk--split");
         sync();
     };
     images.onchange = () => run(async () => {
@@ -689,16 +883,18 @@ export const openManuscripts = (box: string, documentID = "") => {
     }, () => op(html ? "html" : "download").focus(), false, () => op(html ? "html" : "download").focus());
     op("html").onclick = () => download(true);
     op("download").onclick = () => download(false);
-    const initialize = () => run(async () => {
-        const controls = root.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("button, input, select");
-        controls.forEach(el => el.disabled = el !== op("reload"));
-        const data = await request("manuscripts");
-        const first = data.manuscripts?.find(m => !m.archived);
-        const initial = first ? await request("manuscripts", {manuscriptID: first.id}) : data;
-        controls.forEach(el => el.disabled = false);
-        loading = false;
-        display(initial);
-        await find();
-    });
+    const initialize = async () => {
+        await run(async () => {
+            const controls = root.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("button, input, select");
+            controls.forEach(el => el.disabled = el !== op("reload"));
+            const data = await request("manuscripts", selection ? {manuscriptID: selection} : {});
+            if (selection && data.draft?.id !== selection) throw new Error(lang.branchUnavailable);
+            controls.forEach(el => el.disabled = false);
+            loading = false;
+            display(data);
+            if (adding) await find();
+        });
+        if (adding && !selection && !loading && !closed && writable) title.focus();
+    };
     void initialize();
 };

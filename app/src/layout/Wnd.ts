@@ -712,7 +712,9 @@ export class Wnd {
             }
         });
         if (removeId) {
+            const before = this.children.length;
             this.removeTab(removeId, false, false, isSaveLayout);
+            if (this.children.length === before) return; // Close is awaiting a save or was blocked.
             removeCount--;
         }
         if (removeCount > 0 && this.children.length > window.scribli.config.fileTree.maxOpenTabCount) {
@@ -871,6 +873,16 @@ export class Wnd {
         for (let index = 0; index < this.children.length; index++) {
             const item = this.children[index];
             if (item.id === id) {
+                if (item.model instanceof Custom && item.model.type === "scribli-manuscript") {
+                    const panel = item.panelElement;
+                    if (panel.inert) return;
+                    panel.inert = true;
+                    void prepareWindowClose(item.model.editors.map(editor => editor.protyle)).then(saved => {
+                        panel.inert = false;
+                        if (saved && this.children.includes(item)) this.removeTabAction(id, isBatchClose, animate, isSaveLayout);
+                    });
+                    return;
+                }
                 if ((item.model instanceof Editor) && item.model.editor?.protyle) {
                     if (hasPausedWrites(item.model.editor.protyle)) {
                         const owner = recoveryOwner(item.model.editor.protyle);

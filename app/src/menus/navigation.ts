@@ -6,7 +6,7 @@ import * as path from "path";
 import {MenuItem} from "./Menu";
 import {openNotebookHome, openNotebookWorkspace} from "../notebookWorkspace";
 import {openNotebookInbox} from "../notebookInbox";
-import {openManuscripts} from "../manuscripts";
+import {chooseManuscript} from "../layout/dock/manuscriptShelf";
 import {openDatabaseCatalog} from "../databaseCatalog";
 import {openTableImport} from "../databaseImport";
 import {getDisplayName, getNotebookName, getTopPaths, isEncryptedBox, pathPosix, useShell} from "../util/pathName";
@@ -247,10 +247,10 @@ export const initNavigationMenu = (app: App, liElement: HTMLElement) => {
         click: () => openTableImport(notebookId)
     }).element);
     window.scribli.menus.menu.append(new MenuItem({
-        id: "writingDesk",
-        label: window.scribli.languages.writingDesk,
+        id: "manuscripts",
+        label: window.scribli.languages.writingShelf,
         icon: "iconEdit",
-        click: () => openManuscripts(notebookId)
+        click: () => chooseManuscript(notebookId)
     }).element);
     window.scribli.menus.menu.append(new MenuItem({
         id: "notebookHome",

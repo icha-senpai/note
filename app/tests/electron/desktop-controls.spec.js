@@ -3422,7 +3422,608 @@ test("Graph framing keeps labels visible after fullscreen and opens the clicked 
     }
 });
 
-test("Writing desk retains parallel editorial drafts and exports only the reviewed proof", async ({browserName}, testInfo) => {
+test("Manuscripts sidebar opens the selected book across notebooks and starts a blank draft", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const writer = page.locator(".writer:visible");
+        const prose = writer.locator(".protyle-wysiwyg");
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        const shelf = page.locator(".sy__file .manuscript-shelf:visible");
+        let reject = true;
+        await page.route("**/api/knowledge/desktop", route => {
+            const request = route.request().postDataJSON();
+            if (reject && request.action === "manuscripts" && request.notebook === notebook) {
+                reject = false;
+                return route.fulfill({json: {code: -1, msg: "Unavailable"}});
+            }
+            return route.continue();
+        });
+        await shelf.locator("summary").press("Enter");
+        const group = id => shelf.locator(`section[data-notebook="${id}"]`);
+        const original = group(notebook);
+        await original.getByRole("button", {name: "Retry"}).click();
+        await expect(original).toContainText("No manuscripts yet");
+        const desk = page.locator(".writing-desk");
+        const title = writer.getByLabel("Manuscript title", {exact: true});
+        const close = async () => {
+            await page.keyboard.press("Control+w");
+            await expect(writer).toHaveCount(0);
+        };
+        const create = async (target, name, text) => {
+            await target.getByRole("button", {name: /New manuscript/}).click();
+            await expect(title).toBeFocused();
+            await expect(title).toHaveValue("");
+            await title.fill(name);
+            await title.press("Enter");
+            await expect(prose.locator("[data-node-id]").first()).toBeVisible();
+            await expect.poll(() => prose.evaluate(el => el.contains(getSelection().anchorNode))).toBe(true);
+            await page.keyboard.type(text);
+            await expect(prose).toContainText(text);
+            await expect(writer.locator(".writer__status small")).toContainText("2 words");
+            await close();
+            await expect(target.getByText(name, {exact: true})).toBeVisible();
+        };
+        await create(original, "Zebra", "Tidal pools");
+        await create(original, "Almanac", "Another manuscript");
+        const second = (await api("/api/notebook/createNotebook", {name: "Other shelf"})).notebook.id;
+        await create(group(second), "Zebra", "Other notebook");
+        await page.setViewportSize({width: 480, height: 560});
+        await original.getByText("Zebra", {exact: true}).click();
+        await expect(prose).toContainText("Tidal pools");
+        await page.screenshot({path: path.join(app.artifactDir, "writer-compact.png")});
+        await close();
+        await group(second).getByRole("button", {name: /^Zebra/}).press("Enter");
+        await expect(prose).toContainText("Other notebook");
+        await group(second).locator(".manuscript-more").press("Enter");
+        await menuAction(page, "writer-settings").click();
+        await desk.getByLabel("Manuscript title", {exact: true}).fill("New title");
+        await desk.locator('[data-w="save"]').click();
+        await expect(group(second).getByText("New title", {exact: true})).toHaveCount(1);
+        await expect(group(second).locator("small")).toHaveText("2 words");
+        await page.keyboard.press("Escape");
+        await expect(desk).toHaveCount(0);
+        await expect(writer.locator(".writer__bar strong")).toHaveText("New title");
+        await group(second).locator(".manuscript-more").click();
+        await menuAction(page, "writer-archive").click();
+        await page.locator(".b3-dialog--open #confirmDialogConfirmBtn").click();
+        await expect(group(second).getByText(/Archived: New title/)).toBeVisible();
+        await expect(writer.locator('[data-act="chapter"]')).toBeHidden();
+        await group(second).locator(".manuscript-more").click();
+        await menuAction(page, "writer-archive").click();
+        await expect(group(second).getByText("New title", {exact: true})).toBeVisible();
+        await expect(prose).toContainText("Other notebook");
+        await close();
+        await expect(original.getByText("Zebra", {exact: true})).toBeVisible();
+        expect(await shelf.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.screenshot({path: path.join(app.artifactDir, "manuscripts-sidebar.png")});
+        expect(errors).toEqual([]);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Writing tab keeps scenes, formatting, cursor and publication text after closing", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const shelf = page.locator(".manuscript-shelf:visible");
+        await shelf.locator("summary").click();
+        await shelf.locator(".manuscript-shelf__new").first().click();
+        const writer = page.locator(".writer:visible");
+        const control = key => writer.locator(`[data-act="${key}"]`);
+        const prose = writer.locator(".protyle-wysiwyg");
+        const start = writer.getByText("Start writing", {exact: true});
+        await writer.getByLabel("Manuscript title").fill("Night crossing");
+        await start.click();
+        const ready = async () => {
+            await expect.poll(() => prose.evaluate(el => el.contains(getSelection().anchorNode))).toBe(true);
+        };
+        await ready();
+        await page.keyboard.type("First chapter");
+        await page.keyboard.press("Control+z");
+        await expect(prose).not.toContainText("First chapter");
+        await page.keyboard.press("Control+y");
+        await expect(prose).toContainText("First chapter");
+        await control("scene").click();
+        await writer.getByLabel("Chapter or scene title").fill("At sea");
+        await writer.getByLabel("Folder", {exact: true}).fill("Part one");
+        await start.click();
+        await expect(control("heading")).toHaveText("At sea");
+        await ready();
+        await page.keyboard.type("Distant lights");
+        await prose.getByText("Distant lights").dblclick({position: {x: 76, y: 10}});
+        await expect.poll(() => page.evaluate(() => getSelection().toString())).toBe("lights");
+        await page.keyboard.press("Control+b");
+        await expect(prose.locator('[data-type~="strong"]')).toHaveText("lights");
+        await page.keyboard.press("Home");
+        await page.keyboard.press("ArrowRight");
+        await expect(writer.locator(".writer__status small")).toContainText("4 words");
+        await page.screenshot({path: path.join(app.artifactDir, "writer.png")});
+        await page.locator(".layout-tab-bar .item--focus").filter({hasText: "Night crossing"}).first().click({button: "middle"});
+        await expect(writer).toHaveCount(0);
+        await shelf.getByText("Night crossing", {exact: true}).click();
+        await expect(control("heading")).toHaveText("At sea");
+        await ready();
+        await page.keyboard.type("X");
+        await expect(prose).toContainText("DXistant lights");
+        await writer.locator(".writer__parts").getByText("Chapter 1").click();
+        await expect(prose).toContainText("First chapter");
+        await control("publish").click();
+        const proof = page.frameLocator(".writing-desk iframe");
+        await expect(proof.locator("body")).toContainText("DXistant lights");
+        await expect(proof.locator("body")).toContainText("First chapter");
+        const publish = page.locator(".desk-guide--publish");
+        await expect(publish.locator("main")).toBeHidden();
+        await publish.getByText("Back to writing").click({trial: true});
+        await page.screenshot({path: path.join(app.artifactDir, "publish.png")});
+        await publish.locator("aside .writing-layout summary").click();
+        await publish.locator("aside .writing-layout input").first().fill("River Smith");
+        await expect(publish.locator("iframe")).toBeHidden();
+        await expect(publish.locator('[data-w="html"]')).toBeDisabled();
+        await publish.getByRole("button", {name: "Save changes"}).click();
+        await expect(proof.locator("body")).toContainText("River Smith");
+        await page.setViewportSize({width: 480, height: 560});
+        await expect(publish.locator("aside")).toBeVisible();
+        await expect(publish.locator("iframe")).toBeVisible();
+        await page.screenshot({path: path.join(app.artifactDir, "publish-compact.png")});
+        await publish.getByText("Back to writing").click();
+        await expect(publish).toHaveCount(0);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Writing tab retries a lost acknowledgement and respects pinned and excluded sections", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const shelf = page.locator(".manuscript-shelf:visible");
+        const writer = page.locator(".writer:visible");
+        const prose = writer.locator(".protyle-wysiwyg");
+        const action = key => writer.locator(`[data-act="${key}"]`);
+        let writes = 0;
+        let creates = 0;
+        page.on("request", request => {
+            if (request.url().endsWith("/api/filetree/createDoc")) creates++;
+        });
+        page.on("request", request => {
+            if (request.url().endsWith("/api/knowledge/desktop") && request.postDataJSON().action === "save_manuscript") writes++;
+        });
+        await page.evaluate(() => {
+            const original = window.fetch;
+            window.fetch = async (...args) => {
+                const response = await original(...args);
+                if (response.url.endsWith("/api/knowledge/desktop") && JSON.parse(args[1].body).action === "save_manuscript" &&
+                    (await response.clone().json()).code === 0) {
+                    window.fetch = original;
+                    throw new Error("Lost acknowledgement");
+                }
+                return response;
+            };
+        });
+        await shelf.locator("summary").click();
+        await shelf.locator(".manuscript-shelf__new").first().click();
+        await writer.getByLabel("Manuscript title").fill("Glass house");
+        await page.screenshot({path: path.join(app.artifactDir, "writer-create.png")});
+        await writer.getByText("Start writing", {exact: true}).click();
+        await action("retry").click();
+        await expect.poll(() => prose.evaluate(el => el.contains(getSelection().anchorNode))).toBe(true);
+        expect([creates, writes]).toEqual([1, 1]);
+        await page.keyboard.type("Garden walls");
+        await expect(writer.getByRole("status")).toHaveText("Saved");
+        const list = await api("/api/knowledge/call", {action: "manuscripts", notebook});
+        expect(list.manuscripts).toHaveLength(1);
+        const read = () => api("/api/knowledge/call", {action: "manuscripts", notebook, manuscriptID: list.manuscripts[0].id});
+        const first = (await read()).draft;
+        expect(first.sections).toHaveLength(1);
+        expect(first.markdown).toContain("Garden walls");
+        await page.reload({waitUntil: "domcontentloaded"});
+        await expect(prose).toContainText("Garden walls", {timeout: 20000});
+        await expect(writer.locator(".writer__bar strong")).toHaveText("Glass house");
+        await action("research").click();
+        await expect(page.locator(".writing-desk [data-library]")).toHaveAttribute("open", "");
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".writing-desk")).toHaveCount(0);
+        await action("chapter").click();
+        await writer.getByLabel("Chapter or scene title").fill("Second chapter");
+        await writer.getByText("Start writing", {exact: true}).click();
+        await expect(action("heading")).toHaveText("Second chapter");
+        await expect.poll(() => prose.evaluate(el => el.contains(getSelection().anchorNode))).toBe(true);
+        await page.keyboard.type("Secret chapter");
+        await action("review").click();
+        const desk = page.locator(".writing-desk");
+        await expect(desk.getByRole("heading", {name: "Second chapter"})).toBeVisible();
+        await desk.getByText("Back to writing").click({trial: true});
+        await page.screenshot({path: path.join(app.artifactDir, "review.png")});
+        await desk.locator("section:visible").getByText("Chapter settings").click();
+        await desk.getByLabel("Exclude from export").last().check();
+        await desk.locator("nav").getByText("Chapter 1").click();
+        await desk.locator("section:visible").getByText("Chapter settings").click();
+        await desk.getByLabel("Pin version").first().check();
+        await desk.locator('[data-w="save"]').click();
+        await expect(desk.locator('[data-w="save"]')).toBeDisabled();
+        await page.keyboard.press("Escape");
+        await expect(desk).toHaveCount(0);
+        await writer.locator(".writer__parts").getByText("Chapter 1").click();
+        await expect(writer.locator(".writer__sheet > pre")).toContainText("Garden walls");
+        await expect(prose).toHaveCount(0);
+        const final = (await read()).draft;
+        expect(final.sections).toHaveLength(2);
+        expect(final.sections[1].markdown).toContain("Secret chapter");
+        expect(final.markdown).not.toContain("Secret chapter");
+        expect(final.words).toBe(2);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Manuscript outline drags into, out of and between folders and safely removes sections", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const shelf = page.locator(".manuscript-shelf:visible");
+        const writer = page.locator(".writer:visible");
+        const outline = writer.locator(".writer__parts");
+        const row = name => outline.locator(".writer__line").filter({hasText: new RegExp(`^${name}$`)});
+        const choose = async (name, id) => {
+            await row(name).locator(".manuscript-more").click();
+            await expect(menuAction(page, `writer-${id}`)).toBeVisible();
+            if (id === "into-0" || (id === "remove" && name === "Part A")) {
+                await page.screenshot({path: path.join(app.artifactDir, `menu-${id}.png`), animations: "disabled"});
+            }
+            await menuAction(page, `writer-${id}`).click();
+        };
+        const add = async (key, title) => {
+            if (key) await writer.locator(`[data-act="${key}"]`).click();
+            const input = writer.locator("form input").first();
+            await input.fill(title);
+            await input.press("Enter");
+            await expect(row(key ? title : "Chapter 1")).toBeVisible();
+        };
+        await shelf.locator("summary").click();
+        await shelf.locator(".manuscript-shelf__new").first().click();
+        await add("", "River");
+        await add("chapter", "Bridge");
+        await add("scene", "Bank");
+        await add("folder", "Part A");
+        await add("folder", "Part B");
+        const id = (await api("/api/knowledge/call", {action: "manuscripts", notebook})).manuscripts[0].id;
+        const read = async () => (await api("/api/knowledge/call", {action: "manuscripts", notebook, manuscriptID: id})).draft;
+        const order = async () => (await read()).sections?.map(p => `${p.folder || ""}/${p.heading}`) || [];
+        const original = await read();
+        expect(original.sections).toHaveLength(3);
+        expect(original.emptyFolders.map(f => f.name)).toEqual(["Part A", "Part B"]);
+        const drag = async (from, to, y = 14) => {
+            await row(from).dragTo(to, {sourcePosition: {x: 22, y: 12}, targetPosition: {x: 24, y}});
+            await expect(writer).not.toHaveAttribute("inert", "");
+        };
+        let reject = true;
+        await page.route("**/api/knowledge/desktop", route => {
+            if (reject && route.request().postDataJSON().action === "save_manuscript") {
+                reject = false;
+                return route.fulfill({json: {code: -1, msg: "Order rejected"}});
+            }
+            return route.continue();
+        });
+        await drag("Bridge", row("Part A"));
+        await expect(writer.getByRole("status")).toHaveText("Order rejected");
+        expect(await order()).toEqual(["/Chapter 1", "/Bridge", "/Bank"]);
+        await writer.getByText("Retry", {exact: true}).click();
+        await expect.poll(order).toEqual(["/Chapter 1", "/Bank", "Part A/Bridge"]);
+        await drag("Bank", row("Part A"));
+        await expect.poll(order).toEqual(["/Chapter 1", "Part A/Bridge", "Part A/Bank"]);
+        await drag("Bank", row("Bridge"), 2);
+        await expect.poll(order).toEqual(["/Chapter 1", "Part A/Bank", "Part A/Bridge"]);
+        await drag("Part A", row("Chapter 1"), 2);
+        await expect.poll(order).toEqual(["Part A/Bank", "Part A/Bridge", "/Chapter 1"]);
+        await drag("Bank", outline.locator(".writer__folder-empty"));
+        await expect.poll(order).toEqual(["Part A/Bridge", "/Chapter 1", "Part B/Bank"]);
+        await drag("Bank", outline.locator(".writer__drop"));
+        await expect.poll(order).toEqual(["Part A/Bridge", "/Chapter 1", "/Bank"]);
+        const confirm = page.locator(".b3-dialog--open #confirmDialogConfirmBtn");
+        const remove = name => choose(name, "remove");
+        await remove("Part A");
+        await confirm.click();
+        await expect.poll(order).toEqual(["/Bridge", "/Chapter 1", "/Bank"]);
+        await remove("Bridge");
+        await page.locator(".b3-dialog--open #cancelDialogConfirmBtn").click();
+        await expect(confirm).toHaveCount(0);
+        expect(await order()).toHaveLength(3);
+        await remove("Bridge");
+        await confirm.click();
+        await expect.poll(order).toEqual(["/Chapter 1", "/Bank"]);
+        expect((await api("/api/block/getBlockInfo", {id: original.sections[1].object})).box).toBe(notebook);
+        await page.reload({waitUntil: "domcontentloaded"});
+        await expect(row("Part B")).toBeVisible();
+        await expect(row("Bridge")).toHaveCount(0);
+        await page.screenshot({path: path.join(app.artifactDir, "outline.png")});
+        await choose("Bank", "into-0");
+        await expect.poll(order).toEqual(["/Chapter 1", "Part B/Bank"]);
+        await choose("Bank", "out");
+        await expect.poll(order).toEqual(["/Chapter 1", "/Bank"]);
+        await choose("Bank", "up");
+        await expect.poll(order).toEqual(["/Chapter 1", "/Bank"]);
+        await expect.poll(async () => (await read()).emptyFolders[0].index).toBe(2);
+        await choose("Bank", "up");
+        await expect.poll(order).toEqual(["/Bank", "/Chapter 1"]);
+        for (const name of ["Part B", "Bank", "Chapter 1"]) {
+            await remove(name);
+            await confirm.click();
+            await expect(row(name)).toHaveCount(0);
+        }
+        await expect(writer.getByText("Start your first chapter")).toBeVisible();
+        await expect.poll(order).toEqual([]);
+        for (const section of original.sections) {
+            expect((await api("/api/block/getBlockInfo", {id: section.object})).box).toBe(notebook);
+        }
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Manuscript planner keeps chapter notes, passages, settings and private book tasks across reload", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page, api} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const object = await createDoc(app, "East pier", "🌊 The last ferry");
+        const call = (action, args = {}) => api("/api/knowledge/call", {action, notebook, ...args});
+        const first = await call("save_manuscript", {revision: (await call("manuscripts")).revision, manuscript: {title: "Harbor",
+            sections: [{object, heading: "East pier", notes: "Original private reminder"}]}});
+        const read = async () => (await call("manuscripts", {manuscriptID: first.draft.id})).draft;
+        const shelf = page.locator(".manuscript-shelf:visible");
+        await shelf.locator("summary").click();
+        await shelf.getByText("Harbor", {exact: true}).click();
+        const writer = page.locator(".writer:visible");
+        const panel = page.locator(".planner:visible");
+        const action = name => panel.getByRole("button", {name, exact: true});
+        const value = name => panel.getByLabel(name, {exact: true});
+        const add = async (title, scope) => {
+            await action("Add note").click();
+            await value("Note title").fill(title);
+            await value("Category").fill("Timeline");
+            await value("Priority").selectOption("high");
+            if (scope !== undefined) await value("Applies to").selectOption(scope);
+        };
+        await writer.locator('[data-act="notes"]').click();
+        await expect(panel).toContainText("Original private reminder");
+        await add("Private timeline");
+        await panel.getByText("Link a passage", {exact: true}).click();
+        await value("Select a passage").evaluate(el => el.setSelectionRange(el.value.indexOf("last"), el.value.length));
+        await action("Attach selected text").click();
+        await page.route("**/api/knowledge/desktop", route => route.fulfill({json: {code: -1, msg: "Write refused"}}), {times: 1});
+        await action("Save").click();
+        await expect(panel.getByRole("alert")).toHaveText("Write refused");
+        await expect(value("Note title")).toHaveValue("Private timeline");
+        await action("Save").click();
+        await add("Private rewrite");
+        await action("Save").click();
+        await add("Private ending", "");
+        await action("Save").click();
+        await value("Applies to").selectOption("*");
+        await expect(panel.locator("article")).toHaveCount(4);
+        await panel.getByPlaceholder("Search titles, notes or passages").fill("last ferry");
+        await expect(panel.locator("article")).toHaveCount(1);
+        await value("Mark complete").click();
+        await expect(value("Mark incomplete")).toBeChecked();
+        await panel.getByPlaceholder("Search titles, notes or passages").clear();
+        await action("Private rewrite").click();
+        await value("Details").fill("Check the train timetable");
+        await action("Save").click();
+        await expect(panel).toContainText("Check the train timetable");
+        await page.screenshot({path: path.join(app.artifactDir, "notes.png"), animations: "disabled"});
+        await action("Back to writing").click();
+        await expect(panel).toHaveCount(0);
+        await writer.locator(".writer__line .manuscript-more").click();
+        await menuAction(page, "writer-settings").click();
+        await value("Section goal").fill("2400");
+        await value("Editorial stage").selectOption("review");
+        await value("Citation for publication").fill("Pier log");
+        await action("Save").click();
+        await expect(panel.locator("tbody")).toContainText("2400");
+        await expect(panel.locator("tbody")).toContainText("In review");
+        await page.screenshot({path: path.join(app.artifactDir, "overview.png"), animations: "disabled"});
+        await action("Back to writing").click();
+        await expect(panel).toHaveCount(0);
+        await page.reload({waitUntil: "domcontentloaded"});
+        await writer.locator('[data-act="overview"]').click();
+        await panel.locator("tbody td").nth(3).getByRole("button").click();
+        await expect(panel.locator("article")).toHaveCount(2);
+        await panel.locator("article").filter({hasText: "Private rewrite"}).getByText("Delete").click();
+        await page.locator(".b3-dialog--open #confirmDialogConfirmBtn").click();
+        await expect(panel.locator("article")).toHaveCount(1);
+        const draft = await read();
+        expect(draft.editorialNotes).toHaveLength(1);
+        expect(draft.sections[0].editorialNotes).toMatchObject([{title: "Private timeline", priority: "high", quote: "last ferry", start: 6, done: true}]);
+        expect(draft.sections[0].notes).toBe("Original private reminder");
+        expect(draft.markdown).toContain("Pier log");
+        expect(draft.markdown.toLowerCase()).not.toContain("private");
+        expect(draft.html.toLowerCase()).not.toContain("private");
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Close warnings and shared confirmations keep readable contrast in both themes", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const contrast = locator => locator.evaluate(el => {
+            const light = color => color.match(/\d+/g).slice(0, 3).map(s => Number(s) / 255)
+                .map(n => n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4)
+                .reduce((sum, n, i) => sum + n * [.2126, .7152, .0722][i], 0);
+            const composite = node => {
+                const [r, g, b, alpha = 1] = getComputedStyle(node).backgroundColor.match(/[\d.]+/g).map(Number);
+                if (alpha === 1) return [r, g, b];
+                const under = composite(node.parentElement);
+                return [r, g, b].map((v, i) => Math.round(v * alpha + under[i] * (1 - alpha)));
+            };
+            const a = light(getComputedStyle(el).color);
+            const b = light(composite(el).join(","));
+            return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+        });
+        let forced = 0;
+        await page.route("**/api/system/exit", route => {
+            if (route.request().postDataJSON().force) forced++;
+            return route.fulfill({json: {code: 1, msg: 'Close warning <button class="b3-button b3-button--white">Exit</button>', data: {closeTimeout: 0}}});
+        });
+        await page.evaluate(() => window.scribli.config.appearance.closeButtonBehavior = 0);
+        const shelf = page.locator(".manuscript-shelf:visible");
+        await shelf.locator("summary").click();
+        await shelf.locator(".manuscript-shelf__new").first().click();
+        await page.getByLabel("Manuscript title").fill("Contrast");
+        await page.keyboard.press("Enter");
+        const writer = page.locator(".writer:visible");
+        await expect(writer.locator(".writer__line")).toBeVisible();
+        for (const theme of ["light", "dark"]) {
+            if (await page.locator("html").getAttribute("data-theme-mode") !== theme) {
+                await page.locator("#barMode").click();
+                await menuAction(page, theme === "dark" ? "themeDark" : "themeLight").click();
+            }
+            await expect(page.locator("html")).toHaveAttribute("data-theme-mode", theme);
+            await page.locator("#closeWindow").click();
+            const warning = page.locator(".b3-snackbar--error:not([data-closing])").filter({hasText: "Close warning"});
+            await expect(warning).toBeVisible();
+            expect(await contrast(warning.getByRole("alert"))).toBeGreaterThan(4.5);
+            expect(await contrast(warning.locator(".b3-button"))).toBeGreaterThan(4.5);
+            await page.screenshot({path: path.join(app.artifactDir, `close-${theme}.png`), animations: "disabled"});
+            await warning.locator(".b3-snackbar__close").click();
+            await writer.locator(".writer__line .manuscript-more").click();
+            await menuAction(page, "writer-remove").click();
+            const prompt = page.locator('[data-key="dialog-confirm"].b3-dialog--open .b3-dialog__container');
+            await expect(prompt).toBeVisible();
+            for (const key of [".b3-dialog__header", ".ft__breakword", "#cancelDialogConfirmBtn", "#confirmDialogConfirmBtn"]) {
+                expect(await contrast(prompt.locator(key)), `${theme} ${key}`).toBeGreaterThan(4.5);
+            }
+            await page.screenshot({path: path.join(app.artifactDir, `confirm-${theme}.png`), animations: "disabled"});
+            await prompt.locator("#cancelDialogConfirmBtn").click();
+            await expect(prompt).toHaveCount(0);
+        }
+        expect(forced).toBe(0);
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Long chapter review links highlighted passages to searchable conversations without losing drafts", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {api, page} = app;
+    try {
+        await page.locator(".onboarding__close").click();
+        const notebook = (await api("/api/notebook/lsNotebooks")).notebooks[0].id;
+        const paragraphs = Array.from({length: 50}, (_, i) =>
+            `Mile ${i + 1}. The ferry crossed the estuary in silence. Beyond the breakwater, a solitary light traced a path through the fog.`);
+        const object = await createDoc(app, "The passage", "🌊 At dawn.\n\n" + paragraphs.join("\n\n"));
+        const call = (action, args = {}) => api("/api/knowledge/call", {action, notebook, ...args});
+        const initial = await call("manuscripts");
+        let result = await call("save_manuscript", {revision: initial.revision, manuscript: {title: "Night ferry",
+            sections: [{heading: "The passage", object}]}});
+        const part = result.draft.sections[0];
+        expect(part.words).toBeGreaterThan(1000);
+        const manuscriptID = result.draft.id;
+        const post = async editorial => {
+            result = await call("editorial", {manuscriptID, revision: result.revision, editorial: {section: part.id, ...editorial}});
+        };
+        for (let i = 0; i < 8; i++) {
+            const quote = `Mile ${1 + i * 7}. The ferry`;
+            const start = Array.from(part.markdown.slice(0, part.markdown.indexOf(quote))).length;
+            await post({operation: "comment", start, quote, hash: part.hash, text: `Check the timing at stop ${i + 1}`});
+            const id = result.draft.sections[0].threads.at(-1).id;
+            for (let j = 0; j < 6; j++) {
+                await post({operation: "reply", id, text: `Stop ${i + 1}, reply ${j + 1}: compare with the previous crossing.`});
+            }
+        }
+        const shelf = page.locator(".manuscript-shelf:visible");
+        await shelf.locator("summary").click();
+        await shelf.getByText("Night ferry", {exact: true}).click();
+        await page.locator('.writer:visible [data-act="review"]').click();
+        const desk = page.locator(".desk-guide--review");
+        const reader = desk.locator(".review-reader");
+        const rail = desk.locator(".review-rail");
+        const items = rail.locator(".review-item");
+        const reply = rail.getByPlaceholder("Reply", {exact: true});
+        await expect(items).toHaveCount(8);
+        await expect(reader.locator("mark")).toHaveCount(8);
+        await expect(reader.locator("mark").last()).toHaveText("Mile 50. The ferry");
+        await expect(rail.locator("article")).toHaveCount(0);
+        await desk.getByText("Back to writing").click({trial: true});
+        await expect.poll(() => reader.evaluate(el => {
+            const side = el.nextElementSibling.getBoundingClientRect();
+            const area = el.getBoundingClientRect();
+            return area.width >= 440 && area.height >= 400 && area.right <= side.left && Math.abs(area.top - side.top) < 2;
+        })).toBe(true);
+        await page.screenshot({path: path.join(app.artifactDir, "long-chapter.png")});
+        await rail.getByPlaceholder("Search passages and replies").fill("Stop 8, reply 3");
+        await expect(items).toHaveCount(1);
+        await items.first().click();
+        await expect(reader.locator("mark.current")).toBeInViewport();
+        await expect(rail.locator(".review-history p")).toHaveCount(7);
+        await reply.fill("A draft for the final crossing");
+        await rail.getByText("Back to discussions").click();
+        await rail.getByPlaceholder("Search passages and replies").clear();
+        await items.first().click();
+        await rail.getByRole("button", {name: "Next discussion"}).click();
+        await expect(reader.locator("mark.current")).toHaveText("Mile 8. The ferry");
+        await reader.locator("mark").last().click();
+        await expect(reply).toHaveValue("A draft for the final crossing");
+        const scroll = await reader.evaluate(el => el.scrollTop);
+        expect(scroll).toBeGreaterThan(0);
+        await rail.getByRole("button", {name: "Reply", exact: true}).click();
+        await expect(rail.locator(".review-history p")).toHaveCount(8);
+        await expect.poll(() => reader.evaluate(el => el.scrollTop)).toBe(scroll);
+        await page.screenshot({path: path.join(app.artifactDir, "long-thread.png")});
+        await rail.getByText("Resolve comment").click();
+        await expect(items).toHaveCount(7);
+        await rail.getByLabel("Discussions", {exact: true}).selectOption("closed");
+        await items.first().click();
+        await rail.getByText("Reopen thread").click();
+        await expect(reply).toBeVisible();
+        await reader.locator("mark").first().click();
+        const word = await reader.evaluate(el => {
+            const range = document.createRange();
+            const node = el.querySelector("mark").nextSibling;
+            range.setStart(node, 1);
+            range.setEnd(node, 8);
+            const rect = range.getBoundingClientRect();
+            return {x: rect.left + rect.width / 2, y: rect.top + rect.height / 2};
+        });
+        await page.mouse.dblclick(word.x, word.y);
+        await expect(rail.locator("q")).toContainText("crossed");
+        await rail.locator("[data-proposal]").fill("New passage comment");
+        await rail.getByText("Add comment", {exact: true}).click();
+        await expect(rail.locator(".review-history")).toContainText("New passage comment");
+        const saved = (await call("manuscripts", {manuscriptID})).draft.sections[0];
+        expect(saved.threads).toHaveLength(9);
+        expect(saved.threads.at(-1).quote.trim()).toBe("crossed");
+        expect(saved.markdown).toBe(part.markdown);
+        await page.setViewportSize({width: 480, height: 560});
+        await reply.click();
+        expect(await desk.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.screenshot({path: path.join(app.artifactDir, "review-small.png")});
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Manuscript review retains parallel editorial drafts and exports only the reviewed proof", async ({browserName}, testInfo) => {
     expect(browserName).toBe("chromium");
     const app = await launchScribli(testInfo, {workspaceArg: false});
     const {page} = app;
@@ -3431,7 +4032,8 @@ test("Writing desk retains parallel editorial drafts and exports only the review
         const doc = await createDoc(app, "Shore report", "Tidal pools");
         await openDoc(app, doc, "Shore report");
         await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click();
-        await page.getByText("Writing desk", {exact: true}).last().click();
+        await menuAction(page, "addToManuscript").click();
+        await page.locator(".manuscript-picker").getByRole("button", {name: "New manuscript", exact: true}).click();
         const desk = page.locator(".writing-desk");
         const action = key => desk.locator(`[data-w="${key}"]`);
         const section = desk.locator("main section").first();
@@ -3443,10 +4045,19 @@ test("Writing desk retains parallel editorial drafts and exports only the review
         await expect(desk.getByLabel("Section source", {exact: true})).toHaveValue(doc);
         await desk.getByLabel("Manuscript title", {exact: true}).fill("Shore: report");
         await action("add").click();
-        await section.getByPlaceholder("Private editorial notes").fill("Private only");
         await action("save").click();
-        await review.locator("summary").first().click();
-        await review.getByLabel("Select a passage").evaluate(el => el.setSelectionRange(0, 5));
+        await expect(section.locator("pre")).toContainText("Tidal pools");
+        await desk.getByText("Back to writing").click();
+        await expect(desk).toHaveCount(0);
+        const writer = page.locator(".writer:visible");
+        await writer.locator('[data-act="focus"]').click();
+        await expect(writer.locator("nav")).toBeHidden();
+        await writer.locator('[data-act="focus"]').click();
+        await writer.locator('[data-act="review"]').click();
+        await review.locator(".review-reader").evaluate(el => {
+            window.getSelection().setBaseAndExtent(el.firstChild, 0, el.firstChild, 5);
+            el.dispatchEvent(new MouseEvent("mouseup"));
+        });
         await proposal.fill("Check opening");
         await review.getByText("Track changes in Markdown").click();
         await edit.fill("First attempt");
@@ -3456,22 +4067,22 @@ test("Writing desk retains parallel editorial drafts and exports only the review
         await expect(proposal).toHaveValue("Check opening");
         await expect(review.getByText("Submit as one suggestion")).toBeDisabled();
         await edit.fill("Fresh pools");
-        await expect(action("new")).toBeDisabled();
-        await expect(section.getByRole("button", {name: "Remove", exact: true})).toBeDisabled();
+        await expect(section.locator("[data-planner]")).toBeDisabled();
         await edit.press("Escape");
         await expect(confirm).toBeVisible();
         await page.keyboard.press("Escape");
         await expect(edit).toHaveValue("Fresh pools");
         await review.getByText("Add comment", {exact: true}).click();
         await expect(reply).toBeVisible();
+        await reply.fill("Internal reply");
+        await review.getByText("Back to discussions").click();
+        await review.getByText("Unsent", {exact: true}).click();
         await expect(edit).toHaveValue("Fresh pools");
         await expect(proposal).toHaveValue("");
-        await reply.fill("Internal reply");
-        await action("source").evaluate(el => el.closest("details").open = true);
-        await action("source").click();
-        await expect(reply).toHaveValue("Internal reply");
-        await expect(edit).toHaveValue("Fresh pools");
-        await desk.locator("[data-library] fieldset input").first().fill("Research log");
+        await review.getByText("Back to discussions").click();
+        await review.locator(".review-item").click();
+        await section.getByText("Chapter settings").click();
+        await section.getByLabel("Section goal").fill("500");
         await action("save").click();
         await expect(action("save")).toBeDisabled();
         await expect(reply).toHaveValue("Internal reply");
@@ -3482,7 +4093,14 @@ test("Writing desk retains parallel editorial drafts and exports only the review
         await review.getByRole("button", {name: "Reply", exact: true}).click();
         await expect(review).toContainText("Internal reply");
         await expect(reply).toHaveValue("");
+        await review.getByText("Back to discussions").click();
+        await review.getByText("Unsent", {exact: true}).click();
         await expect(edit).toHaveValue("Fresh pools");
+        await review.getByText("Submit as one suggestion").click();
+        await expect(review.locator(".review-body article ins")).toHaveText("Fresh");
+        await desk.getByText("Back to writing").click();
+        await expect(desk).toHaveCount(0);
+        await writer.locator('[data-act="publish"]').click();
         await page.evaluate(() => {
             window.proofDownloads = [];
             const click = HTMLAnchorElement.prototype.click;
@@ -3492,6 +4110,7 @@ test("Writing desk retains parallel editorial drafts and exports only the review
                 fetch(this.href).then(res => res.text()).then(body => window.proofDownloads.push({file, body}));
             };
         });
+        await expect(action("download")).toBeEnabled();
         await action("download").press("Enter");
         await expect(confirm).toBeVisible();
         await page.keyboard.press("Escape");
@@ -3517,15 +4136,14 @@ test("Writing desk retains parallel editorial drafts and exports only the review
         await action("print").press("Enter");
         await expect(frame).toHaveAttribute("data-printed", /Tidal pools/);
         await expect(frame).toBeVisible();
-        await review.getByText("Submit as one suggestion").click();
-        await expect(review.locator("[data-threads] ins")).toHaveText("Fresh");
-        await expect(action("new")).toBeEnabled();
+        await desk.locator("[data-warnings] button").first().click();
+        await expect(page.locator(".desk-guide--review .review-reader")).toBeVisible();
     } finally {
         await app.close({preserveArtifacts: true});
     }
 });
 
-test("Writing desk retries source searches and protects draft sections during close and save", async ({browserName}, testInfo) => {
+test("Add existing retries source searches and protects draft sections during close and save", async ({browserName}, testInfo) => {
     expect(browserName).toBe("chromium");
     const app = await launchScribli(testInfo, {workspaceArg: false});
     const {page} = app;
@@ -3554,10 +4172,9 @@ test("Writing desk retries source searches and protects draft sections during cl
             await route.continue();
         });
         await page.locator(".layout__wnd--active .protyle-title__icon:visible").first().click();
-        await page.getByText("Writing desk", {exact: true}).last().click();
-        await expect(status).toContainText("Rejected manuscripts");
-        await expect(action("save")).toBeDisabled();
-        await action("reload").press("Enter");
+        await menuAction(page, "addToManuscript").click();
+        await page.locator(".manuscript-picker").getByText("Retry").click();
+        await page.locator(".manuscript-picker").getByRole("button", {name: "New manuscript", exact: true}).click();
         await expect(source).toHaveValue(doc);
         await title.fill("Estuary field guide");
         await search.fill("Estuary writing");
@@ -3579,7 +4196,7 @@ test("Writing desk retries source searches and protects draft sections during cl
         await cancel.press("Escape");
         await expect(heading).toBeFocused();
         await expect(heading).toHaveValue("Observations");
-        await expect(action("download")).toBeDisabled();
+        await expect(action("download")).toHaveCount(0);
         reject = "save_manuscript";
         await action("save").press("Enter");
         await expect(status).toContainText("Rejected save_manuscript");
@@ -7578,6 +8195,24 @@ test("Theme, plugin empty state, compact overflow and document history navigatio
         await page.locator("#barForward").click();
         await expect(active).toContainText("Second entry");
         await expect(page.locator("#barForward")).toBeDisabled();
+        const stale = "20261215191150-919e1nu";
+        const invalidRequests = [];
+        page.on("request", request => {
+            if (/\/(getBlockInfo|getDoc)$/.test(request.url()) && request.postDataJSON()?.id === stale) invalidRequests.push(request.url());
+        });
+        // A closed editor whose original paragraph was replaced, but whose document still exists.
+        await page.evaluate(id => {
+            const stack = window.scribli.backStack;
+            const last = stack.at(-1);
+            const protyle = {...last.protyle, element: document.createElement("div")};
+            stack.splice(stack.length - 1, 0, {...last, protyle, id}, {...last, protyle, zoomId: id});
+        }, stale);
+        await page.locator("#barBack").click();
+        await expect(active).toContainText("First entry");
+        await page.locator("#barForward").click();
+        await expect(active).toContainText("Second entry");
+        expect(invalidRequests).toEqual([]);
+        await expect(page.locator(".b3-snackbar").filter({hasText: stale})).toHaveCount(0);
     } finally {
         await app.close({preserveArtifacts: true});
     }
@@ -8502,6 +9137,51 @@ test("Slash template picker ignores stale searches and previews and retries one 
         expect(attempts).toBe(3);
         await page.keyboard.press("Control+z");
         await expect.poll(saved).not.toContain("checklist");
+    } finally {
+        await app.close({preserveArtifacts: true});
+    }
+});
+
+test("Deleting the only PlantUML block leaves a writable chapter with working slash commands", async ({browserName}, testInfo) => {
+    expect(browserName).toBe("chromium");
+    const app = await launchScribli(testInfo, {workspaceArg: false});
+    const {page} = app;
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+        await page.locator(".onboarding__close").click();
+        await page.locator(".manuscript-shelf:visible summary").click();
+        await page.locator(".manuscript-shelf__new:visible").first().click();
+        await page.getByLabel("Manuscript title").fill("Diagram chapter");
+        await page.keyboard.press("Enter");
+        const editor = page.locator(".writer:visible .protyle-wysiwyg");
+        const focused = () => editor.evaluate(el => el.contains(getSelection().anchorNode) && el.contains(document.activeElement));
+        await expect.poll(focused).toBe(true);
+        await page.keyboard.type("/plantuml");
+        await page.locator(".protyle-hint:visible [data-id=UML]").click();
+        await expect(page.locator(".writer .protyle-util textarea:visible")).toBeFocused();
+        await page.keyboard.press("Escape");
+        const diagram = editor.locator('[data-subtype="plantuml"]');
+        const old = await diagram.getAttribute("data-node-id");
+        await diagram.hover();
+        await page.locator(`.writer .protyle-gutters [data-node-id="${old}"]:visible`).first().click();
+        await menuAction(page, "delete").click();
+        await expect(editor.locator(":scope > [data-type=NodeParagraph]")).toHaveCount(1);
+        await expect.poll(focused).toBe(true);
+        await page.keyboard.type("/h2");
+        await page.locator(".protyle-hint:visible [data-id=heading2]").click();
+        await page.keyboard.type("After the diagram");
+        await expect(editor.locator("[data-subtype=h2]")).toHaveText("After the diagram");
+        const replacement = await editor.locator("[data-subtype=h2]").getAttribute("data-node-id");
+        expect(replacement).not.toBe(old);
+        await page.locator('.writer:visible [data-act="refresh"]').click();
+        await expect.poll(async () => (await getBlockKramdown(app, replacement)).kramdown).toContain("## After the diagram");
+        await page.reload({waitUntil: "domcontentloaded"});
+        await expect(editor.locator("[data-subtype=h2]")).toHaveText("After the diagram");
+        await expect(editor.locator(":scope > [data-node-id]")).toHaveCount(1);
+        await expect(diagram).toHaveCount(0);
+        await expect(page.locator(".b3-snackbar--error")).toHaveCount(0);
+        expect(errors).toEqual([]);
     } finally {
         await app.close({preserveArtifacts: true});
     }

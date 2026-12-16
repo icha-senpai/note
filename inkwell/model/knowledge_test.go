@@ -159,9 +159,11 @@ func TestManuscriptPinAndRestore(t *testing.T) {
 		return result
 	}
 	id := run("capture").Objects[0].ID
-	req.Manuscript = &Manuscript{Title: "Research", Sections: []ManuscriptSection{{Object: id, Pinned: true, Notes: "private", Citation: "Paper 1"}, {Object: id}, {Object: f.sourceID, Exclude: true}}}
+	req.Manuscript = &Manuscript{Title: "Research", Sections: []ManuscriptSection{{Object: id, Pinned: true, Notes: "private", Citation: "Paper 1"}, {Object: id, Folder: "Part one", Scene: true}, {Object: f.sourceID, Exclude: true}}}
+	req.Manuscript.EditorialNotes = []EditorialNote{{Title: "private idea"}}
+	req.Manuscript.Sections[0].EditorialNotes = []EditorialNote{{Title: "private chapter", Priority: "high", Quote: "First"}, {Title: "private second", Done: true}}
 	first := run("save_manuscript")
-	if first.Draft.Words != 6 || !first.Draft.Complete || strings.Contains(first.Draft.Markdown, "private") || !strings.Contains(first.Draft.Markdown, "Paper 1") {
+	if first.Draft.Words != 6 || !first.Draft.Complete || strings.Contains(first.Draft.HTML, "private") || strings.Contains(first.Draft.Markdown, "private") || !strings.Contains(first.Draft.Markdown, "Paper 1") {
 		t.Fatal(first.Draft)
 	}
 	req.ManuscriptID = first.Draft.ID
@@ -170,6 +172,15 @@ func TestManuscriptPinAndRestore(t *testing.T) {
 	run("capture")
 	req.Object = ""
 	changed := run("manuscripts")
+	if len(changed.Manuscripts[0].EditorialNotes) != 0 || len(changed.Draft.EditorialNotes) != 1 || len(changed.Draft.Sections[0].EditorialNotes) != 2 || changed.Draft.Sections[0].EditorialNotes[0].ID == "" {
+		t.Fatal("private notes missing from draft or exposed in summaries")
+	}
+	if !changed.Draft.Sections[1].Scene || changed.Draft.Sections[1].Folder != "Part one" || strings.Contains(changed.Draft.Markdown, "Part one") {
+		t.Fatal("writing outline metadata lost or published")
+	}
+	if len(changed.Manuscripts) != 1 || changed.Manuscripts[0].SavedWords != 6 || changed.Manuscripts[0].Sections != nil {
+		t.Fatalf("summary should count saved, included sections without returning their contents: %+v", changed.Manuscripts)
+	}
 	if changed.Draft.Words != 4 || changed.Draft.Sections[0].LiveMarkdown != "Edited" || changed.Draft.Sections[0].Markdown != "First two words" {
 		t.Fatal(changed.Draft)
 	}

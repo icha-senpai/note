@@ -26,6 +26,7 @@ import {isEncryptedBox, parseUriInfo} from "../util/pathName";
 import {Custom} from "./dock/Custom";
 import {newCardModel} from "../card/newCardTab";
 import {newDatabaseRowModel} from "../editor/databaseRow";
+import {newManuscriptModel} from "../editor/manuscript";
 import {App} from "../index";
 import {afterLayoutReady} from "../plugin/loader";
 import {newCenterEmptyTab, resizeTabs, setTabPosition} from "./tabUtil";
@@ -51,7 +52,7 @@ const normalizeBuiltInCustomModelType = (type: string) => {
 
 const isBuiltInCustomModel = (type: string) => {
     const modelType = normalizeBuiltInCustomModelType(type);
-    return modelType === CARD_MODEL_TYPE || modelType === DATABASE_ROW_MODEL_TYPE;
+    return modelType === CARD_MODEL_TYPE || modelType === DATABASE_ROW_MODEL_TYPE || modelType === "scribli-manuscript";
 };
 
 export const setPanelFocus = (element: Element, isSaveLayout = true) => {
@@ -457,10 +458,10 @@ export const JSONToCenter = (
         }));
     } else if (json.instance === "Custom") {
         json.customModelType = normalizeBuiltInCustomModelType(json.customModelType);
-        if (json.customModelType === DATABASE_ROW_MODEL_TYPE) {
+        if (json.customModelType === DATABASE_ROW_MODEL_TYPE || json.customModelType === "scribli-manuscript") {
             const notebookId = json.customModelData?.notebookId;
             const notebook = window.scribli.notebooks.find((item) => item.id === notebookId);
-            if (notebook?.closed && isEncryptedBox(notebookId)) {
+            if (json.customModelType === "scribli-manuscript" ? !notebook || notebook.closed : notebook?.closed && isEncryptedBox(notebookId)) {
                 (layout as Tab).headElement.removeAttribute("data-init-active");
                 removedTabs.push(layout as Tab);
                 return;
@@ -808,6 +809,8 @@ export const newModelByInitData = (app: App, tab: Tab, json: any) => {
                 tab: tab,
                 data: json.customModelData
             });
+        } else if (json.customModelType === "scribli-manuscript") {
+            model = newManuscriptModel(app, tab, json.customModelData);
         } else if (json.customModelType === DATABASE_ROW_MODEL_TYPE) {
             model = newDatabaseRowModel({
                 app,

@@ -169,7 +169,8 @@ export class App {
                                     const initTab = tab.headElement.getAttribute("data-initdata");
                                     if (initTab) {
                                         const initTabData = JSON.parse(initTab);
-                                        if (initTabData.instance === "Editor" && data.data.box === initTabData.notebookId) {
+                                        if ((initTabData.instance === "Editor" && data.data.box === initTabData.notebookId) ||
+                                            (initTabData.customModelType === "scribli-manuscript" && data.data.box === initTabData.customModelData?.notebookId)) {
                                             tab.parent.removeTab(tab.id);
                                         }
                                     }

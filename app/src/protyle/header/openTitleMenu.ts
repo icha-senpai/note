@@ -19,7 +19,7 @@ import {openBranches} from "../../history/branches";
 import {openKnowledge} from "../../knowledge";
 import {openNotebookWorkspace} from "../../notebookWorkspace";
 import {openNotebookInbox} from "../../notebookInbox";
-import {openManuscripts} from "../../manuscripts";
+import {chooseManuscript} from "../../layout/dock/manuscriptShelf";
 import {openEditorLayout} from "../../editorLayout";
 import {editReusableEmbed} from "../render/reusableEmbed";
 import {openDatabaseCatalog} from "../../databaseCatalog";
@@ -334,11 +334,11 @@ export const openTitleMenu = (protyle: IProtyle, position: IPosition, from: stri
             icon: "iconUpload",
             click: () => openTableImport(protyle.notebookId, protyle.block.rootID)
         }).element);
-        window.scribli.menus.menu.append(new MenuItem({
-            id: "writingDesk",
-            label: window.scribli.languages.writingDesk,
+        if (!window.scribli.config.readonly) window.scribli.menus.menu.append(new MenuItem({
+            id: "addToManuscript",
+            label: window.scribli.languages.writerAddTo,
             icon: "iconEdit",
-            click: () => openManuscripts(protyle.notebookId, protyle.block.rootID)
+            click: () => chooseManuscript(protyle.notebookId, protyle.block.rootID)
         }).element);
         if (!protyle.disabled) {
             window.scribli.menus.menu.append(new MenuItem({

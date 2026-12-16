@@ -182,7 +182,12 @@ export const keydown = (protyle: IProtyle, editorElement: HTMLElement) => {
             event.key !== "Escape" && event.key !== "Shift" && event.key !== "Meta" && event.key !== "Alt" && event.key !== "Control" && event.key !== "CapsLock" &&
             !isNotEditBlock(nodeElement) && !/^F\d{1,2}$/.test(event.key) &&
             event.key !== "Process") {
-            setInsertWbrHTML(nodeElement, range, protyle);
+            // A history shortcut can arrive before the deferred input callback.
+            // Do not replace that input's pre-edit snapshot with the new text.
+            if (!matchHotKey(window.scribli.config.keymap.editor.general.undo.custom, event) &&
+                !matchHotKey(window.scribli.config.keymap.editor.general.redo.custom, event)) {
+                setInsertWbrHTML(nodeElement, range, protyle);
+            }
             protyle.wysiwyg.preventKeyup = true;
         }
 

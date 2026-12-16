@@ -3,13 +3,13 @@
     "FileVersion": {
       "Major": 5,
       "Minor": 1,
-      "Patch": 0,
+      "Patch": 1,
       "Build": 0
     },
     "ProductVersion": {
       "Major": 5,
       "Minor": 1,
-      "Patch": 0,
+      "Patch": 1,
       "Build": 0
     },
     "FileFlagsMask": "3f",
@@ -22,14 +22,14 @@
     "Comments": "",
     "CompanyName": "Scribli contributors",
     "FileDescription": "Inkwell",
-    "FileVersion": "5.1.0",
+    "FileVersion": "5.1.1",
     "InternalName": "Inkwell",
     "LegalCopyright": "© 2020-present Scribli contributors",
     "LegalTrademarks": "",
     "OriginalFilename": "Inkwell.exe",
     "PrivateBuild": "",
     "ProductName": "Scribli",
-    "ProductVersion": "5.1.0",
+    "ProductVersion": "5.1.1",
     "SpecialBuild": ""
   },
   "VarFileInfo": {

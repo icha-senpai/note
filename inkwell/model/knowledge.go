@@ -197,7 +197,7 @@ type KnowledgeResult struct {
 	Tasks            []WorkspaceTask        `json:"tasks,omitempty"`
 	Batch            *DatabaseBatchResult   `json:"batch,omitempty"`
 	Database         *DatabaseDescription   `json:"database,omitempty"`
-	Manuscripts      []Manuscript           `json:"manuscripts,omitempty"`
+	Manuscripts      []ManuscriptSummary    `json:"manuscripts,omitempty"`
 	Draft            *ManuscriptDraft       `json:"draft,omitempty"`
 	Health           *KnowledgeHealth       `json:"health,omitempty"`
 	Workspace        NotebookWorkspace      `json:"workspace"`

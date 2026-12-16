@@ -35,6 +35,7 @@ import * as nodePath from "path";
 /// #endif
 import {hideTooltip, showTooltip} from "../../dialog/tooltip";
 import {selectOpenTab} from "./util";
+import {manuscriptShelf} from "./manuscriptShelf";
 import {hideDragTip, showDragTip, transparentImgSrc} from "../../protyle/util/dragTip";
 import {
     cancelFileTreeCollapse,
@@ -73,6 +74,7 @@ export class Files extends Model {
     public lastSelectedElement: Element = null;
     private actionsElement: HTMLElement;
     private reloadNotebookInfoTimeout: number;
+    private refreshManuscripts?: () => void;
 
     constructor(options: { tab: Tab, app: App }) {
         super({app: options.app});
@@ -110,6 +112,7 @@ export class Files extends Model {
         this.actionsElement = options.tab.panelElement.firstElementChild as HTMLElement;
         this.element = this.actionsElement.nextElementSibling as HTMLElement;
         this.closeElement = options.tab.panelElement.lastElementChild as HTMLElement;
+        if (!window.scribli.isPublish) this.refreshManuscripts = manuscriptShelf(this.element);
         this.closeElement.addEventListener("click", (event) => {
             setPanelFocus(this.element.parentElement);
             let target = event.target as HTMLElement;
@@ -937,6 +940,7 @@ export class Files extends Model {
                     break;
                 case "createnotebook":
                     setNoteBook((notebooks) => {
+                        this.refreshManuscripts?.();
                         let previousId: string;
                         notebooks.find(item => {
                             if (!item.closed) {
@@ -979,6 +983,7 @@ export class Files extends Model {
                     const notebook = window.scribli.notebooks.find((item) => item.id === data.data.box);
                     if (notebook) {
                         notebook.name = data.data.name;
+                        this.refreshManuscripts?.();
                     }
                     this.element.querySelector(`[data-url="${data.data.box}"] .b3-list-item__text`).innerHTML = escapeHtml(data.data.name);
                     break;
@@ -1188,6 +1193,7 @@ data-type="navigation-root" data-path="/" data-count="${item.subFileCount || 0}"
     }
 
     public init(init = true) {
+        this.refreshManuscripts?.();
         let html = "";
         let closeHtml = "";
         let closeCounter = 0;
@@ -1233,7 +1239,9 @@ data-type="navigation-root" data-path="/" data-count="${item.subFileCount || 0}"
 
     private onRemove(data: IWebSocketData) {
         if (data.cmd === "closeBox" || data.cmd === "removeBox") {
+            this.element.parentElement.querySelector(`.manuscript-shelf section[data-notebook="${CSS.escape(data.data.box)}"]`)?.remove();
             setNoteBook((notebooks) => {
+                this.refreshManuscripts?.();
                 const targetElement = this.element.querySelector(`ul[data-url="${data.data.box}"] li[data-path="${"/"}"]`);
                 if (targetElement) {
                     targetElement.parentElement.remove();
@@ -1307,6 +1315,7 @@ data-type="navigation-root" data-path="/" data-count="${item.subFileCount || 0}"
             liElement.remove();
         }
         setNoteBook((notebooks: INotebook[]) => {
+            this.refreshManuscripts?.();
             const notebook = notebooks.find((item) => item.id === data.data.box.id) || data.data.box;
             const html = this.genNotebook(notebook);
             if (this.element.childElementCount === 0) {

@@ -30,7 +30,7 @@ Scribli follows its own roadmap rather than tracking SiYuan releases. On Windows
 - **Collection automations** for previewing bulk field changes, reacting to direct property edits and undoing recorded runs. The desktop can set separate [knowledge access levels](docs/API-MCP-SURFACE.md#knowledge-api-access) for HTTP and MCP.
 - **Notebook workspace** for choosing a notebook home, pinning destinations and private branch shortcuts, arranging collection panels and checking for unavailable resources or disconnected documents. See [workspace operations](docs/API-MCP-SURFACE.md#notebook-workspace).
 - **Capture inbox** for taking notes from a document, filing them without changing the original, and reviewing earlier versions. [Capture operations](docs/API-MCP-SURFACE.md#capture-inbox) are also available through HTTP and MCP.
-- **Writing desk** for arranging documents, blocks and captures into manuscripts with live or pinned sections, word goals, editorial notes, citations and Markdown export. See [manuscript operations](docs/API-MCP-SURFACE.md#writing-desk).
+- **Manuscripts** in the Documents sidebar open in a writing tab. Enter a title and press Enter to write the first chapter, or choose **Add existing** to link documents, blocks and inbox captures. Organize chapters and scenes, track word goals, review changes and preview exports. See [manuscript operations](docs/API-MCP-SURFACE.md#manuscripts).
 - User-controlled sync through S3, WebDAV, or local-folder providers.
 - Optional local HTTP API, WebSocket UI channel, plugin system, AI provider configuration, and MCP support when enabled or configured by the user.
 

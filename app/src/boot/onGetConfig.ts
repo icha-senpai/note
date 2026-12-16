@@ -119,6 +119,10 @@ export const initWindow = async (app: App) => {
     let preparingClose = false;
     const winOnClose = async (close = false) => {
         if (preparingClose) return;
+        if (document.querySelector(".planner[data-prevent-close=true], .writing-desk[data-prevent-close=true]")) {
+            showMessage(window.scribli.languages.plannerBeforeExit, 6500, "error");
+            return;
+        }
         preparingClose = true;
         const wasInert = document.body.inert;
         try {
